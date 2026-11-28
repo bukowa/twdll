@@ -19,7 +19,11 @@ from twdll._ghidra import (
     pass3_signatures,
     pass4_locals_and_inlines,
 )
-from twdll._ghidra.dwarf_types import unwrap_type_row, unwrap_type_size
+from twdll._ghidra.dwarf_types import (
+    is_sentinel_enumerator_name,
+    unwrap_type_row,
+    unwrap_type_size,
+)
 from twdll.domain import (
     DwarfEnumeratorRow,
     DwarfFunctionRow,
@@ -28,6 +32,7 @@ from twdll.domain import (
     DwarfParameterRow,
     DwarfPassName,
     DwarfPassStats,
+    DwarfSecondaryVtableRow,
     DwarfTypeRow,
     DwarfVariableRow,
 )
@@ -642,7 +647,8 @@ def test_pass1_ptr_to_member_and_telemetry(monkeypatch: pytest.MonkeyPatch) -> N
     )
     enums = (
         DwarfEnumeratorRow(7, 0, "OK", 1),
-        DwarfEnumeratorRow(7, 1, "BAD_ENUM", 1),
+        DwarfEnumeratorRow(7, 1, "OK_ALIAS", 1),
+        DwarfEnumeratorRow(7, 2, "BAD_ENUM", 2),
     )
     type_map, type_rows, stats = pass1_type_shells(prog, types, enums)
     prog.dtm.added["BAD_RET"] = _FakeDataType("BAD_RET", 4)
@@ -652,7 +658,73 @@ def test_pass1_ptr_to_member_and_telemetry(monkeypatch: pytest.MonkeyPatch) -> N
     assert unwrap_type_size(5, type_rows) == 8
     assert unwrap_type_size(6, type_rows) == 16
     assert unwrap_type_row(4, type_rows) == types[2]
+    assert type_map[7].entries == [("OK", 1)]
     assert dict(stats.error_counts) == {"enum_add_err": 1}
+
+
+def test_enum_sentinel_and_deduplication(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_ghidra_classes(monkeypatch)
+    assert is_sentinel_enumerator_name("EVENT_FEED_MAX")
+    assert is_sentinel_enumerator_name("NUM_TYPES")
+    assert is_sentinel_enumerator_name("TOTAL_COUNT")
+    assert not is_sentinel_enumerator_name("NORMAL_VALUE")
+
+    prog = _FakeProgram()
+    types = (_trow(10, "enum", "Status", byte_size=4),)
+    # Both LAST and DONE have value 2; empty name and START have value 0.
+    enums = (
+        DwarfEnumeratorRow(10, 0, "LAST", 2),
+        DwarfEnumeratorRow(10, 1, "DONE", 2),
+        DwarfEnumeratorRow(10, 2, "", 0),
+        DwarfEnumeratorRow(10, 3, "START", 0),
+    )
+    type_map, _, stats = pass1_type_shells(prog, types, enums)
+    entries = sorted(type_map[10].entries, key=lambda x: x[1])
+    assert entries == [("START", 0), ("DONE", 2)]
+    assert not stats.error_counts
+
+
+def test_pass2_secondary_vtables_stamping_and_overlap(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_ghidra_classes(monkeypatch)
+    prog = _FakeProgram(
+        blocks=(_FakeMemoryBlock(0x600000, 0x601000, initialized=True, executable=False),)
+    )
+    type_map: dict[int, Any] = {
+        1: _FakeDataType("int", 4),
+        2: _FakeStructDataType("/dwarf/EMPIRE", "MULTI", 64),
+    }
+    type_rows = {
+        1: _trow(1, "primitive", "int", byte_size=4, abi_class="int"),
+        2: _trow(2, "class", "EMPIRE::MULTI", byte_size=64),
+    }
+    secondary_vtables = (
+        DwarfSecondaryVtableRow(2, 0x600100, -48, 0, 0x401000),
+        DwarfSecondaryVtableRow(2, 0x600100, -48, 1, 0x401010),
+        # Overlaps [0x600100, 0x600110) and must be skipped
+        DwarfSecondaryVtableRow(2, 0x600108, -64, 0, 0x401020),
+    )
+    # Global colliding with stamped secondary vtable must be skipped
+    globals_ = (DwarfGlobalRow(1, 1, 0x600100, None, "EMPIRE::g_collide", 1, 4, False),)
+    inputs = DwarfLayoutInputs(
+        type_map=type_map,
+        type_rows=type_rows,
+        members=(),
+        inheritances=(),
+        vtables=(),
+        secondary_vtables=secondary_vtables,
+        vtable_funcs={},
+        vtable_params={},
+        globals_=globals_,
+    )
+    stats = pass2_vtables_and_structs(prog, inputs)
+    counts = dict(stats.counts)
+    assert counts["sec_vtbl_stamped"] == 1
+    assert counts["sec_vtbl_skipped_overlap"] == 1
+    assert counts["globals_skipped_overlap"] == 1
+    stamped = [dt for addr, dt in prog.listing.created_data if addr == 0x600100]
+    assert len(stamped) == 1
+    assert stamped[0].name.endswith("/MULTI_vtbl_sec_30")
+    assert stamped[0].getLength() == 16
 
 
 def test_pass2_unions_and_bss_safe_globals(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -690,6 +762,7 @@ def test_pass2_unions_and_bss_safe_globals(monkeypatch: pytest.MonkeyPatch) -> N
         members=(),
         inheritances=(),
         vtables=(),
+        secondary_vtables=(),
         vtable_funcs={},
         vtable_params={},
         globals_=globals_,
@@ -1014,6 +1087,7 @@ def test_pass2_secondary_vtable_bfs_ownership(monkeypatch: pytest.MonkeyPatch) -
             members=mems,
             inheritances=inhs,
             vtables=vts,
+            secondary_vtables=(),
             vtable_funcs={},
             vtable_params={},
             globals_=(),
@@ -1194,6 +1268,7 @@ def test_pass2_and_pass3_skip_phantom_and_libpng_noreturn(
             members=(),
             inheritances=(),
             vtables=(DwarfVtableEntryRow(2, 0, "~AkCtx", None, 10, None, False),),
+            secondary_vtables=(),
             vtable_funcs={10: dtor_fn},
             vtable_params={10: dtor_params},
             globals_=(),

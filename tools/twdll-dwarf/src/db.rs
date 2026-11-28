@@ -1,7 +1,7 @@
 //! SQLite prepared-statement batch writer for `twdll-dwarf`.
 //!
 //! Opens an already-initialized `.sqlite.staging` database created by `twdll.database`
-//! and bulk-inserts all 11 `dwarf_*` tables in a single transaction without touching
+//! and bulk-inserts all 12 `dwarf_*` tables in a single transaction without touching
 //! `meta` or renaming the staging file.
 
 use std::ffi::{CStr, CString};
@@ -214,6 +214,15 @@ pub struct GlobalRow {
     pub is_static_member: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct SecondaryVtableRow {
+    pub class_type_id: i64,
+    pub vtable_address: i64,
+    pub offset_to_top: i64,
+    pub slot_index: i64,
+    pub target_address: i64,
+}
+
 #[derive(Default)]
 pub struct DwarfBatch {
     pub units: Vec<UnitRow>,
@@ -221,6 +230,7 @@ pub struct DwarfBatch {
     pub members: Vec<MemberRow>,
     pub inheritances: Vec<InheritanceRow>,
     pub vtable_entries: Vec<VtableEntryRow>,
+    pub secondary_vtables: Vec<SecondaryVtableRow>,
     pub enumerators: Vec<EnumeratorRow>,
     pub functions: Vec<FunctionRow>,
     pub parameters: Vec<ParameterRow>,
@@ -345,9 +355,9 @@ impl DbConn {
             return Err(db_err(self.ptr, "Failed querying sqlite_master"));
         }
         let count = unsafe { sqlite3_column_int64(stmt.ptr, 0) };
-        if count < 11 {
+        if count < 12 {
             return Err(format!(
-                "Staging SQLite database is missing pre-initialized dwarf_* tables (found {count}/11)"
+                "Staging SQLite database is missing pre-initialized dwarf_* tables (found {count}/12)"
             ));
         }
         Ok(())
@@ -513,6 +523,19 @@ pub fn write_batch_to_staging_db(staging_path: &Path, batch: &DwarfBatch) -> Res
                 stmt.bind_opt_i64(5, v.function_id)?;
                 stmt.bind_opt_i64(6, v.target_address)?;
                 stmt.bind_bool(7, v.is_pure_virtual)?;
+                stmt.step_and_reset()?;
+            }
+        }
+        {
+            let stmt = conn.prepare(
+                "INSERT OR REPLACE INTO dwarf_secondary_vtables (class_type_id, vtable_address, offset_to_top, slot_index, target_address) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for sv in &batch.secondary_vtables {
+                stmt.bind_i64(1, sv.class_type_id)?;
+                stmt.bind_i64(2, sv.vtable_address)?;
+                stmt.bind_i64(3, sv.offset_to_top)?;
+                stmt.bind_i64(4, sv.slot_index)?;
+                stmt.bind_i64(5, sv.target_address)?;
                 stmt.step_and_reset()?;
             }
         }
@@ -688,7 +711,7 @@ mod tests {
         }
     }
 
-    const DDL_11_TABLES: &str = "
+    const DDL_12_TABLES: &str = "
         CREATE TABLE dwarf_units (
             unit_id INTEGER PRIMARY KEY,
             name TEXT NOT NULL,
@@ -745,6 +768,14 @@ mod tests {
             target_address INTEGER,
             is_pure_virtual INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (class_type_id, slot_index)
+        );
+        CREATE TABLE dwarf_secondary_vtables (
+            class_type_id INTEGER NOT NULL,
+            vtable_address INTEGER NOT NULL,
+            offset_to_top INTEGER NOT NULL,
+            slot_index INTEGER NOT NULL,
+            target_address INTEGER NOT NULL,
+            PRIMARY KEY (class_type_id, vtable_address, slot_index)
         );
         CREATE TABLE dwarf_enumerators (
             enum_type_id INTEGER NOT NULL,
@@ -879,6 +910,13 @@ mod tests {
                 target_address: Some(0x401000),
                 is_pure_virtual: false,
             }],
+            secondary_vtables: vec![SecondaryVtableRow {
+                class_type_id: 1,
+                vtable_address: 0x57d000,
+                offset_to_top: -16,
+                slot_index: 0,
+                target_address: 0x401000,
+            }],
             enumerators: vec![EnumeratorRow {
                 enum_type_id: 1,
                 ordinal: 0,
@@ -954,9 +992,9 @@ mod tests {
     }
 
     #[test]
-    fn test_write_batch_roundtrip_all_11_tables() {
+    fn test_write_batch_roundtrip_all_12_tables() {
         let tmp = TempDb::new("roundtrip");
-        let conn = tmp.open_with_ddl(DDL_11_TABLES);
+        let conn = tmp.open_with_ddl(DDL_12_TABLES);
         drop(conn);
 
         let batch = sample_batch();
@@ -969,6 +1007,7 @@ mod tests {
             "dwarf_members",
             "dwarf_inheritance",
             "dwarf_vtable_entries",
+            "dwarf_secondary_vtables",
             "dwarf_enumerators",
             "dwarf_functions",
             "dwarf_parameters",
@@ -1008,7 +1047,7 @@ mod tests {
     #[test]
     fn test_dwarf_globals_unique_address_enforced() {
         let tmp = TempDb::new("unique_addr");
-        let conn = tmp.open_with_ddl(DDL_11_TABLES);
+        let conn = tmp.open_with_ddl(DDL_12_TABLES);
         drop(conn);
 
         let mut batch = sample_batch();
@@ -1034,16 +1073,16 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_required_tables_rejects_fewer_than_11() {
+    fn test_verify_required_tables_rejects_fewer_than_12() {
         let tmp = TempDb::new("missing_table");
-        let ddl_10 = DDL_11_TABLES
+        let ddl_11 = DDL_12_TABLES
             .split("CREATE TABLE dwarf_globals")
             .next()
             .unwrap();
-        let conn = tmp.open_with_ddl(ddl_10);
+        let conn = tmp.open_with_ddl(ddl_11);
         drop(conn);
 
         let err = write_batch_to_staging_db(&tmp.path, &DwarfBatch::default()).unwrap_err();
-        assert!(err.contains("10/11"), "unexpected error: {err}");
+        assert!(err.contains("11/12"), "unexpected error: {err}");
     }
 }

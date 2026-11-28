@@ -821,6 +821,15 @@ class DwarfVtableEntryRow:
 
 
 @dataclass(frozen=True, slots=True)
+class DwarfSecondaryVtableRow:
+    class_type_id: int
+    vtable_address: int
+    offset_to_top: int
+    slot_index: int
+    target_address: int
+
+
+@dataclass(frozen=True, slots=True)
 class DwarfEnumeratorRow:
     enum_type_id: int
     ordinal: int

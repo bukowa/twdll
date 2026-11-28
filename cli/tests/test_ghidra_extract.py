@@ -550,3 +550,79 @@ def test_iter_pseudocode_handles_ok_timeout_error_skipped_and_recycle(
     assert rows[Address(0x401050)].error_message == "bad pcode"
     assert rows[Address(0x999999)].status == DecompileStatus.SKIPPED
     assert len(_FakeDecompInterface.disposed) >= 2
+
+
+class _FakeRetryDecompInterface:
+    calls: ClassVar[list[tuple[int, int]]] = []
+    disposed: ClassVar[list[int]] = []
+    next_id: ClassVar[int] = 0
+
+    def __init__(self) -> None:
+        _FakeRetryDecompInterface.next_id += 1
+        self.id = _FakeRetryDecompInterface.next_id
+
+    def openProgram(self, _program: Any) -> bool:
+        return True
+
+    def decompileFunction(self, fn: _FakeFunction, timeout: int, _mon: Any) -> _FakeDecompRes:
+        off = fn.getEntryPoint().offset
+        _FakeRetryDecompInterface.calls.append((off, timeout))
+        if off == 0x401040:
+            if timeout <= 30:
+                return _FakeDecompRes(ok=False, timed_out=True)
+            return _FakeDecompRes(ok=True, code="void retried_ok(void) {\n  return;\n}")
+        if off == 0x401050:
+            if timeout <= 30:
+                raise RuntimeError("decompiler timeout exceeded")
+            return _FakeDecompRes(ok=True, code="void retried_exc(void) {\n  return;\n}")
+        return _FakeDecompRes(ok=True, code="void fast(void) {}")
+
+    def dispose(self) -> None:
+        _FakeRetryDecompInterface.disposed.append(self.id)
+
+
+def test_iter_pseudocode_retry_paths_and_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    prog = _FakeProgram()
+    _FakeRetryDecompInterface.calls = []
+    _FakeRetryDecompInterface.disposed = []
+    _FakeRetryDecompInterface.next_id = 0
+
+    def _fake_jclass(name: str) -> Any:
+        if name == "ghidra.app.decompiler.DecompInterface":
+            return _FakeRetryDecompInterface
+        if name == "ghidra.util.task.TaskMonitorAdapter":
+            return _FakeTaskMonitorAdapter
+        raise AssertionError(f"Unexpected jclass: {name}")
+
+    monkeypatch.setattr(lifecycle, "jclass", _fake_jclass)
+
+    # 1. Retry enabled (90s > 30s): both TIMEOUT result and timeout exception succeed on 2nd try
+    rows = {
+        r.function_address: r
+        for r in iter_pseudocode(
+            prog,
+            [Address(0x401040), Address(0x401050)],
+            DecompileOptions(timeout_seconds=30, retry_timeout_seconds=90, max_workers=1),
+        )
+    }
+    assert rows[Address(0x401040)].status == DecompileStatus.OK
+    assert rows[Address(0x401050)].status == DecompileStatus.OK
+    assert _FakeRetryDecompInterface.calls == [
+        (0x401040, 30),
+        (0x401040, 90),
+        (0x401050, 30),
+        (0x401050, 90),
+    ]
+
+    # 2. Retry disabled (retry_timeout_seconds <= timeout_seconds): no second attempt
+    _FakeRetryDecompInterface.calls = []
+    rows_no_retry = {
+        r.function_address: r
+        for r in iter_pseudocode(
+            prog,
+            [Address(0x401040)],
+            DecompileOptions(timeout_seconds=30, retry_timeout_seconds=30, max_workers=1),
+        )
+    }
+    assert rows_no_retry[Address(0x401040)].status == DecompileStatus.TIMEOUT
+    assert _FakeRetryDecompInterface.calls == [(0x401040, 30)]

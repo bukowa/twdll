@@ -60,6 +60,7 @@ def test_local_dwarf_sqlite_invariants() -> None:
             "dwarf_members",
             "dwarf_inheritance",
             "dwarf_vtable_entries",
+            "dwarf_secondary_vtables",
             "dwarf_enumerators",
             "dwarf_functions",
             "dwarf_parameters",

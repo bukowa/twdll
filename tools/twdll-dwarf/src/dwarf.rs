@@ -5,8 +5,8 @@ use fnv::{FnvHashMap, FnvHashSet};
 use object::{Object, ObjectSection};
 
 use crate::db::{
-    DwarfBatch, EnumeratorRow, FunctionRow, GlobalRow, InlineRow, ParameterRow, TypeRow, UnitRow,
-    VariableRow, VtableEntryRow,
+    DwarfBatch, EnumeratorRow, FunctionRow, GlobalRow, InlineRow, ParameterRow, SecondaryVtableRow,
+    TypeRow, UnitRow, VariableRow, VtableEntryRow,
 };
 use crate::layout::{is_stl_stub_name, resolve_struct_layout, RawInheritSpec, RawMemberSpec};
 use crate::vtable::build_elf_vtable_index;
@@ -1412,11 +1412,14 @@ fn walk_subprog_body<R: gimli::Reader<Offset = usize>>(
             gimli::DW_TAG_unspecified_parameters if is_top_subprog => {
                 *is_variadic = true;
             }
-            gimli::DW_TAG_variable if low_pc.is_some() => {
+            gimli::DW_TAG_variable => {
                 let mut vname: Option<String> = None;
                 let mut vtype: Option<usize> = None;
                 let mut vloc: Option<gimli::AttributeValue<R>> = None;
                 let mut vconst: Option<i64> = None;
+                let mut vlinkage: Option<String> = None;
+                let mut vspec: Option<usize> = None;
+                let mut vorigin: Option<usize> = None;
                 for a in c.entry().attrs() {
                     match a.name() {
                         gimli::DW_AT_name => {
@@ -1437,102 +1440,154 @@ fn walk_subprog_body<R: gimli::Reader<Offset = usize>>(
                                 .sdata_value()
                                 .or_else(|| a.udata_value().map(|u| u as i64));
                         }
-                        _ => {}
-                    }
-                }
-                if let Some(vn) = vname {
-                    if let Some(loc_attr) = vloc {
-                        let ranges = resolve_variable_ranges(
-                            unit, vn, vtype, loc_attr, func_low, func_high, cfa_ctx,
-                        );
-                        variables.extend(ranges);
-                    } else if let Some(cv) = vconst {
-                        variables.push(CuVarRange {
-                            name: vn,
-                            type_off: vtype,
-                            range_index: 0,
-                            start_address: func_low,
-                            end_address: func_high.max(func_low + 1),
-                            storage_kind: "constant",
-                            reg_name: None,
-                            stack_offset: None,
-                            const_value: Some(cv),
-                        });
-                    }
-                }
-            }
-            gimli::DW_TAG_inlined_subroutine if low_pc.is_some() => {
-                let mut origin: Option<usize> = None;
-                let mut ilow: Option<i64> = None;
-                let mut ihigh_sz: Option<i64> = None;
-                let mut iranges: Option<gimli::RangeListsOffset> = None;
-                let mut cfile: Option<String> = None;
-                let mut cline: Option<i64> = None;
-                for a in c.entry().attrs() {
-                    match a.name() {
-                        gimli::DW_AT_abstract_origin => {
-                            origin = ref_to_section_offset(unit, &a.value());
-                        }
-                        gimli::DW_AT_low_pc => {
-                            if let Ok(Some(addr)) = unit.attr_address(a.value())
-                                && addr != 0
+                        gimli::DW_AT_linkage_name | gimli::DW_AT_MIPS_linkage_name => {
+                            if let Ok(s) = unit.attr_string(a.value())
+                                && let Ok(st) = s.to_string()
                             {
-                                ilow = Some(addr as i64);
+                                vlinkage = Some(st.to_string());
                             }
                         }
-                        gimli::DW_AT_high_pc => match a.value() {
-                            gimli::AttributeValue::Udata(sz) => ihigh_sz = Some(sz as i64),
-                            other => {
-                                if let Ok(Some(end_addr)) = unit.attr_address(other)
-                                    && let Some(st) = ilow
-                                    && (end_addr as i64) >= st
-                                {
-                                    ihigh_sz = Some((end_addr as i64) - st);
-                                }
-                            }
-                        },
-                        gimli::DW_AT_ranges => {
-                            if let Ok(Some(roff)) = unit.attr_ranges_offset(a.value()) {
-                                iranges = Some(roff);
-                            }
+                        gimli::DW_AT_specification => {
+                            vspec = ref_to_section_offset(unit, &a.value());
                         }
-                        gimli::DW_AT_call_file => {
-                            if let gimli::AttributeValue::FileIndex(fidx) = a.value() {
-                                cfile = file_path_from_unit(unit, fidx);
-                            }
-                        }
-                        gimli::DW_AT_call_line => {
-                            cline = a.udata_value().map(|v| v as i64);
+                        gimli::DW_AT_abstract_origin => {
+                            vorigin = ref_to_section_offset(unit, &a.value());
                         }
                         _ => {}
                     }
                 }
-                if let Some(st) = ilow {
-                    let end = st + ihigh_sz.unwrap_or(1).max(1);
-                    inlines.push(CuInline {
-                        abstract_origin: origin,
-                        callee_name: None,
-                        start_address: st,
-                        end_address: end,
-                        call_file: cfile.clone(),
-                        call_line: cline,
+
+                let qual_name = match vname.as_deref() {
+                    Some(s) => {
+                        if ns_stack.is_empty() {
+                            s.to_string()
+                        } else {
+                            format!("{}::{s}", ns_stack.join("::"))
+                        }
+                    }
+                    None => format!("local::{unit_id}::0x{coff:x}"),
+                };
+                if vname.is_some() || vtype.is_some() || vlinkage.is_some() {
+                    cu_global_decls.insert(
+                        coff,
+                        CuGlobalDecl {
+                            qual_name: qual_name.clone(),
+                            type_off: vtype,
+                            linkage_name: vlinkage.clone(),
+                            is_static_member: false,
+                        },
+                    );
+                }
+
+                let op_addr = vloc.as_ref().and_then(|a| parse_op_addr(unit, a));
+                if op_addr.is_some() || vlinkage.is_some() {
+                    cu_globals.push(CuGlobalVar {
+                        name: vname.clone(),
+                        qual_name,
+                        type_off: vtype,
+                        linkage_name: vlinkage,
+                        specification_off: vspec,
+                        abstract_origin_off: vorigin,
+                        addr: op_addr,
+                        is_static_member: false,
                     });
-                } else if let Some(roff) = iranges
-                    && let Ok(mut riter) = unit.ranges(roff)
-                {
-                    while let Ok(Some(r)) = riter.next() {
-                        if r.end > r.begin && r.begin != 0 {
-                            inlines.push(CuInline {
-                                abstract_origin: origin,
-                                callee_name: None,
-                                start_address: r.begin as i64,
-                                end_address: r.end as i64,
-                                call_file: cfile.clone(),
-                                call_line: cline,
+                } else if low_pc.is_some() {
+                    if let Some(vn) = vname {
+                        if let Some(loc_attr) = vloc {
+                            let ranges = resolve_variable_ranges(
+                                unit, vn, vtype, loc_attr, func_low, func_high, cfa_ctx,
+                            );
+                            variables.extend(ranges);
+                        } else if let Some(cv) = vconst {
+                            variables.push(CuVarRange {
+                                name: vn,
+                                type_off: vtype,
+                                range_index: 0,
+                                start_address: func_low,
+                                end_address: func_high.max(func_low + 1),
+                                storage_kind: "constant",
+                                reg_name: None,
+                                stack_offset: None,
+                                const_value: Some(cv),
                             });
                         }
                     }
                 }
+            }
+            gimli::DW_TAG_inlined_subroutine => {
+                if low_pc.is_some() {
+                    let mut origin: Option<usize> = None;
+                    let mut ilow: Option<i64> = None;
+                    let mut ihigh_sz: Option<i64> = None;
+                    let mut iranges: Option<gimli::RangeListsOffset> = None;
+                    let mut cfile: Option<String> = None;
+                    let mut cline: Option<i64> = None;
+                    for a in c.entry().attrs() {
+                        match a.name() {
+                            gimli::DW_AT_abstract_origin => {
+                                origin = ref_to_section_offset(unit, &a.value());
+                            }
+                            gimli::DW_AT_low_pc => {
+                                if let Ok(Some(addr)) = unit.attr_address(a.value())
+                                    && addr != 0
+                                {
+                                    ilow = Some(addr as i64);
+                                }
+                            }
+                            gimli::DW_AT_high_pc => match a.value() {
+                                gimli::AttributeValue::Udata(sz) => ihigh_sz = Some(sz as i64),
+                                other => {
+                                    if let Ok(Some(end_addr)) = unit.attr_address(other)
+                                        && let Some(st) = ilow
+                                        && (end_addr as i64) >= st
+                                    {
+                                        ihigh_sz = Some((end_addr as i64) - st);
+                                    }
+                                }
+                            },
+                            gimli::DW_AT_ranges => {
+                                if let Ok(Some(roff)) = unit.attr_ranges_offset(a.value()) {
+                                    iranges = Some(roff);
+                                }
+                            }
+                            gimli::DW_AT_call_file => {
+                                if let gimli::AttributeValue::FileIndex(fidx) = a.value() {
+                                    cfile = file_path_from_unit(unit, fidx);
+                                }
+                            }
+                            gimli::DW_AT_call_line => {
+                                cline = a.udata_value().map(|v| v as i64);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(st) = ilow {
+                        let end = st + ihigh_sz.unwrap_or(1).max(1);
+                        inlines.push(CuInline {
+                            abstract_origin: origin,
+                            callee_name: None,
+                            start_address: st,
+                            end_address: end,
+                            call_file: cfile.clone(),
+                            call_line: cline,
+                        });
+                    } else if let Some(roff) = iranges
+                        && let Ok(mut riter) = unit.ranges(roff)
+                    {
+                        while let Ok(Some(r)) = riter.next() {
+                            if r.end > r.begin && r.begin != 0 {
+                                inlines.push(CuInline {
+                                    abstract_origin: origin,
+                                    callee_name: None,
+                                    start_address: r.begin as i64,
+                                    end_address: r.end as i64,
+                                    call_file: cfile.clone(),
+                                    call_line: cline,
+                                });
+                            }
+                        }
+                    }
+                }
                 walk_subprog_body(
                     unit_id,
                     unit,
@@ -1554,7 +1609,7 @@ fn walk_subprog_body<R: gimli::Reader<Offset = usize>>(
                     cu_globals,
                 );
             }
-            gimli::DW_TAG_lexical_block if low_pc.is_some() => {
+            gimli::DW_TAG_lexical_block => {
                 walk_subprog_body(
                     unit_id,
                     unit,
@@ -1576,7 +1631,7 @@ fn walk_subprog_body<R: gimli::Reader<Offset = usize>>(
                     cu_globals,
                 );
             }
-            _ if low_pc.is_some() => {
+            _ => {
                 walk_cu_node(
                     unit_id,
                     unit,
@@ -1591,7 +1646,6 @@ fn walk_subprog_body<R: gimli::Reader<Offset = usize>>(
                     cu_globals,
                 );
             }
-            _ => {}
         }
     }
 }
@@ -3509,6 +3563,20 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         let mut rows: Vec<_> = slot_map.into_values().collect();
         rows.sort_by_key(|r| r.slot_index);
         batch.vtable_entries.extend(rows);
+
+        if let Some(z) = ztv_info {
+            for sec in &z.secondary_vtables {
+                for (slot_idx, &target_va) in sec.slot_targets.iter().enumerate() {
+                    batch.secondary_vtables.push(SecondaryVtableRow {
+                        class_type_id: tid,
+                        vtable_address: sec.vtable_address as i64,
+                        offset_to_top: sec.offset_to_top,
+                        slot_index: slot_idx as i64,
+                        target_address: target_va as i64,
+                    });
+                }
+            }
+        }
     }
 
     // Mark transitive `is_referenced` on `dwarf_types`
@@ -3552,6 +3620,9 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
     }
     for v in &batch.vtable_entries {
         enqueue(v.class_type_id, &mut batch.types, &mut queue);
+    }
+    for sv in &batch.secondary_vtables {
+        enqueue(sv.class_type_id, &mut batch.types, &mut queue);
     }
     for var in &batch.variables {
         enqueue(var.type_id, &mut batch.types, &mut queue);
@@ -5284,5 +5355,120 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["ls", "begin", "end"]);
         assert_eq!(res[0].decl.map(|d| d.die_off), Some(10));
+    }
+
+    #[test]
+    fn test_walk_subprog_body_extracts_local_statics_when_low_pc_none() {
+        use gimli::write::{
+            Address, AttributeValue, DwarfUnit, EndianVec, Expression, Sections,
+        };
+
+        let enc = gimli::Encoding {
+            format: gimli::Format::Dwarf32,
+            version: 4,
+            address_size: 8,
+        };
+        let mut wunit = DwarfUnit::new(enc);
+        let root = wunit.unit.root();
+        let subprog_id = wunit.unit.add(root, gimli::DW_TAG_subprogram);
+        wunit.unit.get_mut(subprog_id).set(
+            gimli::DW_AT_name,
+            AttributeValue::String(b"foo".to_vec()),
+        );
+
+        // 1. Lexical block containing a linkage-named static (no DW_OP_addr) + a plain auto var
+        let block_id = wunit.unit.add(subprog_id, gimli::DW_TAG_lexical_block);
+        let static_link_id = wunit.unit.add(block_id, gimli::DW_TAG_variable);
+        {
+            let e = wunit.unit.get_mut(static_link_id);
+            e.set(gimli::DW_AT_name, AttributeValue::String(b"s_link".to_vec()));
+            e.set(
+                gimli::DW_AT_linkage_name,
+                AttributeValue::String(b"_ZZ3foovE6s_link".to_vec()),
+            );
+        }
+        let auto_id = wunit.unit.add(block_id, gimli::DW_TAG_variable);
+        wunit.unit.get_mut(auto_id).set(
+            gimli::DW_AT_name,
+            AttributeValue::String(b"auto_local".to_vec()),
+        );
+
+        // 2. Inlined subroutine containing a DW_OP_addr static
+        let inl_id = wunit.unit.add(subprog_id, gimli::DW_TAG_inlined_subroutine);
+        let static_addr_id = wunit.unit.add(inl_id, gimli::DW_TAG_variable);
+        {
+            let mut expr = Expression::new();
+            expr.op_addr(Address::Constant(0x4f1_7e70));
+            let e = wunit.unit.get_mut(static_addr_id);
+            e.set(
+                gimli::DW_AT_name,
+                AttributeValue::String(b"s_inlined".to_vec()),
+            );
+            e.set(gimli::DW_AT_location, AttributeValue::Exprloc(expr));
+        }
+
+        let mut sections = Sections::new(EndianVec::new(gimli::LittleEndian));
+        wunit.write(&mut sections).expect("write DWARF unit");
+        let dwarf = gimli::Dwarf::load(|id| {
+            let bytes = sections.get(id).map(|s| s.slice()).unwrap_or(&[]);
+            Ok::<_, gimli::Error>(gimli::EndianSlice::new(bytes, gimli::RunTimeEndian::Little))
+        })
+        .expect("load DWARF sections");
+        let mut headers = dwarf.units();
+        let header = headers.next().expect("unit").expect("header");
+        let unit = dwarf.unit(header).expect("parse unit");
+        let unit_ref = unit.unit_ref(&dwarf);
+
+        let mut tree = unit_ref.entries_tree(None).expect("tree");
+        let cu_root = tree.root().expect("root");
+        let mut children = cu_root.children();
+        let sp_node = children.next().expect("next").expect("subprog node");
+
+        let mut ns_stack = vec!["NS".to_string(), "foo".to_string()];
+        let mut params = Vec::new();
+        let mut is_variadic = false;
+        let mut variables = Vec::new();
+        let mut inlines = Vec::new();
+        let mut cu_types = FnvHashMap::default();
+        let mut cu_subprogs = FnvHashMap::default();
+        let mut cu_global_decls = FnvHashMap::default();
+        let mut cu_globals = Vec::new();
+        let eh_cfa = EhCfaIndex {
+            entries: Vec::new(),
+        };
+        let cfa_ctx = FrameCfaContext {
+            fb_adjust: 0,
+            rsp_cfa: 8,
+            rbp_cfa: 16,
+        };
+
+        walk_subprog_body(
+            1,
+            &unit_ref,
+            sp_node,
+            &mut ns_stack,
+            None,
+            0,
+            0,
+            cfa_ctx,
+            true,
+            &eh_cfa,
+            &mut params,
+            &mut is_variadic,
+            &mut variables,
+            &mut inlines,
+            &mut cu_types,
+            &mut cu_subprogs,
+            &mut cu_global_decls,
+            &mut cu_globals,
+        );
+
+        assert!(variables.is_empty(), "no stack vars when low_pc is None");
+        assert!(inlines.is_empty(), "no inline ranges when low_pc is None");
+        assert_eq!(cu_globals.len(), 2);
+        assert_eq!(cu_globals[0].linkage_name.as_deref(), Some("_ZZ3foovE6s_link"));
+        assert_eq!(cu_globals[0].addr, None);
+        assert_eq!(cu_globals[1].name.as_deref(), Some("s_inlined"));
+        assert_eq!(cu_globals[1].addr, Some(0x4f1_7e70));
     }
 }

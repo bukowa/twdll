@@ -4,10 +4,18 @@ use std::collections::{HashMap, HashSet};
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
 
 #[derive(Clone, Debug)]
+pub struct SecondaryVtableInfo {
+    pub offset_to_top: i64,
+    pub vtable_address: u64,
+    pub slot_targets: Vec<u64>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ZtvSymbolInfo {
     pub symbol_name: String,
     pub vtable_address: u64,
     pub slot_targets: Vec<u64>,
+    pub secondary_vtables: Vec<SecondaryVtableInfo>,
 }
 
 pub struct ElfVtableIndex {
@@ -181,42 +189,24 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
     let mut ztv_by_class = HashMap::with_capacity(ztv_raw.len());
     for (qn, sym_name, sym_addr, sym_size) in ztv_raw {
         let vptr_addr = sym_addr + 0x10;
-        let max_words = ((sym_size - 0x10) / 8) as usize;
-        let mut slot_targets = Vec::with_capacity(max_words);
-        for slot in 0..max_words {
-            let entry_va = vptr_addr + (slot as u64) * 8;
-            let Some(val) = read_u64(entry_va) else {
-                break;
-            };
-            // Under multiple inheritance, a secondary vtable header inside `_ZTV` begins with
-            // a negative `offset_to_top` (or 0) followed immediately by the `_ZTI*` RTTI pointer.
-            if slot + 1 < max_words
-                && (val == 0 || (val as i64) < 0 && (val as i64) > -0x10_0000)
-                && let Some(next_val) = read_u64(entry_va + 8)
-                && (rtti_addrs.contains(&next_val) || next_val == 0)
-            {
-                break;
-            }
-            // Stop at any non-zero word that is neither an executable code address nor a known
-            // function/pure-virtual symbol (e.g. offset-to-top, vbase/vcall offsets, or RTTI).
-            if val != 0
-                && !is_valid_vtable_slot_target(
-                    val,
-                    &exec_ranges,
-                    &func_sym_by_addr,
-                    &pure_virtual_addrs,
-                )
-            {
-                break;
-            }
-            slot_targets.push(val);
-        }
+        let total_words = (sym_size / 8) as usize;
+        let (slot_targets, secondary_vtables) = parse_ztv_words(
+            sym_addr,
+            total_words,
+            &read_u64,
+            &rtti_addrs,
+            &exec_ranges,
+            &func_sym_by_addr,
+            &pure_virtual_addrs,
+        );
+
         ztv_by_class.insert(
             qn,
             ZtvSymbolInfo {
                 symbol_name: sym_name,
                 vtable_address: vptr_addr,
                 slot_targets,
+                secondary_vtables,
             },
         );
     }
@@ -230,11 +220,110 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
     }
 }
 
+fn is_secondary_header(
+    word_idx: usize,
+    total_words: usize,
+    entry_va: u64,
+    val: u64,
+    read_u64: &impl Fn(u64) -> Option<u64>,
+    rtti_addrs: &HashSet<u64>,
+) -> bool {
+    let off = val as i64;
+    word_idx + 1 < total_words
+        && off < 0
+        && off > -0x10_0000
+        && read_u64(entry_va + 8).is_some_and(|next_val| rtti_addrs.contains(&next_val))
+}
+
+fn parse_ztv_words(
+    sym_addr: u64,
+    total_words: usize,
+    read_u64: &impl Fn(u64) -> Option<u64>,
+    rtti_addrs: &HashSet<u64>,
+    exec_ranges: &[(u64, u64)],
+    func_sym_by_addr: &HashMap<u64, String>,
+    pure_virtual_addrs: &HashSet<u64>,
+) -> (Vec<u64>, Vec<SecondaryVtableInfo>) {
+    let mut slot_targets = Vec::with_capacity(total_words.saturating_sub(2));
+    let mut word_idx = 2usize; // start at vptr_addr = sym_addr + 0x10 (word 2)
+
+    while word_idx < total_words {
+        let entry_va = sym_addr + (word_idx as u64) * 8;
+        let Some(val) = read_u64(entry_va) else {
+            break;
+        };
+        if is_secondary_header(word_idx, total_words, entry_va, val, read_u64, rtti_addrs) {
+            break;
+        }
+        if val != 0
+            && !is_valid_vtable_slot_target(
+                val,
+                exec_ranges,
+                func_sym_by_addr,
+                pure_virtual_addrs,
+            )
+        {
+            break;
+        }
+        slot_targets.push(val);
+        word_idx += 1;
+    }
+
+    let mut secondary_vtables = Vec::new();
+    while word_idx + 1 < total_words {
+        let entry_va = sym_addr + (word_idx as u64) * 8;
+        let Some(val) = read_u64(entry_va) else {
+            break;
+        };
+        if is_secondary_header(word_idx, total_words, entry_va, val, read_u64, rtti_addrs) {
+            let off = val as i64;
+            let sec_vptr_addr = entry_va + 0x10;
+            word_idx += 2;
+            let mut sec_slots = Vec::new();
+            while word_idx < total_words {
+                let slot_va = sym_addr + (word_idx as u64) * 8;
+                let Some(sval) = read_u64(slot_va) else {
+                    break;
+                };
+                if is_secondary_header(word_idx, total_words, slot_va, sval, read_u64, rtti_addrs) {
+                    break;
+                }
+                if sval != 0
+                    && !is_valid_vtable_slot_target(
+                        sval,
+                        exec_ranges,
+                        func_sym_by_addr,
+                        pure_virtual_addrs,
+                    )
+                {
+                    break;
+                }
+                sec_slots.push(sval);
+                word_idx += 1;
+            }
+            while sec_slots.last() == Some(&0) {
+                sec_slots.pop();
+            }
+            if sec_slots.iter().any(|&v| v != 0) {
+                secondary_vtables.push(SecondaryVtableInfo {
+                    offset_to_top: off,
+                    vtable_address: sec_vptr_addr,
+                    slot_targets: sec_slots,
+                });
+            }
+            continue;
+        }
+        word_idx += 1;
+    }
+
+    (slot_targets, secondary_vtables)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         is_indexable_data_symbol, is_itanium_ctor_symbol, is_valid_vtable_slot_target,
-        parse_itanium_ztv_name,
+        parse_itanium_ztv_name, parse_ztv_words,
     };
     use object::SymbolKind;
     use std::collections::{HashMap, HashSet};
@@ -373,5 +462,60 @@ mod tests {
             &func_syms,
             &pure_virt
         ));
+    }
+
+    #[test]
+    fn test_parse_ztv_words_secondary_splitting_padding_and_resync() {
+        let sym_addr = 0x37d_1000u64;
+        let rtti_addr = 0x380_0000u64;
+        let exec_ranges = vec![(0x40_1000u64, 0x200_0000u64)];
+        let func_syms = HashMap::new();
+        let pure_virt = HashSet::new();
+        let mut rtti_addrs = HashSet::new();
+        rtti_addrs.insert(rtti_addr);
+
+        let words: Vec<u64> = vec![
+            0,
+            rtti_addr,
+            0x40_2000,
+            0x40_2010,
+            (-48i64) as u64,
+            rtti_addr,
+            0x40_3000,
+            0x40_3010,
+            0,
+            0x20,
+            (-96i64) as u64,
+            rtti_addr,
+            0,
+            (-128i64) as u64,
+            rtti_addr,
+            0x40_4000,
+        ];
+        let read_u64 = |va: u64| -> Option<u64> {
+            let off = va.checked_sub(sym_addr)? as usize;
+            if off % 8 != 0 {
+                return None;
+            }
+            words.get(off / 8).copied()
+        };
+
+        let (primary, secondaries) = parse_ztv_words(
+            sym_addr,
+            words.len(),
+            &read_u64,
+            &rtti_addrs,
+            &exec_ranges,
+            &func_syms,
+            &pure_virt,
+        );
+        assert_eq!(primary, vec![0x40_2000, 0x40_2010]);
+        assert_eq!(secondaries.len(), 2);
+        assert_eq!(secondaries[0].offset_to_top, -48);
+        assert_eq!(secondaries[0].vtable_address, sym_addr + 6 * 8);
+        assert_eq!(secondaries[0].slot_targets, vec![0x40_3000, 0x40_3010]);
+        assert_eq!(secondaries[1].offset_to_top, -128);
+        assert_eq!(secondaries[1].vtable_address, sym_addr + 15 * 8);
+        assert_eq!(secondaries[1].slot_targets, vec![0x40_4000]);
     }
 }

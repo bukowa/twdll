@@ -22,6 +22,7 @@ from twdll.domain import (
     DwarfInlineRow,
     DwarfMemberRow,
     DwarfParameterRow,
+    DwarfSecondaryVtableRow,
     DwarfTypeRow,
     DwarfVariableRow,
     DwarfVtableEntryRow,
@@ -186,6 +187,15 @@ CREATE TABLE IF NOT EXISTS dwarf_vtable_entries (
     target_address INTEGER,
     is_pure_virtual INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (class_type_id, slot_index)
+);
+
+CREATE TABLE IF NOT EXISTS dwarf_secondary_vtables (
+    class_type_id INTEGER NOT NULL,
+    vtable_address INTEGER NOT NULL,
+    offset_to_top INTEGER NOT NULL,
+    slot_index INTEGER NOT NULL,
+    target_address INTEGER NOT NULL,
+    PRIMARY KEY (class_type_id, vtable_address, slot_index)
 );
 
 CREATE TABLE IF NOT EXISTS dwarf_enumerators (
@@ -686,6 +696,27 @@ def load_dwarf_struct_layouts(
         vtables,
         tuple(_row_to_dwarf_member(r) for r in member_rows),
         tuple(_row_to_dwarf_inheritance(r) for r in inheritance_rows),
+    )
+
+
+def load_dwarf_secondary_vtables(
+    staging_path: Path,
+) -> tuple[DwarfSecondaryVtableRow, ...]:
+    """Pass 2 loader: stream secondary vtable entries ordered by class, address, and slot."""
+    with closing(sqlite3.connect(staging_path)) as conn:
+        rows = conn.execute(
+            "SELECT class_type_id, vtable_address, offset_to_top, slot_index, target_address "
+            "FROM dwarf_secondary_vtables ORDER BY class_type_id, vtable_address, slot_index"
+        ).fetchall()
+    return tuple(
+        DwarfSecondaryVtableRow(
+            class_type_id=int(str(r[0])),
+            vtable_address=int(str(r[1])),
+            offset_to_top=int(str(r[2])),
+            slot_index=int(str(r[3])),
+            target_address=int(str(r[4])),
+        )
+        for r in rows
     )
 
 

@@ -183,6 +183,7 @@ def _run_passes_sequentially(program: Any, db_path: Path) -> dict[str, Any]:
     )
 
     vtables, members, inheritances = database.load_dwarf_struct_layouts(db_path)
+    sec_vtables = database.load_dwarf_secondary_vtables(db_path)
     vt_funcs, vt_params = database.load_dwarf_vtable_function_signatures(db_path)
     globals_ = database.load_dwarf_globals(db_path)
     p2 = _ghidra.pass2_vtables_and_structs(
@@ -193,12 +194,13 @@ def _run_passes_sequentially(program: Any, db_path: Path) -> dict[str, Any]:
             members=members,
             inheritances=inheritances,
             vtables=vtables,
+            secondary_vtables=sec_vtables,
             vtable_funcs=vt_funcs,
             vtable_params=vt_params,
             globals_=globals_,
         ),
     )
-    del vtables, members, inheritances, vt_funcs, vt_params, globals_
+    del vtables, sec_vtables, members, inheritances, vt_funcs, vt_params, globals_
     print(f"[{time.monotonic() - t0:6.2f}s] Pass 2 complete", flush=True)
 
     funcs, params = database.load_dwarf_function_signatures(db_path)

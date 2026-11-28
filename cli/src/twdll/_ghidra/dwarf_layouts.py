@@ -17,6 +17,7 @@ from twdll.domain import (
     DwarfParameterRow,
     DwarfPassName,
     DwarfPassStats,
+    DwarfSecondaryVtableRow,
     DwarfTypeRow,
     DwarfVtableEntryRow,
 )
@@ -29,6 +30,7 @@ class DwarfLayoutInputs:
     members: tuple[DwarfMemberRow, ...]
     inheritances: tuple[DwarfInheritanceRow, ...]
     vtables: tuple[DwarfVtableEntryRow, ...]
+    secondary_vtables: tuple[DwarfSecondaryVtableRow, ...]
     vtable_funcs: dict[int, DwarfFunctionRow]
     vtable_params: dict[int, tuple[DwarfParameterRow, ...]]
     globals_: tuple[DwarfGlobalRow, ...]
@@ -136,6 +138,82 @@ def _stamp_vtable_at_addr(
         lctx.stats.record_error("vtbl_stamp_err", trow.qualified_name, exc)
 
 
+@dataclass(frozen=True, slots=True)
+class _SecVtblTarget:
+    type_row: DwarfTypeRow
+    vtable_address: int
+    offset_to_top: int
+    entries: list[DwarfSecondaryVtableRow]
+
+
+def _populate_and_stamp_one_sec_vtbl(
+    lctx: _LayoutCtx,
+    target: _SecVtblTarget,
+    ztv_ranges: list[tuple[int, int]],
+) -> None:
+    trow = target.type_row
+    vtable_addr = target.vtable_address
+    ns, leaf = split_cpp_namespace(trow.qualified_name)
+    cat = make_category_path(lctx.category_path_cls, ns)
+    max_slot = max(e.slot_index for e in target.entries)
+    vt_len = (max_slot + 1) * 8
+    if vt_len <= 0:
+        return
+    if _ranges_overlap(vtable_addr, vtable_addr + vt_len, ztv_ranges):
+        lctx.stats.inc("sec_vtbl_skipped_overlap")
+        return
+
+    sec_name = f"{leaf}_vtbl_sec_{abs(target.offset_to_top):x}"
+    vt_struct = lctx.struct_cls(cat, sec_name, vt_len)
+    for e in target.entries:
+        slot_off = e.slot_index * 8
+        if slot_off >= 0 and slot_off + 8 <= vt_len:
+            try:
+                vt_struct.replaceAtOffset(
+                    slot_off, lctx.default_ptr_dt, 8, f"slot_{e.slot_index}", None
+                )
+            except Exception as exc:
+                lctx.stats.record_error(
+                    "sec_vtbl_slot_err", f"{trow.qualified_name}::{sec_name}", exc
+                )
+
+    added_vt = lctx.dtm.addDataType(vt_struct, lctx.conflict_replace)
+    try:
+        addr = lctx.addr_space.getAddress(vtable_addr)
+        end_addr = addr.add(vt_len - 1)
+        block = lctx.mem.getBlock(addr)
+        if block is not None and block.isInitialized() and lctx.mem.getBlock(end_addr) == block:
+            lctx.listing.clearCodeUnits(addr, end_addr, False)
+            lctx.listing.createData(addr, added_vt)
+            ztv_ranges.append((vtable_addr, vtable_addr + vt_len))
+            lctx.stats.inc("sec_vtbl_stamped")
+    except Exception as exc:
+        lctx.stats.record_error("sec_vtbl_stamp_err", f"{trow.qualified_name}::{sec_name}", exc)
+
+
+def _stamp_secondary_vtables(
+    lctx: _LayoutCtx,
+    ztv_ranges: list[tuple[int, int]],
+) -> None:
+    sec_groups: dict[tuple[int, int, int], list[DwarfSecondaryVtableRow]] = defaultdict(list)
+    for sv in lctx.inputs.secondary_vtables:
+        sec_groups[(sv.class_type_id, sv.vtable_address, sv.offset_to_top)].append(sv)
+
+    for (ctid, vtable_addr, off_to_top), entries in sec_groups.items():
+        trow = lctx.inputs.type_rows.get(ctid)
+        if trow is not None:
+            _populate_and_stamp_one_sec_vtbl(
+                lctx,
+                _SecVtblTarget(
+                    type_row=trow,
+                    vtable_address=vtable_addr,
+                    offset_to_top=off_to_top,
+                    entries=entries,
+                ),
+                ztv_ranges,
+            )
+
+
 def _build_vtable_structs(lctx: _LayoutCtx) -> tuple[dict[int, Any], list[tuple[int, int]]]:
     vtbl_ptr_map: dict[int, Any] = {}
     ztv_ranges: list[tuple[int, int]] = []
@@ -166,6 +244,8 @@ def _build_vtable_structs(lctx: _LayoutCtx) -> tuple[dict[int, Any], list[tuple[
         vtbl_ptr_map[ctid] = lctx.dtm.getPointer(added_vt, 8)
         lctx.stats.inc("vtbl_structs")
         _stamp_vtable_at_addr(lctx, trow, added_vt, ztv_ranges)
+
+    _stamp_secondary_vtables(lctx, ztv_ranges)
     return vtbl_ptr_map, ztv_ranges
 
 

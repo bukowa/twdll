@@ -167,20 +167,42 @@ def _get_ptr_to_member_func_dt(pctx: _Pass1Ctx) -> Any:
     return pctx.ptm_func_dt
 
 
+def is_sentinel_enumerator_name(name: str) -> bool:
+    upper = name.upper()
+    return (
+        upper.startswith(("LAST_", "FIRST_", "MIN_", "MAX_", "NUM_"))
+        or upper.endswith(("_COUNT", "_LAST", "_FIRST", "_MIN", "_MAX", "_NUM"))
+        or upper in ("LAST", "FIRST", "MIN", "MAX", "NUM", "COUNT")
+    )
+
+
 def _add_enum_shell(pctx: _Pass1Ctx, t: DwarfTypeRow, cat: Any, leaf: str) -> Any:
     enum_cls = lifecycle.jclass("ghidra.program.model.data.EnumDataType")
     sz = t.byte_size if t.byte_size in (1, 2, 4, 8) else 4
     ed = enum_cls(cat, leaf, sz)
+
+    # Deduplicate: group by 64-bit normalized value, prefer non-sentinel, tie-break by ordinal
+    candidates_by_val: dict[int, list[DwarfEnumeratorRow]] = defaultdict(list)
     for ev in pctx.enums_by_tid.get(t.type_id, ()):
         val = ev.value
         if val >= (1 << 63):
             val -= 1 << 64
         elif val < -(1 << 63):
             val = val & ((1 << 63) - 1)
+        candidates_by_val[val].append(ev)
+
+    for val, ev_list in candidates_by_val.items():
+        chosen = min(
+            ev_list,
+            key=lambda e: (
+                1 if (not e.name or is_sentinel_enumerator_name(e.name)) else 0,
+                e.ordinal,
+            ),
+        )
         try:
-            ed.add(ev.name or f"ENUM_{ev.ordinal}", val)
+            ed.add(chosen.name or f"ENUM_{chosen.ordinal}", val)
         except Exception as exc:
-            pctx.stats.record_error("enum_add_err", f"{t.qualified_name}::{ev.name}", exc)
+            pctx.stats.record_error("enum_add_err", f"{t.qualified_name}::{chosen.name}", exc)
     pctx.stats.inc("enums_created")
     return pctx.dtm.addDataType(ed, pctx.handler)
 

@@ -18,6 +18,7 @@ from twdll.database import (
     load_dwarf_function_signatures,
     load_dwarf_globals,
     load_dwarf_locals_and_inlines,
+    load_dwarf_secondary_vtables,
     load_dwarf_struct_layouts,
     load_dwarf_type_shells,
     load_dwarf_vtable_function_signatures,
@@ -233,6 +234,7 @@ def test_staging_db_lifecycle_and_wal_cleanup(tmp_path: Path, host_os: HostOS) -
         "dwarf_inlines",
         "dwarf_members",
         "dwarf_parameters",
+        "dwarf_secondary_vtables",
         "dwarf_types",
         "dwarf_units",
         "dwarf_variables",
@@ -460,3 +462,30 @@ def test_dwarf_globals_unique_address_constraint(tmp_path: Path) -> None:
             "byte_size, is_static_member) "
             "VALUES (501, 1, 5755040, NULL, 'dup_global', 1, 64, 0)"
         )
+
+
+def test_dwarf_secondary_vtables_loader_roundtrip(tmp_path: Path) -> None:
+    paths = WorkspaceContext.from_root(tmp_path).paths
+    staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
+    init_extract_staging_db(staging, include_dwarf=True)
+    _seed_sample_dwarf_rows(staging)
+
+    with closing(sqlite3.connect(staging)) as conn:
+        conn.executemany(
+            "INSERT INTO dwarf_secondary_vtables "
+            "(class_type_id, vtable_address, offset_to_top, slot_index, target_address) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                (1, 0x37D1138, -48, 1, 0x7BD910),
+                (1, 0x37D1138, -48, 0, 0x7BD900),
+                (1, 0x37D1100, -16, 0, 0x7BD800),
+            ],
+        )
+        conn.commit()
+
+    rows = load_dwarf_secondary_vtables(staging)
+    assert [(r.class_type_id, r.vtable_address, r.offset_to_top, r.slot_index) for r in rows] == [
+        (1, 0x37D1100, -16, 0),
+        (1, 0x37D1138, -48, 0),
+        (1, 0x37D1138, -48, 1),
+    ]

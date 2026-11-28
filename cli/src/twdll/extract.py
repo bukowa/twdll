@@ -182,6 +182,7 @@ def _run_dwarf_passes(
 
     _emit(on_progress, f"{prefix}: DWARF Pass 2 (layouts & vtables)...", task_key="extract_detail")
     vtables, members, inheritances = database.load_dwarf_struct_layouts(staging_path)
+    sec_vtables = database.load_dwarf_secondary_vtables(staging_path)
     vt_funcs, vt_params = database.load_dwarf_vtable_function_signatures(staging_path)
     globals_ = database.load_dwarf_globals(staging_path)
     p2 = pass2_vtables_and_structs(
@@ -192,12 +193,13 @@ def _run_dwarf_passes(
             members=members,
             inheritances=inheritances,
             vtables=vtables,
+            secondary_vtables=sec_vtables,
             vtable_funcs=vt_funcs,
             vtable_params=vt_params,
             globals_=globals_,
         ),
     )
-    del vtables, members, inheritances, vt_funcs, vt_params, globals_
+    del vtables, sec_vtables, members, inheritances, vt_funcs, vt_params, globals_
 
     _emit(on_progress, f"{prefix}: DWARF Pass 3 (signatures)...", task_key="extract_detail")
     funcs, params = database.load_dwarf_function_signatures(staging_path)

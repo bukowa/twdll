@@ -17,6 +17,7 @@ from twdll.domain import Address, DecompileStatus, PseudocodeRow
 @dataclass(frozen=True, slots=True)
 class DecompileOptions:
     timeout_seconds: int = 30
+    retry_timeout_seconds: int = 90
     recycle_every: int = 2000
     max_workers: int = 1
 
@@ -132,6 +133,7 @@ class _WorkerPoolState:
         self._local = threading.local()
         self._lock = threading.Lock()
         self._workers: list[_DecompileWorker] = []
+        self._cancelled = threading.Event()
 
     def _get_worker(self) -> _DecompileWorker:
         worker: _DecompileWorker | None = getattr(self._local, "worker", None)
@@ -148,8 +150,58 @@ class _WorkerPoolState:
             worker.dispose()
             self._local.worker = None
 
+    def _execute_retry(
+        self,
+        gh_func: Any,
+        addr: Address,
+        started: float,
+    ) -> PseudocodeRow | None:
+        if self._cancelled.is_set():
+            return None
+        if self._options.retry_timeout_seconds <= self._options.timeout_seconds:
+            return None
+        try:
+            retry_worker = self._get_worker()
+            if self._cancelled.is_set():
+                self._recycle_worker()
+                return None
+            res = retry_worker.decompile_function(gh_func, self._options.retry_timeout_seconds)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            retry_row, retry_failed = _result_to_row(addr, res, elapsed_ms)
+            retry_worker.count += 1
+            if retry_failed or retry_worker.count >= self._options.recycle_every:
+                self._recycle_worker()
+            return retry_row
+        except Exception as retry_exc:
+            self._recycle_worker()
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            retry_msg = f"{type(retry_exc).__name__}: {retry_exc}"
+            status = (
+                DecompileStatus.TIMEOUT if "timeout" in retry_msg.lower() else DecompileStatus.ERROR
+            )
+            return PseudocodeRow(addr, status, None, retry_msg, 0, elapsed_ms)
+
+    def _handle_decompile_exception(
+        self,
+        exc: Exception,
+        addr: Address,
+        started: float,
+        gh_func: Any = None,
+    ) -> PseudocodeRow:
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        self._recycle_worker()
+        msg = f"{type(exc).__name__}: {exc}"
+        is_timeout = "timeout" in msg.lower()
+        if is_timeout and gh_func is not None:
+            retried = self._execute_retry(gh_func, addr, started)
+            if retried is not None:
+                return retried
+        status = DecompileStatus.TIMEOUT if is_timeout else DecompileStatus.ERROR
+        return PseudocodeRow(addr, status, None, msg, 0, elapsed_ms)
+
     def decompile_one(self, addr: Address) -> PseudocodeRow:
         started = time.monotonic()
+        gh_func: Any = None
         try:
             gh_func = self._fm.getFunctionAt(self._addr_space.getAddress(int(addr)))
             if gh_func is None:
@@ -161,15 +213,17 @@ class _WorkerPoolState:
             worker.count += 1
             if failed or worker.count >= self._options.recycle_every:
                 self._recycle_worker()
+
+            if row.status == DecompileStatus.TIMEOUT:
+                retried = self._execute_retry(gh_func, addr, started)
+                if retried is not None:
+                    return retried
             return row
         except Exception as exc:
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            self._recycle_worker()
-            msg = f"{type(exc).__name__}: {exc}"
-            status = DecompileStatus.TIMEOUT if "timeout" in msg.lower() else DecompileStatus.ERROR
-            return PseudocodeRow(addr, status, None, msg, 0, elapsed_ms)
+            return self._handle_decompile_exception(exc, addr, started, gh_func)
 
     def cancel_all(self) -> None:
+        self._cancelled.set()
         with self._lock:
             workers = list(self._workers)
         for worker in workers:
