@@ -1,0 +1,14 @@
+{
+  "description": "Verified compiler (-O2) and Ghidra limitations excluded from pseudocode audit findings.",
+  "ignored_warning_substrings": [
+    "Globals starting with '_' overlap smaller symbols at the same address"
+  ],
+  "ignored_patterns": [
+    "PROVEN_PADDING_GAP offsets explicitly listed in DWARF-FACTS",
+    "Placement-new card8 m_data[...] byte buffers (m_player_slots, m_order_queue, CA::String)",
+    "External libsteam_api.so forward declarations (MP_STEAM::ISteam*)",
+    "-O2 SIMD/x87/bitfield word-load idioms (CONCAT* on vector/float packing, psraw, packssdw)",
+    "-O2 stride loop-induction pointer arithmetic on typed struct arrays whose fields are already resolved nearby",
+    "Intentional void *this on Itanium adjusting thunks (_ZThn* / _ZTvn*)"
+  ]
+}

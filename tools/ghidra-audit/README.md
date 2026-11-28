@@ -1,8 +1,35 @@
 # `tools/ghidra-audit` — 64-Bit Ghidra Quality Gateway & Audit Pipeline
 
-Lean two-stage pipeline for extracting DWARF-injected Ghidra C pseudocode (`extract_batch.py`), deterministic Tier 0 anomaly/fact pre-scanning (`prescan.py`), parallel `HIGH`-thinking Gemini Flash review, and strict reconciliation (`merge_findings.py`), backed by a single-slot read-only Ghidra snapshot cache (`runs/cache/snapshot.{gpr,rep}`) and 3-layer `pytest` gates.
+Two complementary audit workflows for verifying 64-bit DWARF-injected Ghidra C pseudocode quality:
+
+1. **Pre-Extract Snapshot Audit (Fast Iteration Before Full Extract):**
+   - Extracts small targeted/discovery batches (`extract_batch.py`) against a cached single-slot read-only Ghidra snapshot (`runs/cache/snapshot.{gpr,rep}`), runs deterministic Tier 0 pre-scanning (`prescan.py`), parallel Flash review (`PROMPT_COORDINATOR.md` / `PROMPT_WORKER.md`), and strict reconciliation (`merge_findings.py`), plus 3-layer `pytest` gates (`test_local_gates.py`, `test_audit_harness.py`).
+   - Use this to test DWARF / Pass 1–4 changes quickly without waiting for a full `./twdll extract`.
+
+2. **Full-Extract Pseudocode Audit (`/twdll-pseudocode-audit`):**
+   - Runs directly on the completed full SQLite extract (`.twdll/extract/ghidra_attila_linux_64.sqlite`) with zero JVM startup:
+     - `radar.py`: Scans 100% of extracted functions (~168k), computes a whole-binary cleanliness scoreboard + automatic delta vs. the previous radar run, filters known `-O2`/Ghidra artifacts via `noise_allowlist.json`, and builds targeted + blind gameplay chunks (`runs/radar_<ts>/chunks/`).
+     - `pseudocode_audit_workflow.py`: `run_workflow` script that fans out all chunks in parallel across `flash` workers acting **strictly as observers/catalogers** (verbatim C snippets + visible symptoms only; no fix proposals), aggregating evidence into `runs/latest_report.md`.
+     - `.agents/skills/twdll-pseudocode-audit/SKILL.md`: Project skill that triggers the workflow and instructs the main agent to synthesize a plain-language report and decide fixes with the user.
 
 ## Commands
+
+### A. Full-Extract Pseudocode Audit (After `./twdll extract attila_linux_64`)
+
+1. **Run 100%-binary Ugliness Radar (zero LLM tokens):**
+   ```bash
+   .twdll/uv/venv/bin/python tools/ghidra-audit/radar.py --targeted-chunks 8 --blind-chunks 2 --funcs-per-chunk 12
+   ```
+   Or invoke `/twdll-pseudocode-audit` in chat to run `radar.py` + the parallel Flash observation swarm (`pseudocode_audit_workflow.py`) and produce `runs/latest_report.md`.
+
+2. **Zero-JVM SQLite Golden Set & 100%-binary Census Gate:**
+   ```bash
+   .twdll/uv/venv/bin/python tools/ghidra-audit/verify_extract.py --mode golden
+   .twdll/uv/venv/bin/python tools/ghidra-audit/verify_extract.py --mode census --json
+   .twdll/uv/venv/bin/pytest tools/ghidra-audit/test_extract_gate.py -m local_extract
+   ```
+
+### B. Pre-Extract Snapshot Batch Audit & Local Gates
 
 1. **Rebuild local DWARF SQLite DB (`runs/attila_dwarf.sqlite`):**
    ```bash
