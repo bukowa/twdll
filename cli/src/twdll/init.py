@@ -363,12 +363,15 @@ def _build_cargo_env(rust_dir: Path, tools_dir: Path, host_os: HostOS) -> dict[s
     rustc_exe = "rustc.exe" if host_os is HostOS.WINDOWS else "rustc"
     path_entries = [str(bin_dir)]
     if host_os is HostOS.WINDOWS:
-        portable_mingw = _find_windows_mingw_bin(tools_dir)
-        if portable_mingw is not None:
-            path_entries.append(str(portable_mingw))
         mingw_bin = rust_dir / "lib" / "rustlib" / "x86_64-pc-windows-gnu" / "bin"
         if mingw_bin.is_dir():
             path_entries.append(str(mingw_bin))
+        portable_mingw = _find_windows_mingw_bin(tools_dir)
+        if portable_mingw is not None:
+            env["CC"] = str(portable_mingw / "gcc.exe")
+            ar_exe = portable_mingw / "ar.exe"
+            if ar_exe.is_file():
+                env["AR"] = str(ar_exe)
     existing_path = env.get("PATH", "")
     if existing_path:
         path_entries.append(existing_path)

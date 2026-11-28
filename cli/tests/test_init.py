@@ -727,6 +727,19 @@ def _assert_cargo_env(
     if host_os is HostOS.WINDOWS:
         mingw_bin = str(rust_dir / "lib" / "rustlib" / "x86_64-pc-windows-gnu" / "bin")
         assert mingw_bin in env["PATH"].split(os.pathsep)
+        portable_mingw_bin = tools_dir / "llvm-mingw-20261117-msvcrt-x86_64" / "bin"
+        assert env["CC"] == str(portable_mingw_bin / "gcc.exe")
+        assert env["AR"] == str(portable_mingw_bin / "ar.exe")
+        assert str(portable_mingw_bin) not in env["PATH"].split(os.pathsep)
+
+
+def _setup_fake_portable_mingw(tools_dir: Path, host_os: HostOS) -> None:
+    if host_os is not HostOS.WINDOWS:
+        return
+    portable_mingw = tools_dir / "llvm-mingw-20261117-msvcrt-x86_64" / "bin"
+    portable_mingw.mkdir(parents=True)
+    (portable_mingw / "gcc.exe").write_text("gcc", encoding="utf-8")
+    (portable_mingw / "ar.exe").write_text("ar", encoding="utf-8")
 
 
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
@@ -745,6 +758,7 @@ def test_dwarf_exporter_build_and_stale_rebuild(
         config=WorkspaceConfig(toolchain=ToolchainConfig(rust_dir=rust_dir)),
         host_os=host_os,
     )
+    _setup_fake_portable_mingw(ctx.paths.tools_dir, host_os)
     tc = resolve_toolchain(ctx)
     calls: list[tuple[list[str], dict[str, str]]] = []
 
