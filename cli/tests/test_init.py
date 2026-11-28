@@ -34,6 +34,7 @@ from twdll.domain import (
     ProgressKind,
     StepName,
     ToolchainConfig,
+    ToolName,
     ToolSource,
     WorkspaceConfig,
     WorkspaceContext,
@@ -48,6 +49,7 @@ from twdll.init import (
     clean,
     copy_to_clipboard,
     discover_steamapps_dirs,
+    ensure_dwarf_exporter_built,
     init,
     open_steam_console,
     provision_toolchain,
@@ -167,6 +169,33 @@ def test_steam_discovery_and_staging_across_os(tmp_path: Path, host_os: HostOS) 
     assert paths.staged_binary_path(BinaryName.ATTILA_WINDOWS_32).parent == paths.binaries_dir
 
 
+def _write_fake_rust_tar_gz(destination: Path, host_os: HostOS, scratch_dir: Path) -> None:
+    cargo_exe = "cargo.exe" if host_os is HostOS.WINDOWS else "cargo"
+    rustc_exe = "rustc.exe" if host_os is HostOS.WINDOWS else "rustc"
+    triple = "x86_64-pc-windows-gnu" if host_os is HostOS.WINDOWS else "x86_64-unknown-linux-gnu"
+    top = f"rust-1.95.0-{triple}"
+    rust_scratch = scratch_dir / f"rust_fake_{host_os.value}"
+    rust_scratch.mkdir(parents=True, exist_ok=True)
+    cargo_file = rust_scratch / cargo_exe
+    rustc_file = rust_scratch / rustc_exe
+    manifest_file = rust_scratch / "manifest.in"
+    cargo_file.write_text("echo cargo", encoding="utf-8")
+    rustc_file.write_text("echo rustc", encoding="utf-8")
+    manifest_file.write_text("file:bin/cargo\n", encoding="utf-8")
+    with tarfile.open(destination, "w:gz") as tar:
+        tar.add(cargo_file, arcname=f"{top}/cargo/bin/{cargo_exe}")
+        tar.add(rustc_file, arcname=f"{top}/rustc/bin/{rustc_exe}")
+        tar.add(manifest_file, arcname=f"{top}/cargo/manifest.in")
+        hardlink = tarfile.TarInfo(name=f"{top}/rustc/bin/rustc-link")
+        hardlink.type = tarfile.LNKTYPE
+        hardlink.linkname = f"{top}/rustc/bin/{rustc_exe}"
+        tar.addfile(hardlink)
+        if host_os is HostOS.WINDOWS:
+            gcc_file = rust_scratch / "gcc.exe"
+            gcc_file.write_text("echo gcc", encoding="utf-8")
+            tar.add(gcc_file, arcname=f"{top}/rust-mingw/bin/gcc.exe")
+
+
 def _write_fake_tool_archive(
     url: str,
     destination: Path,
@@ -174,6 +203,9 @@ def _write_fake_tool_archive(
     scratch_dir: Path,
 ) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
+    if "rust" in url.lower():
+        _write_fake_rust_tar_gz(destination, host_os, scratch_dir)
+        return
     if destination.name.endswith(".tar.gz"):
         exe = "java.exe" if host_os is HostOS.WINDOWS else "java"
         inner_file = scratch_dir / exe
@@ -225,6 +257,13 @@ def test_toolchain_provisioning_and_resolution_without_path(
     for tool in ghidra_status.tools:
         assert tool.ready is True
         assert tool.source is ToolSource.PORTABLE
+    rust_root = ghidra_ctx.paths.tools_dir / "rust-1.95.0"
+    rustc_exe = "rustc.exe" if host_os is HostOS.WINDOWS else "rustc"
+    assert (rust_root / "bin" / rustc_exe).is_file()
+    assert (rust_root / "bin" / "rustc-link").is_file()
+    assert not (rust_root / "manifest.in").exists()
+    if host_os is HostOS.WINDOWS:
+        assert (rust_root / "bin" / "gcc.exe").is_file()
 
     ida_default_dir = tmp_path / "ida95"
     ida_default_dir.mkdir()
@@ -617,3 +656,180 @@ def test_discovered_unstaged_binary_instruction_prompts_staging(tmp_path: Path) 
     assert unstaged_status.staged is False
     assert unstaged_status.discovered_path == src
     assert unstaged_status.instruction == "Discovered via twdll.toml; run 'twdll init' to stage."
+
+
+def _setup_fake_rust(rust_dir: Path, host_os: HostOS) -> tuple[str, str]:
+    cargo_exe = "cargo.exe" if host_os is HostOS.WINDOWS else "cargo"
+    rustc_exe = "rustc.exe" if host_os is HostOS.WINDOWS else "rustc"
+    (rust_dir / "bin").mkdir(parents=True)
+    (rust_dir / "bin" / cargo_exe).write_text("cargo", encoding="utf-8")
+    (rust_dir / "bin" / rustc_exe).write_text("rustc", encoding="utf-8")
+    if host_os is HostOS.WINDOWS:
+        (rust_dir / "lib" / "rustlib" / "x86_64-pc-windows-gnu" / "bin").mkdir(parents=True)
+    return cargo_exe, rustc_exe
+
+
+@pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
+def test_rust_dir_toml_roundtrip_and_skip_paths(tmp_path: Path, host_os: HostOS) -> None:
+    rust_dir = tmp_path / "custom_rust"
+    _setup_fake_rust(rust_dir, host_os)
+    ws_root = tmp_path / "workspace"
+    ws_root.mkdir()
+    ctx = replace(
+        WorkspaceContext.from_root(ws_root),
+        config=WorkspaceConfig(toolchain=ToolchainConfig(rust_dir=rust_dir)),
+        host_os=host_os,
+    )
+    save_config(ctx)
+    reloaded = replace(WorkspaceContext.from_root(ws_root), host_os=host_os)
+    assert reloaded.config.toolchain.rust_dir == rust_dir
+    tc = resolve_toolchain(reloaded)
+    rust_loc = next(t for t in tc.tools if t.name is ToolName.RUST)
+    assert rust_loc.ready is True
+    assert rust_loc.source is ToolSource.TOML
+    assert ensure_dwarf_exporter_built(reloaded, tc) is None
+
+    src_dir = ws_root / "tools" / "twdll-dwarf"
+    src_dir.mkdir(parents=True)
+    (src_dir / "Cargo.toml").write_text('[package]\nname = "twdll-dwarf"\n', encoding="utf-8")
+    bad_ctx = replace(
+        reloaded,
+        config=WorkspaceConfig(toolchain=ToolchainConfig(rust_dir=tmp_path / "missing_rust")),
+    )
+    assert ensure_dwarf_exporter_built(bad_ctx, resolve_toolchain(bad_ctx)) is None
+
+
+def _setup_fake_dwarf_source(root: Path) -> tuple[Path, Path]:
+    src_dir = root / "tools" / "twdll-dwarf"
+    (src_dir / "src").mkdir(parents=True)
+    (src_dir / "Cargo.toml").write_text('[package]\nname = "twdll-dwarf"\n', encoding="utf-8")
+    main_rs = src_dir / "src" / "main.rs"
+    main_rs.write_text("fn main() {}\n", encoding="utf-8")
+    return src_dir, main_rs
+
+
+def _assert_cargo_env(
+    env: dict[str, str],
+    rust_dir: Path,
+    tools_dir: Path,
+    host_os: HostOS,
+) -> None:
+    rustc_exe = "rustc.exe" if host_os is HostOS.WINDOWS else "rustc"
+    assert env["RUSTC"] == str(rust_dir / "bin" / rustc_exe)
+    assert env["CARGO_HOME"] == str(tools_dir / "cargo-home")
+    assert "CARGO_TARGET_DIR" not in env
+    assert env["PATH"].startswith(str(rust_dir / "bin"))
+    if host_os is HostOS.WINDOWS:
+        mingw_bin = str(rust_dir / "lib" / "rustlib" / "x86_64-pc-windows-gnu" / "bin")
+        assert mingw_bin in env["PATH"].split(os.pathsep)
+
+
+@pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
+def test_dwarf_exporter_build_and_stale_rebuild(
+    tmp_path: Path,
+    host_os: HostOS,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rust_dir = tmp_path / "custom_rust"
+    cargo_exe, _ = _setup_fake_rust(rust_dir, host_os)
+    dwarf_exe = "twdll-dwarf.exe" if host_os is HostOS.WINDOWS else "twdll-dwarf"
+    src_dir, main_rs = _setup_fake_dwarf_source(tmp_path)
+
+    ctx = replace(
+        WorkspaceContext.from_root(tmp_path),
+        config=WorkspaceConfig(toolchain=ToolchainConfig(rust_dir=rust_dir)),
+        host_os=host_os,
+    )
+    tc = resolve_toolchain(ctx)
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        env = cast("dict[str, str]", kwargs["env"])
+        calls.append((cmd, env))
+        built = src_dir / "target" / "release" / dwarf_exe
+        built.parent.mkdir(parents=True, exist_ok=True)
+        built.write_text("binary", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "external_target"))
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    staged = ensure_dwarf_exporter_built(ctx, tc)
+    assert staged is not None
+    assert staged.is_file()
+    assert len(calls) == 1
+    cmd, env = calls[0]
+    assert cmd[0] == str(rust_dir / "bin" / cargo_exe)
+    _assert_cargo_env(env, rust_dir, ctx.paths.tools_dir, host_os)
+
+    assert ensure_dwarf_exporter_built(ctx, tc) == staged
+    assert len(calls) == 1
+
+    newer_ns = staged.stat().st_mtime_ns + 5_000_000_000
+    os.utime(main_rs, ns=(newer_ns, newer_ns))
+    assert ensure_dwarf_exporter_built(ctx, tc) == staged
+    assert len(calls) == 2
+
+
+def test_dwarf_exporter_build_error_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rust_dir = tmp_path / "rust"
+    (rust_dir / "bin").mkdir(parents=True)
+    (rust_dir / "bin" / "cargo").write_text("cargo", encoding="utf-8")
+    (rust_dir / "bin" / "rustc").write_text("rustc", encoding="utf-8")
+    src_dir = tmp_path / "tools" / "twdll-dwarf"
+    src_dir.mkdir(parents=True)
+    (src_dir / "Cargo.toml").write_text('[package]\nname = "twdll-dwarf"\n', encoding="utf-8")
+
+    ctx = replace(
+        WorkspaceContext.from_root(tmp_path),
+        config=WorkspaceConfig(toolchain=ToolchainConfig(rust_dir=rust_dir)),
+        host_os=HostOS.LINUX,
+    )
+    tc = resolve_toolchain(ctx)
+
+    def fail_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(["cargo"], 101, stdout="", stderr="error: boom\n")
+
+    monkeypatch.setattr(subprocess, "run", fail_run)
+    with pytest.raises(RuntimeError, match="exit 101"):
+        ensure_dwarf_exporter_built(ctx, tc)
+
+    def timeout_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=["cargo"], timeout=600)
+
+    monkeypatch.setattr(subprocess, "run", timeout_run)
+    with pytest.raises(RuntimeError, match="timed out"):
+        ensure_dwarf_exporter_built(ctx, tc)
+
+
+def test_provision_toolchain_ida_provisions_rust_only_when_unconfigured(tmp_path: Path) -> None:
+    downloaded: list[str] = []
+
+    def downloader(url: str, destination: Path, _on_progress: ProgressCallback) -> None:
+        downloaded.append(url)
+        _write_fake_tool_archive(url, destination, HostOS.LINUX, tmp_path)
+
+    ida_ctx = replace(
+        WorkspaceContext.from_root(tmp_path / "ws_ida"),
+        config=WorkspaceConfig(decompiler=Decompiler.IDA),
+        host_os=HostOS.LINUX,
+    )
+    res = provision_toolchain(ida_ctx, downloader=downloader)
+    assert len(downloaded) == 1
+    assert "rust" in downloaded[0].lower()
+    rust_loc = next(t for t in res.tools if t.name is ToolName.RUST)
+    assert rust_loc.ready is True
+
+    downloaded.clear()
+    override_ctx = replace(
+        WorkspaceContext.from_root(tmp_path / "ws_override"),
+        config=WorkspaceConfig(
+            decompiler=Decompiler.IDA,
+            toolchain=ToolchainConfig(rust_dir=tmp_path / "nonexistent_rust"),
+        ),
+        host_os=HostOS.LINUX,
+    )
+    provision_toolchain(override_ctx, downloader=downloader)
+    assert downloaded == []

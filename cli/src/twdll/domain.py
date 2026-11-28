@@ -99,6 +99,7 @@ class ToolName(StrEnum):
     GHIDRA = "ghidra"
     JAVA = "java"
     IDA = "ida"
+    RUST = "rust"
 
 
 class ToolSource(StrEnum):
@@ -236,6 +237,21 @@ JDK_PORTABLE_SPECS: dict[HostOS, PortableArchiveSpec] = {
         url="https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip",
         archive_name="OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip",
         extracted_prefix="jdk-25",
+    ),
+}
+
+RUST_PORTABLE_SPECS: dict[HostOS, PortableArchiveSpec] = {
+    HostOS.LINUX: PortableArchiveSpec(
+        tool=ToolName.RUST,
+        url="https://static.rust-lang.org/dist/rust-1.95.0-x86_64-unknown-linux-gnu.tar.gz",
+        archive_name="rust-1.95.0-x86_64-unknown-linux-gnu.tar.gz",
+        extracted_prefix="rust-1.95.0",
+    ),
+    HostOS.WINDOWS: PortableArchiveSpec(
+        tool=ToolName.RUST,
+        url="https://static.rust-lang.org/dist/rust-1.95.0-x86_64-pc-windows-gnu.tar.gz",
+        archive_name="rust-1.95.0-x86_64-pc-windows-gnu.tar.gz",
+        extracted_prefix="rust-1.95.0",
     ),
 }
 
@@ -404,6 +420,7 @@ class ToolchainConfig:
     ghidra_dir: Path | None = None
     java_home: Path | None = None
     ida_dir: Path | None = None
+    rust_dir: Path | None = None
 
 
 def _default_binary_paths() -> dict[BinaryName, Path | None]:
@@ -719,12 +736,14 @@ class SqlQueryResult:
 
 
 DWARF_EXPORTER_DIR_NAME: Final[str] = "twdll-dwarf"
+DWARF_EXPORTER_SOURCE_REL_DIR: Final[tuple[str, ...]] = ("tools", "twdll-dwarf")
 DWARF_EXPORTER_BUILD_REL_DIR: Final[tuple[str, ...]] = (
     "tools",
     "twdll-dwarf",
     "target",
     "release",
 )
+CARGO_HOME_DIR_NAME: Final[str] = "cargo-home"
 DWARF_EXPORTER_EXECUTABLES: Final[dict[HostOS, str]] = {
     HostOS.LINUX: "twdll-dwarf",
     HostOS.WINDOWS: "twdll-dwarf.exe",
@@ -992,6 +1011,7 @@ def _parse_toolchain_section(raw: dict[str, object]) -> ToolchainConfig:
         ghidra_dir=optional_path(sec.get("ghidra_dir")),
         java_home=optional_path(sec.get("java_home")),
         ida_dir=optional_path(sec.get("ida_dir")),
+        rust_dir=optional_path(sec.get("rust_dir")),
     )
 
 
@@ -1110,6 +1130,9 @@ def _tool_executable(tool: ToolName, tool_dir: Path, host_os: HostOS) -> Path:
             return tool_dir / "bin" / exe
         case ToolName.IDA:
             return _ida_executable(tool_dir, host_os)
+        case ToolName.RUST:
+            exe = "cargo.exe" if host_os is HostOS.WINDOWS else "cargo"
+            return tool_dir / "bin" / exe
 
 
 def _find_prefixed_subdirs(tools_dir: Path, prefix: str) -> tuple[Path, ...]:
@@ -1148,6 +1171,13 @@ def resolve_toolchain(
     ida_dirs: Sequence[Path] | None = None,
 ) -> ToolchainStatus:
     """Resolve active decompiler toolchain without inspecting user PATH."""
+    rust_loc = resolve_tool(
+        tool=ToolName.RUST,
+        configured_dir=ctx.config.toolchain.rust_dir,
+        candidate_dirs=_find_prefixed_subdirs(ctx.paths.tools_dir, "rust-"),
+        fallback_source=ToolSource.PORTABLE,
+        host_os=ctx.host_os,
+    )
     match ctx.decompiler:
         case Decompiler.GHIDRA:
             ghidra_loc = resolve_tool(
@@ -1164,7 +1194,7 @@ def resolve_toolchain(
                 fallback_source=ToolSource.PORTABLE,
                 host_os=ctx.host_os,
             )
-            tools = (ghidra_loc, java_loc)
+            tools = (ghidra_loc, java_loc, rust_loc)
             return ToolchainStatus(
                 decompiler=Decompiler.GHIDRA,
                 ready=all(t.ready for t in tools),
@@ -1183,8 +1213,9 @@ def resolve_toolchain(
                 fallback_source=ToolSource.DEFAULT_DIR,
                 host_os=ctx.host_os,
             )
+            tools = (ida_loc, rust_loc)
             return ToolchainStatus(
                 decompiler=Decompiler.IDA,
-                ready=ida_loc.ready,
-                tools=(ida_loc,),
+                ready=all(t.ready for t in tools),
+                tools=tools,
             )

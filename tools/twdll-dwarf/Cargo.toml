@@ -9,3 +9,4 @@ object = "0.40.0"
 memmap2 = "0.9.12"
 fnv = "1.0.7"
 libc = "0.2.191"
+libsqlite3-sys = { version = "0.30", features = ["bundled"] }

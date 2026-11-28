@@ -49,6 +49,7 @@ from twdll.domain import (
     ProgressKind,
     StepSummary,
     ToolchainStatus,
+    ToolName,
     WorkspaceContext,
     active_binaries,
     noop_progress,
@@ -333,7 +334,10 @@ def _prompt_decompiler(ctx: WorkspaceContext) -> WorkspaceContext:
     )
     decompiler = Decompiler(chosen_raw)
     updated_ctx = replace(ctx, config=replace(ctx.config, decompiler=decompiler))
-    if decompiler is not Decompiler.IDA or resolve_toolchain(updated_ctx).ready:
+    ida_ready = any(
+        t.name is ToolName.IDA and t.ready for t in resolve_toolchain(updated_ctx).tools
+    )
+    if decompiler is not Decompiler.IDA or ida_ready:
         return updated_ctx
     ida_raw = Prompt.ask(
         "[yellow]IDA 9.5 directory not auto-detected. Enter path (Enter to skip)[/]",

@@ -25,7 +25,8 @@ const SQLITE_DONE: c_int = 101;
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_TRANSIENT: isize = -1;
 
-#[link(name = "sqlite3")]
+extern crate libsqlite3_sys;
+
 unsafe extern "C" {
     fn sqlite3_open_v2(
         filename: *const c_char,

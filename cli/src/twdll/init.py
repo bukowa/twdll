@@ -22,8 +22,13 @@ import vdf
 
 from twdll.domain import (
     BINARY_SPECS,
+    CARGO_HOME_DIR_NAME,
+    DWARF_EXPORTER_DIR_NAME,
+    DWARF_EXPORTER_EXECUTABLES,
+    DWARF_EXPORTER_SOURCE_REL_DIR,
     GHIDRA_PORTABLE_SPEC,
     JDK_PORTABLE_SPECS,
+    RUST_PORTABLE_SPECS,
     STEAM_CONSOLE_URL,
     BinaryArch,
     BinaryName,
@@ -89,6 +94,7 @@ def format_config_toml(config: WorkspaceConfig) -> str:
             f"ghidra_dir = {_escape_toml_path(config.toolchain.ghidra_dir)}",
             f"java_home = {_escape_toml_path(config.toolchain.java_home)}",
             f"ida_dir = {_escape_toml_path(config.toolchain.ida_dir)}",
+            f"rust_dir = {_escape_toml_path(config.toolchain.rust_dir)}",
             "",
         ]
     )
@@ -195,6 +201,67 @@ def unpack_portable_archive(
     _unpack_zip(archive_path, tools_dir, on_progress)
 
 
+_RUST_INSTALL_SUBDIRS = frozenset({"bin", "lib", "libexec", "share", "etc"})
+_CARGO_BUILD_TIMEOUT_SECONDS = 600
+
+
+def _rewrite_rust_member_path(raw_name: str, target_prefix: str) -> str | None:
+    parts = Path(raw_name).parts
+    if len(parts) >= 3 and parts[2] in _RUST_INSTALL_SUBDIRS:
+        return "/".join((target_prefix, *parts[2:]))
+    return None
+
+
+def _extract_rust_member(
+    tar: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    staging_name: str,
+    tools_dir: Path,
+) -> None:
+    new_name = _rewrite_rust_member_path(member.name, staging_name)
+    if new_name is None:
+        return
+    member.name = new_name
+    if member.islnk():
+        new_link = _rewrite_rust_member_path(member.linkname, staging_name)
+        if new_link is not None:
+            member.linkname = new_link
+    tar.extract(member, tools_dir, set_attrs=True, filter="data")
+
+
+def _unpack_rust_tar_gz(
+    archive_path: Path,
+    target_prefix: str,
+    tools_dir: Path,
+    on_progress: ProgressCallback,
+) -> None:
+    """Merge official Rust standalone tarball component trees atomically into `tools_dir`."""
+    task_key = f"extract:{archive_path.name}"
+    label = f"Extracting {archive_path.name}"
+    staging_name = f".{target_prefix}.staging"
+    staging_dir = tools_dir / staging_name
+    final_dir = tools_dir / target_prefix
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    try:
+        with tarfile.open(archive_path, "r:gz") as tar:
+            members = tar.getmembers()
+            total = len(members)
+            on_progress(ProgressEvent(ProgressKind.EXTRACT_ARCHIVE, task_key, label, 0, total))
+            for idx, member in enumerate(members, start=1):
+                _extract_rust_member(tar, member, staging_name, tools_dir)
+                if idx == total or idx % 50 == 0:
+                    on_progress(
+                        ProgressEvent(ProgressKind.EXTRACT_ARCHIVE, task_key, label, idx, total)
+                    )
+        if final_dir.exists():
+            shutil.rmtree(final_dir)
+        staging_dir.replace(final_dir)
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+
 def _download_and_extract(
     spec: PortableArchiveSpec,
     tools_dir: Path,
@@ -205,7 +272,10 @@ def _download_and_extract(
     archive_path = tools_dir / spec.archive_name
     downloader(spec.url, archive_path, on_progress)
     try:
-        unpack_portable_archive(archive_path, tools_dir, on_progress)
+        if spec.tool is ToolName.RUST:
+            _unpack_rust_tar_gz(archive_path, spec.extracted_prefix, tools_dir, on_progress)
+        else:
+            unpack_portable_archive(archive_path, tools_dir, on_progress)
     finally:
         if archive_path.is_file():
             archive_path.unlink()
@@ -216,23 +286,124 @@ def provision_toolchain(
     downloader: Downloader = _default_download,
     on_progress: ProgressCallback = noop_progress,
 ) -> ToolchainStatus:
-    """Provision missing portable Ghidra 12.2 + JDK 25 into `.twdll/init/tools/`."""
+    """Provision missing portable Ghidra 12.2, JDK 25, and Rust into `.twdll/init/tools/`."""
     current = resolve_toolchain(ctx)
-    if current.ready or ctx.decompiler is not Decompiler.GHIDRA:
+    if current.ready:
         return current
 
     by_name = {tool.name: tool for tool in current.tools}
-    if not by_name[ToolName.GHIDRA].ready and ctx.config.toolchain.ghidra_dir is None:
-        _download_and_extract(GHIDRA_PORTABLE_SPEC, ctx.paths.tools_dir, downloader, on_progress)
-    if not by_name[ToolName.JAVA].ready and ctx.config.toolchain.java_home is None:
+    if ctx.decompiler is Decompiler.GHIDRA:
+        if not by_name[ToolName.GHIDRA].ready and ctx.config.toolchain.ghidra_dir is None:
+            _download_and_extract(
+                GHIDRA_PORTABLE_SPEC, ctx.paths.tools_dir, downloader, on_progress
+            )
+        if not by_name[ToolName.JAVA].ready and ctx.config.toolchain.java_home is None:
+            _download_and_extract(
+                JDK_PORTABLE_SPECS[ctx.host_os],
+                ctx.paths.tools_dir,
+                downloader,
+                on_progress,
+            )
+    rust_tool = by_name.get(ToolName.RUST)
+    if rust_tool is not None and not rust_tool.ready and ctx.config.toolchain.rust_dir is None:
         _download_and_extract(
-            JDK_PORTABLE_SPECS[ctx.host_os],
+            RUST_PORTABLE_SPECS[ctx.host_os],
             ctx.paths.tools_dir,
             downloader,
             on_progress,
         )
 
     return resolve_toolchain(ctx)
+
+
+def _is_dwarf_exporter_stale(source_dir: Path, staged_bin: Path) -> bool:
+    if not staged_bin.is_file():
+        return True
+    bin_mtime = staged_bin.stat().st_mtime_ns
+    candidates = [source_dir / "Cargo.toml", source_dir / "Cargo.lock"]
+    src_dir = source_dir / "src"
+    if src_dir.is_dir():
+        candidates.extend(src_dir.rglob("*.rs"))
+    return any(path.is_file() and path.stat().st_mtime_ns > bin_mtime for path in candidates)
+
+
+def _build_cargo_env(rust_dir: Path, cargo_home: Path, host_os: HostOS) -> dict[str, str]:
+    env = os.environ.copy()
+    bin_dir = rust_dir / "bin"
+    rustc_exe = "rustc.exe" if host_os is HostOS.WINDOWS else "rustc"
+    path_entries = [str(bin_dir)]
+    if host_os is HostOS.WINDOWS:
+        mingw_bin = rust_dir / "lib" / "rustlib" / "x86_64-pc-windows-gnu" / "bin"
+        if mingw_bin.is_dir():
+            path_entries.append(str(mingw_bin))
+    existing_path = env.get("PATH", "")
+    if existing_path:
+        path_entries.append(existing_path)
+    env["PATH"] = os.pathsep.join(path_entries)
+    env["RUSTC"] = str(bin_dir / rustc_exe)
+    env["CARGO_HOME"] = str(cargo_home)
+    env.pop("CARGO_TARGET_DIR", None)
+    return env
+
+
+def ensure_dwarf_exporter_built(
+    ctx: WorkspaceContext,
+    toolchain: ToolchainStatus,
+    on_progress: ProgressCallback = noop_progress,
+) -> Path | None:
+    """Build and stage `twdll-dwarf` when sources exist, Rust is ready, and binary is stale."""
+    source_dir = ctx.root.joinpath(*DWARF_EXPORTER_SOURCE_REL_DIR)
+    manifest = source_dir / "Cargo.toml"
+    if not manifest.is_file():
+        return None
+
+    rust_dir = next(
+        (t.path for t in toolchain.tools if t.name is ToolName.RUST and t.ready and t.path),
+        None,
+    )
+    if rust_dir is None:
+        return None
+
+    exe = DWARF_EXPORTER_EXECUTABLES[ctx.host_os]
+    staged_bin = ctx.paths.tools_dir / DWARF_EXPORTER_DIR_NAME / exe
+    if not _is_dwarf_exporter_stale(source_dir, staged_bin):
+        return staged_bin
+
+    on_progress(ProgressEvent(ProgressKind.STEP, "build:twdll-dwarf", "Building twdll-dwarf", 0, 1))
+    cargo_exe = "cargo.exe" if ctx.host_os is HostOS.WINDOWS else "cargo"
+    env = _build_cargo_env(rust_dir, ctx.paths.tools_dir / CARGO_HOME_DIR_NAME, ctx.host_os)
+    try:
+        proc = subprocess.run(
+            [
+                str(rust_dir / "bin" / cargo_exe),
+                "build",
+                "--release",
+                "--manifest-path",
+                str(manifest),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=_CARGO_BUILD_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        msg = f"twdll-dwarf cargo build timed out after {_CARGO_BUILD_TIMEOUT_SECONDS}s"
+        raise RuntimeError(msg) from exc
+    if proc.returncode != 0:
+        tail = "\n".join(proc.stderr.strip().splitlines()[-15:])
+        msg = f"twdll-dwarf cargo build failed (exit {proc.returncode}):\n{tail}"
+        raise RuntimeError(msg)
+
+    built_bin = source_dir / "target" / "release" / exe
+    if not built_bin.is_file():
+        msg = f"twdll-dwarf build succeeded but expected binary was not found: {built_bin}"
+        raise RuntimeError(msg)
+    staged_bin.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(built_bin, staged_bin)
+    os.utime(staged_bin, None)
+    on_progress(ProgressEvent(ProgressKind.STEP, "build:twdll-dwarf", "Building twdll-dwarf", 1, 1))
+    return staged_bin
 
 
 def _query_winreg_key(
@@ -762,6 +933,8 @@ def init(
         if skip_toolchain
         else provision_toolchain(ctx, on_progress=on_progress)
     )
+    if not skip_toolchain:
+        ensure_dwarf_exporter_built(ctx, toolchain, on_progress=on_progress)
     return InitResult(
         config_file=ctx.paths.config_file,
         config_created=not config_existed,
