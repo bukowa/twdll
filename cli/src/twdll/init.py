@@ -28,6 +28,7 @@ from twdll.domain import (
     DWARF_EXPORTER_SOURCE_REL_DIR,
     GHIDRA_PORTABLE_SPEC,
     JDK_PORTABLE_SPECS,
+    MINGW_PORTABLE_SPEC,
     RUST_PORTABLE_SPECS,
     STEAM_CONSOLE_URL,
     BinaryArch,
@@ -201,7 +202,7 @@ def unpack_portable_archive(
     _unpack_zip(archive_path, tools_dir, on_progress)
 
 
-_RUST_INSTALL_SUBDIRS = frozenset({"bin", "lib", "libexec", "share", "etc"})
+_RUST_INSTALL_SUBDIRS = frozenset({"bin", "lib", "libexec", "etc"})
 _CARGO_BUILD_TIMEOUT_SECONDS = 600
 
 
@@ -272,13 +273,40 @@ def _download_and_extract(
     archive_path = tools_dir / spec.archive_name
     downloader(spec.url, archive_path, on_progress)
     try:
-        if spec.tool is ToolName.RUST:
+        if spec.tool is ToolName.RUST and spec.archive_name.endswith(".tar.gz"):
             _unpack_rust_tar_gz(archive_path, spec.extracted_prefix, tools_dir, on_progress)
         else:
             unpack_portable_archive(archive_path, tools_dir, on_progress)
     finally:
         if archive_path.is_file():
             archive_path.unlink()
+
+
+def _find_windows_mingw_bin(tools_dir: Path) -> Path | None:
+    if not tools_dir.is_dir():
+        return None
+    prefix = MINGW_PORTABLE_SPEC.extracted_prefix
+    candidates = sorted(
+        (d for d in tools_dir.iterdir() if d.is_dir() and d.name.startswith(prefix)),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    for candidate in candidates:
+        bin_dir = candidate / "bin"
+        if (bin_dir / "gcc.exe").is_file():
+            return bin_dir
+    return None
+
+
+def _provision_windows_mingw(
+    ctx: WorkspaceContext,
+    downloader: Downloader,
+    on_progress: ProgressCallback,
+) -> None:
+    if ctx.host_os is not HostOS.WINDOWS or ctx.config.toolchain.rust_dir is not None:
+        return
+    if _find_windows_mingw_bin(ctx.paths.tools_dir) is None:
+        _download_and_extract(MINGW_PORTABLE_SPEC, ctx.paths.tools_dir, downloader, on_progress)
 
 
 def provision_toolchain(
@@ -289,6 +317,7 @@ def provision_toolchain(
     """Provision missing portable Ghidra 12.2, JDK 25, and Rust into `.twdll/init/tools/`."""
     current = resolve_toolchain(ctx)
     if current.ready:
+        _provision_windows_mingw(ctx, downloader, on_progress)
         return current
 
     by_name = {tool.name: tool for tool in current.tools}
@@ -312,6 +341,7 @@ def provision_toolchain(
             downloader,
             on_progress,
         )
+    _provision_windows_mingw(ctx, downloader, on_progress)
 
     return resolve_toolchain(ctx)
 
@@ -327,12 +357,15 @@ def _is_dwarf_exporter_stale(source_dir: Path, staged_bin: Path) -> bool:
     return any(path.is_file() and path.stat().st_mtime_ns > bin_mtime for path in candidates)
 
 
-def _build_cargo_env(rust_dir: Path, cargo_home: Path, host_os: HostOS) -> dict[str, str]:
+def _build_cargo_env(rust_dir: Path, tools_dir: Path, host_os: HostOS) -> dict[str, str]:
     env = os.environ.copy()
     bin_dir = rust_dir / "bin"
     rustc_exe = "rustc.exe" if host_os is HostOS.WINDOWS else "rustc"
     path_entries = [str(bin_dir)]
     if host_os is HostOS.WINDOWS:
+        portable_mingw = _find_windows_mingw_bin(tools_dir)
+        if portable_mingw is not None:
+            path_entries.append(str(portable_mingw))
         mingw_bin = rust_dir / "lib" / "rustlib" / "x86_64-pc-windows-gnu" / "bin"
         if mingw_bin.is_dir():
             path_entries.append(str(mingw_bin))
@@ -341,7 +374,7 @@ def _build_cargo_env(rust_dir: Path, cargo_home: Path, host_os: HostOS) -> dict[
         path_entries.append(existing_path)
     env["PATH"] = os.pathsep.join(path_entries)
     env["RUSTC"] = str(bin_dir / rustc_exe)
-    env["CARGO_HOME"] = str(cargo_home)
+    env["CARGO_HOME"] = str(tools_dir / CARGO_HOME_DIR_NAME)
     env.pop("CARGO_TARGET_DIR", None)
     return env
 
@@ -371,7 +404,7 @@ def ensure_dwarf_exporter_built(
 
     on_progress(ProgressEvent(ProgressKind.STEP, "build:twdll-dwarf", "Building twdll-dwarf", 0, 1))
     cargo_exe = "cargo.exe" if ctx.host_os is HostOS.WINDOWS else "cargo"
-    env = _build_cargo_env(rust_dir, ctx.paths.tools_dir / CARGO_HOME_DIR_NAME, ctx.host_os)
+    env = _build_cargo_env(rust_dir, ctx.paths.tools_dir, ctx.host_os)
     try:
         proc = subprocess.run(
             [

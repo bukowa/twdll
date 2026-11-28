@@ -22,6 +22,7 @@ if not exist "%UV_BIN%" (
 
 set "UV_CACHE_DIR=%UV_ROOT%\cache"
 set "UV_PYTHON_INSTALL_DIR=%UV_ROOT%\python"
+set "UV_PYTHON_PREFERENCE=only-managed"
 set "UV_PROJECT_ENVIRONMENT=%UV_ROOT%\venv"
 set "UV_NO_CONFIG=1"
 

@@ -218,6 +218,8 @@ def _write_fake_tool_archive(
         if "ghidra" in url.lower():
             script = "analyzeHeadless.bat" if host_os is HostOS.WINDOWS else "analyzeHeadless"
             archive.writestr(f"ghidra_12.2_PUBLIC/support/{script}", "echo ghidra")
+        elif "llvm-mingw" in url.lower():
+            archive.writestr("llvm-mingw-20261117-msvcrt-x86_64/bin/gcc.exe", "echo gcc")
         else:
             exe = "java.exe" if host_os is HostOS.WINDOWS else "java"
             archive.writestr(f"jdk-25.0.5.1+2/bin/{exe}", "echo java")
@@ -264,6 +266,9 @@ def test_toolchain_provisioning_and_resolution_without_path(
     assert not (rust_root / "manifest.in").exists()
     if host_os is HostOS.WINDOWS:
         assert (rust_root / "bin" / "gcc.exe").is_file()
+        assert (
+            ghidra_ctx.paths.tools_dir / "llvm-mingw-20261117-msvcrt-x86_64" / "bin" / "gcc.exe"
+        ).is_file()
 
     ida_default_dir = tmp_path / "ida95"
     ida_default_dir.mkdir()
