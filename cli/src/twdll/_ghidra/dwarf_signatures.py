@@ -87,6 +87,7 @@ class DwarfSignatureInputs:
     type_rows: dict[int, DwarfTypeRow]
     functions: tuple[DwarfFunctionRow, ...]
     parameters: tuple[DwarfParameterRow, ...]
+    empty_struct_type_ids: frozenset[int] = field(default_factory=frozenset)
 
 
 def resolve_dwarf_reg(program: Any, reg_name: str, byte_size: int | None) -> Any:
@@ -417,7 +418,11 @@ def _is_phantom_param(pr: DwarfParameterRow, inputs: DwarfSignatureInputs) -> bo
     if pr.storage_kind != "none":
         return False
     ut = unwrap_type_row(pr.type_id, inputs.type_rows)
-    return ut is not None and ut.kind == "primitive" and ut.qualified_name == "void"
+    if ut is None:
+        return False
+    if ut.kind == "primitive" and ut.qualified_name == "void":
+        return True
+    return ut.type_id in inputs.empty_struct_type_ids
 
 
 def _apply_single_function_sig(

@@ -10,7 +10,6 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
 
 from twdll._ghidra import (
     analyze_and_save_project,
@@ -33,6 +32,7 @@ from twdll.domain import (
     WorkspaceContext,
     active_binaries,
     compute_file_sha256,
+    is_analyze_meta_valid,
     noop_progress,
 )
 
@@ -90,23 +90,6 @@ def _resolve_targets(
     return staged_targets
 
 
-def _is_meta_valid(meta_path: Path, binary: BinaryName, expected_sha256: str) -> bool:
-    if not meta_path.is_file():
-        return False
-    try:
-        raw: object = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(raw, dict):
-        return False
-    data = cast(dict[str, object], raw)
-    return (
-        data.get("decompiler") == Decompiler.GHIDRA.value
-        and data.get("binary") == binary.value
-        and data.get("binary_sha256") == expected_sha256
-    )
-
-
 def _write_meta_atomic(meta_path: Path, binary: BinaryName, binary_sha256: str) -> None:
     payload = {
         "decompiler": Decompiler.GHIDRA.value,
@@ -138,7 +121,7 @@ def _can_skip_target(ctx: WorkspaceContext, binary: BinaryName, expected_sha256:
     return (
         gpr_path.is_file()
         and rep_dir.is_dir()
-        and _is_meta_valid(meta_path, binary, expected_sha256)
+        and is_analyze_meta_valid(meta_path, binary, expected_sha256, Decompiler.GHIDRA)
     )
 
 
@@ -218,7 +201,7 @@ def _analyze_single_binary(
         total=total_steps,
     )
     started = time.monotonic()
-    disable_dwarf = BINARY_SPECS[binary].arch == BinaryArch.ELF64
+    disable_dwarf = BINARY_SPECS[binary].has_dwarf
     on_stage = _make_stage_tracker(on_progress, prefix, index, total)
     with ghidra_temp_dir(ctx.host_os) as tmp_dir:
         monitor = make_task_monitor(

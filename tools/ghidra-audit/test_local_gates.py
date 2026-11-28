@@ -167,6 +167,67 @@ def test_local_dwarf_sqlite_invariants() -> None:
         invalid = [r for r in bad_abi if r[2] not in _VALID_ABI_CLASSES]
         assert not invalid, f"Invalid abi_class values: {invalid[:5]}"
 
+        # 0 <= 16B trivial STL stubs left with stale abi_class = 'memory'
+        stale_stl_abi = conn.execute(
+            """
+            SELECT type_id, qualified_name, byte_size
+            FROM dwarf_types
+            WHERE kind IN ('struct', 'class', 'union')
+              AND byte_size IS NOT NULL AND byte_size > 0 AND byte_size <= 16
+              AND is_non_trivial_for_calls = 0 AND is_declaration = 0
+              AND is_stl_stub = 1 AND abi_class = 'memory'
+            """
+        ).fetchall()
+        assert not stale_stl_abi, (
+            f"<= 16B trivial STL stubs with stale abi_class='memory': {stale_stl_abi[:5]}"
+        )
+
+        # 0 concrete non-sret functions returning <= 16B trivial types with abi_class='memory'
+        stale_ret_abi = conn.execute(
+            """
+            SELECT f.function_id, f.qualified_name, t.qualified_name, t.byte_size
+            FROM dwarf_functions AS f
+            INNER JOIN dwarf_types AS t ON t.type_id = f.return_type_id
+            WHERE f.address IS NOT NULL AND f.is_declaration = 0 AND f.is_sret = 0
+              AND t.kind IN ('struct', 'class', 'union')
+              AND t.byte_size IS NOT NULL AND t.byte_size > 0 AND t.byte_size <= 16
+              AND t.is_non_trivial_for_calls = 0 AND t.is_declaration = 0
+              AND t.abi_class = 'memory'
+            """
+        ).fetchall()
+        assert not stale_ret_abi, (
+            f"Non-sret functions returning <= 16B trivial 'memory' type: {stale_ret_abi[:5]}"
+        )
+
+        # 0 non-code offset-to-top / small positive offsets in dwarf_vtable_entries
+        bad_vtable_targets = conn.execute(
+            """
+            SELECT class_type_id, slot_index, method_name, target_address
+            FROM dwarf_vtable_entries
+            WHERE target_address IS NOT NULL
+              AND (target_address < 4096)
+            """
+        ).fetchall()
+        assert not bad_vtable_targets, (
+            f"Non-code offset-to-top targets in dwarf_vtable_entries: {bad_vtable_targets[:5]}"
+        )
+
+        # All _ZThn* / _ZTvn* adjusting thunks with param[0] in RSI (4) marked is_sret = 1
+        missed_sret_thunks = conn.execute(
+            """
+            SELECT f.function_id, f.linkage_name
+            FROM dwarf_functions AS f
+            INNER JOIN dwarf_parameters AS p
+              ON p.function_id = f.function_id AND p.ordinal = 0
+            WHERE (f.linkage_name LIKE '_ZThn%' OR f.linkage_name LIKE '_ZTvn%')
+              AND p.dwarf_reg = 4
+              AND f.is_sret = 0
+            """
+        ).fetchall()
+        assert not missed_sret_thunks, (
+            f"sret adjusting thunks missing is_sret=1: {missed_sret_thunks[:5]}"
+        )
+
 
 @pytest.mark.local_golden
 def test_local_golden_decompilation_and_budgets() -> None:
@@ -179,12 +240,12 @@ def test_local_golden_decompilation_and_budgets() -> None:
 
     pass_stats = meta["pass_stats"]
     budgets = golden["pass_error_budgets"]
-    assert (
+    pass1_errors = (
         pass_stats["pass1"]["total_errors"]
         if "total_errors" in pass_stats["pass1"]
         else sum(pass_stats["pass1"]["error_counts"].values())
-        <= budgets["pass1_types"]["total"]
     )
+    assert pass1_errors <= budgets["pass1_types"]["total"]
     for pass_key, budget_map in (
         ("pass2", budgets["pass2_layouts"]),
         ("pass3", budgets["pass3_signatures"]),

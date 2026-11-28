@@ -27,6 +27,7 @@ from rich.progress import (
     TaskProgressColumn,
     TextColumn,
     TimeElapsedColumn,
+    TimeRemainingColumn,
 )
 from rich.prompt import Prompt
 from rich.table import Column, Table
@@ -55,6 +56,7 @@ from twdll.domain import (
     resolve_toolchain,
     verify_binary_header,
 )
+from twdll.extract import extract
 from twdll.init import (
     candidate_steam_roots,
     clean,
@@ -163,12 +165,13 @@ def _cli_progress(enabled: bool) -> Generator[ProgressCallback]:
         SpinnerColumn(),
         TextColumn(
             "[bold blue]{task.description}",
-            table_column=Column(min_width=48, max_width=48, no_wrap=True, overflow="ellipsis"),
+            table_column=Column(min_width=40, max_width=72, no_wrap=True, overflow="ellipsis"),
         ),
         BarColumn(bar_width=20),
         TaskProgressColumn(),
         TextColumn("[cyan]{task.fields[units]}"),
         TimeElapsedColumn(),
+        TimeRemainingColumn(),
         console=Console(stderr=True),
         speed_estimate_period=300.0,
     )
@@ -659,6 +662,54 @@ def analyze_command(
             else f"[green]analyzed[/] ({item.duration_seconds:.2f}s)"
         )
         _console.print(f"{item.binary.value}: {state} -> {item.project_path}")
+
+
+@app.command("extract")
+def extract_command(
+    cli_ctx: typer.Context,
+    binaries: Annotated[
+        list[BinaryName] | None,
+        typer.Argument(help="Binaries to extract (defaults to all staged binaries)."),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-extract even if a completed SQLite DB already exists."),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Extract facts and decompiled pseudocode from .twdll/analyze/ into .twdll/extract/."""
+    ctx = _get_context(cli_ctx)
+    targets = tuple(binaries) if binaries else ()
+    try:
+        with _cli_progress(enabled=not json_output) as on_progress:
+            result = extract(
+                ctx=ctx,
+                binaries=targets,
+                force=force,
+                redirect_java_stdout=json_output,
+                on_progress=on_progress,
+            )
+    except (FileNotFoundError, RuntimeError, ValueError, NotImplementedError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(result.to_dict(), indent=2))
+        return
+
+    for item in result.targets:
+        if item.skipped:
+            state = "[yellow]skipped[/]"
+        else:
+            state = (
+                f"[green]extracted[/] ({item.duration_seconds:.2f}s, "
+                f"ok={item.pseudocode_ok}/{item.functions_total}, "
+                f"err={item.pseudocode_error}, timeout={item.pseudocode_timeout})"
+            )
+        _console.print(f"{item.binary.value}: {state} -> {item.db_path}")
 
 
 @app.command("clean")

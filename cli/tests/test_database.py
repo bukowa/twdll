@@ -9,6 +9,8 @@ from pathlib import Path
 import pytest
 
 from twdll.database import (
+    ExtractStagingWriter,
+    count_function_dwarf_overlap,
     finalize_extract_staging_db,
     init_extract_staging_db,
     is_extract_db_complete,
@@ -19,12 +21,26 @@ from twdll.database import (
     load_dwarf_struct_layouts,
     load_dwarf_type_shells,
     load_dwarf_vtable_function_signatures,
+    load_empty_struct_type_ids,
 )
 from twdll.domain import (
+    Address,
+    BinaryArch,
     BinaryName,
     Decompiler,
+    DecompileStatus,
+    ExtractMeta,
+    FunctionRow,
     HostOS,
+    PseudocodeRow,
+    SectionRow,
+    StringEncoding,
+    StringRow,
+    SymbolKind,
+    SymbolRow,
     WorkspaceContext,
+    XrefKind,
+    XrefRow,
 )
 
 
@@ -195,13 +211,18 @@ def _seed_sample_dwarf_rows(staging: Path) -> None:
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
 def test_staging_db_lifecycle_and_wal_cleanup(tmp_path: Path, host_os: HostOS) -> None:
     _ = host_os
-    paths = WorkspaceContext.from_root(tmp_path).paths
+    # Include space and '#' in root directory to verify as_uri() read-only URI encoding.
+    ws_root = tmp_path / "ws #1"
+    paths = WorkspaceContext.from_root(ws_root).paths
     staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
     final = paths.extract_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
 
-    init_extract_staging_db(staging)
+    init_extract_staging_db(staging, include_dwarf=True)
     assert staging.is_file()
     assert not is_extract_db_complete(final, "abc123")
+
+    with closing(sqlite3.connect(staging)) as conn:
+        assert int(conn.execute("PRAGMA page_size").fetchone()[0]) == 8192
 
     tables = list_sqlite_tables(staging)
     expected_tables = (
@@ -216,15 +237,29 @@ def test_staging_db_lifecycle_and_wal_cleanup(tmp_path: Path, host_os: HostOS) -
         "dwarf_units",
         "dwarf_variables",
         "dwarf_vtable_entries",
+        "functions",
         "meta",
+        "pseudocode",
+        "sections",
+        "strings",
+        "symbols",
+        "xrefs",
     )
     assert tables == expected_tables
 
     finalize_extract_staging_db(
         staging,
         final,
-        binary_sha256="abc123",
-        image_base=0x400000,
+        meta=ExtractMeta(
+            decompiler=Decompiler.GHIDRA,
+            binary=BinaryName.ATTILA_LINUX_64,
+            arch=BinaryArch.ELF64,
+            pointer_size=8,
+            binary_sha256="abc123",
+            image_base=Address(0x400000),
+            extracted_at="2026-11-28T00:00:00+00:00",
+            dwarf_injection_report='{"total_errors": 0}',
+        ),
     )
     assert not staging.exists()
     assert not Path(f"{staging}-wal").exists()
@@ -233,12 +268,139 @@ def test_staging_db_lifecycle_and_wal_cleanup(tmp_path: Path, host_os: HostOS) -
     assert is_extract_db_complete(final, "abc123")
     assert not is_extract_db_complete(final, "wrong-sha")
 
+    with closing(sqlite3.connect(final)) as conn:
+        indexes = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
+            ).fetchall()
+        }
+        assert {
+            "idx_functions_name",
+            "idx_pseudocode_status",
+            "idx_symbols_address",
+            "idx_symbols_name",
+            "idx_xrefs_to_address",
+            "idx_xrefs_from_function",
+        }.issubset(indexes)
+        meta_map = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        assert meta_map["decompiler"] == "ghidra"
+        assert meta_map["binary"] == "attila_linux_64"
+        assert meta_map["pointer_size"] == "8"
+        assert meta_map["dwarf_injection_report"] == '{"total_errors": 0}'
+
+
+def test_core_only_ddl_and_staging_writer_roundtrip(tmp_path: Path) -> None:
+    paths = WorkspaceContext.from_root(tmp_path).paths
+    staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_WINDOWS_32)
+    init_extract_staging_db(staging, include_dwarf=False)
+    assert list_sqlite_tables(staging) == (
+        "functions",
+        "meta",
+        "pseudocode",
+        "sections",
+        "strings",
+        "symbols",
+        "xrefs",
+    )
+
+    with ExtractStagingWriter(staging) as writer:
+        writer.insert_sections_batch(
+            [
+                SectionRow(
+                    name=".text",
+                    start_address=Address(0x401000),
+                    end_address=Address(0x402000),
+                    byte_size=0x1000,
+                    is_read=True,
+                    is_write=False,
+                    is_exec=True,
+                    is_initialized=True,
+                )
+            ]
+        )
+        writer.insert_functions_batch(
+            [
+                FunctionRow(
+                    address=Address(0x401000),
+                    end_address=Address(0x401040),
+                    byte_size=0x40,
+                    name="update",
+                    namespace="UNIT",
+                    signature="void update(UNIT *this)",
+                    calling_convention="__thiscall",
+                    is_thunk=False,
+                    thunk_target_address=None,
+                    is_noreturn=False,
+                    is_variadic=False,
+                    is_default_name=False,
+                )
+            ]
+        )
+        writer.insert_pseudocode_batch(
+            [
+                PseudocodeRow(
+                    function_address=Address(0x401000),
+                    status=DecompileStatus.OK,
+                    c_code="void update(UNIT *this) {}",
+                    error_message=None,
+                    line_count=1,
+                    decompile_ms=12,
+                )
+            ]
+        )
+        writer.insert_symbols_batch(
+            [
+                SymbolRow(
+                    address=None,
+                    name="CreateFileW",
+                    namespace="KERNEL32.DLL",
+                    kind=SymbolKind.EXTERNAL,
+                    is_primary=True,
+                    is_external=True,
+                    external_library="KERNEL32.DLL",
+                )
+            ]
+        )
+        writer.insert_strings_batch(
+            [
+                StringRow(
+                    address=Address(0x405000),
+                    value="empire",
+                    encoding=StringEncoding.ASCII,
+                    byte_length=6,
+                    section_name=".rdata",
+                )
+            ]
+        )
+        dup_xref = XrefRow(
+            from_address=Address(0x401010),
+            to_address=Address(0x405000),
+            ref_type=XrefKind.DATA_OFFSET,
+            from_function_address=Address(0x401000),
+        )
+        writer.insert_xrefs_batch([dup_xref, dup_xref])
+
+    with closing(sqlite3.connect(staging)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM functions").fetchone()[0] == 1
+        assert conn.execute("SELECT status FROM pseudocode").fetchone()[0] == "ok"
+        assert conn.execute("SELECT address, external_library FROM symbols").fetchone() == (
+            None,
+            "KERNEL32.DLL",
+        )
+        assert conn.execute("SELECT value FROM strings").fetchone()[0] == "empire"
+        assert conn.execute("SELECT COUNT(*) FROM xrefs").fetchone()[0] == 1
+
 
 def test_pass_scoped_dwarf_loaders_filter_and_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
-    init_extract_staging_db(staging)
+    init_extract_staging_db(staging, include_dwarf=True)
     _seed_sample_dwarf_rows(staging)
+
+    assert count_function_dwarf_overlap(staging, (Address(0x401000), Address(0x999999))) == 1
+    assert load_empty_struct_type_ids(staging) == frozenset()
 
     types, enumerators = load_dwarf_type_shells(staging)
     assert len(types) == 3
@@ -270,7 +432,7 @@ def test_pass_scoped_dwarf_loaders_filter_and_roundtrip(tmp_path: Path) -> None:
 def test_dwarf_globals_and_vtable_function_signatures_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
-    init_extract_staging_db(staging)
+    init_extract_staging_db(staging, include_dwarf=True)
     _seed_sample_dwarf_rows(staging)
 
     globals_ = load_dwarf_globals(staging)
@@ -288,7 +450,7 @@ def test_dwarf_globals_and_vtable_function_signatures_roundtrip(tmp_path: Path) 
 def test_dwarf_globals_unique_address_constraint(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
-    init_extract_staging_db(staging)
+    init_extract_staging_db(staging, include_dwarf=True)
     _seed_sample_dwarf_rows(staging)
 
     with closing(sqlite3.connect(staging)) as conn, pytest.raises(sqlite3.IntegrityError):

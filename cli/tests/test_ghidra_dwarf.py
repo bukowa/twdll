@@ -1250,3 +1250,146 @@ def test_pass2_and_pass3_skip_phantom_and_libpng_noreturn(
     assert out_params[2].storage.args[0][0].addr == prog.regs["RDX"].getAddress()
     assert out_params[3].storage.args[0][0].addr == prog.regs["RCX"].getAddress()
     assert out_params[4].storage.args[0][0].addr == prog.regs["R8"].getAddress()
+
+
+def test_pass3_skips_empty_1byte_struct_and_binds_sret_adjusting_thunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_ghidra_classes(monkeypatch)
+    g_ns = _FakeNamespace("global", None)
+    tag_fn = _FakeFunction(0x408000, "algo_with_empty_tag", g_ns)
+    sret_thunk_fn = _FakeFunction(0x408100, "_ZThn32_NK4UNIT3posEv", g_ns)
+    prog = _FakeProgram(funcs=(tag_fn, sret_thunk_fn))
+
+    t_rows = {
+        1: DwarfTypeRow(
+            1, "primitive", "void", 0, None, None, None, None, None, False, False, False, True, None
+        ),
+        2: DwarfTypeRow(
+            2,
+            "struct",
+            "EmptyTag",
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+            False,
+            False,
+            True,
+            "int",
+        ),
+        3: DwarfTypeRow(
+            3,
+            "primitive",
+            "long",
+            8,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+            False,
+            False,
+            True,
+            "int",
+        ),
+        4: DwarfTypeRow(
+            4,
+            "struct",
+            "BigVec",
+            24,
+            None,
+            None,
+            None,
+            None,
+            None,
+            False,
+            False,
+            False,
+            True,
+            "memory",
+        ),
+        5: DwarfTypeRow(
+            5, "pointer", "void *", 8, 1, None, None, None, None, False, False, False, True, "int"
+        ),
+    }
+    t_map: dict[int, _FakeDataType] = {
+        1: _FakeDataType("void", 0),
+        2: _FakeStructDataType("global", "EmptyTag", 1),
+        3: _FakeDataType("long", 8),
+        4: _FakeStructDataType("global", "BigVec", 24),
+        5: _FakeDataType("void*", 8),
+    }
+    fn_tag_row = DwarfFunctionRow(
+        30,
+        1,
+        0x408000,
+        32,
+        None,
+        "algo_with_empty_tag",
+        None,
+        None,
+        None,
+        0,
+        False,
+        False,
+        False,
+        False,
+        False,
+        None,
+        None,
+    )
+    fn_thunk_row = DwarfFunctionRow(
+        31,
+        1,
+        0x408100,
+        16,
+        "_ZThn32_NK4UNIT3posEv",
+        "_ZThn32_NK4UNIT3posEv",
+        None,
+        4,
+        None,
+        0,
+        False,
+        False,
+        False,
+        True,
+        True,
+        None,
+        None,
+    )
+    params = (
+        DwarfParameterRow(30, 0, "first", 3, False, False, "register", 5, "RDI", None),
+        DwarfParameterRow(30, 1, "tag", 2, False, False, "none", None, None, None),
+        DwarfParameterRow(30, 2, "second", 3, False, False, "none", None, None, None),
+        DwarfParameterRow(31, 0, "this", 5, True, True, "register", 4, "RSI", None),
+    )
+    stats = pass3_signatures(
+        prog,
+        DwarfSignatureInputs(
+            type_map=t_map,
+            type_rows=t_rows,
+            functions=(fn_tag_row, fn_thunk_row),
+            parameters=params,
+            empty_struct_type_ids=frozenset({2}),
+        ),
+    )
+    assert not stats.error_counts
+
+    # Empty 1-byte struct with storage_kind="none" is skipped; `second` gets RSI (not RDX)
+    tag_params = tag_fn.updates[0][1]
+    assert [p.name for p in tag_params] == ["first", "second"]
+    assert tag_params[0].storage.args[0][0].addr == prog.regs["RDI"].getAddress()
+    assert tag_params[1].storage.args[0][0].addr == prog.regs["RSI"].getAddress()
+
+    # sret adjusting thunk reserves RDI for __return_storage_ptr__ and keeps `this` in RSI
+    thunk_ret, thunk_params, _ = sret_thunk_fn.updates[0]
+    assert thunk_ret.dt.name == "global/BigVec*"
+    assert [p.name for p in thunk_params] == ["__return_storage_ptr__", "this"]
+    assert thunk_params[0].storage.args[0].getName() == "RDI"
+    assert thunk_params[1].dt.name == "void*"
+    assert thunk_params[1].storage.args[0][0].addr == prog.regs["RSI"].getAddress()

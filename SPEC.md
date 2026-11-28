@@ -260,7 +260,7 @@ Data and action subcommands receive `ctx: WorkspaceContext` and support `--json`
 | **Setup** | `twdll clean` | `<init\|analyze\|extract\|all> [--json]` | `init.clean` | Removes the corresponding `.twdll/<step>/` directory (`shutil.rmtree`); preserves `.twdll/uv/` and `twdll.toml` |
 | **MCP** | `twdll mcp` | *(none; uses root `WorkspaceContext`)* | `mcp.serve_mcp` | Runs the stdio MCP server (`.agents/mcp.json`); isolates JVM tools (`twdll_analyze`, `twdll_extract`) in worker subprocesses |
 | **Analyze** | `twdll analyze` | `[binaries...] [--json]` | `analyze.analyze` | Runs decompiler analysis on selected (or active) staged binary(ies) into `.twdll/analyze/<decompiler>_<binary>.gpr|.i64` + `.meta.json` |
-| **Extract** | `twdll extract` | `[--binary NAME]... [--force] [--json]` | `extract.extract` | Extracts verified facts from `.twdll/analyze/<decompiler>_<binary>.gpr|.i64` into `.twdll/extract/<decompiler>_<binary>.sqlite` |
+| **Extract** | `twdll extract` | `[binaries...] [--force] [--json]` | `extract.extract` | Extracts verified facts and decompiled pseudocode from `.twdll/analyze/<decompiler>_<binary>.gpr|.i64` into `.twdll/extract/<decompiler>_<binary>.sqlite` |
 | **Query** | `twdll sql` | `<query> [--limit N] [--timeout-ms MS] [--json]` | `query.sql` | Executes a read-only SQL query against attached completed extracted SQLite databases |
 
 ---

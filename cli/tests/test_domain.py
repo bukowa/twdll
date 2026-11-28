@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from twdll.domain import (
+    BINARY_SPECS,
     DWARF_EXPORTER_BUILD_REL_DIR,
     DWARF_EXPORTER_DIR_NAME,
     DWARF_EXPORTER_EXECUTABLES,
@@ -19,9 +20,11 @@ from twdll.domain import (
     DwarfPassName,
     DwarfPassStats,
     DwarfUnitRow,
+    ExtractTargetResult,
     FileSuffix,
     HostOS,
     WorkspaceContext,
+    is_analyze_meta_valid,
     resolve_dwarf_exporter,
     to_dict,
 )
@@ -136,3 +139,36 @@ def test_dwarf_row_and_report_serialization() -> None:
     attr_name = "counts"
     with pytest.raises(FrozenInstanceError):
         setattr(p1, attr_name, ())
+
+
+def test_has_dwarf_flag_and_analyze_meta_validation(tmp_path: Path) -> None:
+    assert BINARY_SPECS[BinaryName.ATTILA_LINUX_64].has_dwarf is True
+    assert BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32].has_dwarf is False
+    assert BINARY_SPECS[BinaryName.ROME2_WINDOWS_32].has_dwarf is False
+    assert BINARY_SPECS[BinaryName.TOB_WINDOWS_32].has_dwarf is False
+
+    meta_path = tmp_path / "ghidra_attila_linux_64.meta.json"
+    assert not is_analyze_meta_valid(
+        meta_path, BinaryName.ATTILA_LINUX_64, "sha1", Decompiler.GHIDRA
+    )
+    meta_path.write_text(
+        '{"decompiler": "ghidra", "binary": "attila_linux_64", "binary_sha256": "sha1"}\n',
+        encoding="utf-8",
+    )
+    assert is_analyze_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha1", Decompiler.GHIDRA)
+    assert not is_analyze_meta_valid(
+        meta_path, BinaryName.ATTILA_LINUX_64, "sha2", Decompiler.GHIDRA
+    )
+    assert not is_analyze_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha1", Decompiler.IDA)
+
+    res = ExtractTargetResult(
+        binary=BinaryName.ATTILA_LINUX_64,
+        decompiler=Decompiler.GHIDRA,
+        db_path=tmp_path / "ghidra_attila_linux_64.sqlite",
+        functions_total=10,
+        pseudocode_ok=9,
+        pseudocode_error=1,
+    )
+    payload = to_dict(res)
+    assert payload["decompiler"] == "ghidra"
+    assert payload["pseudocode_skipped"] == 0

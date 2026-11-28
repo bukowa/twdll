@@ -2054,6 +2054,12 @@ fn classify_type_bytes_into_eightbytes(
             add_span(base_offset, sz, EightbyteClass::Integer, eb)
         }
         "primitive" => {
+            if t.qualified_name == "decltype(nullptr)" {
+                if base_offset % 8 != 0 {
+                    return false;
+                }
+                return add_span(base_offset, 8, EightbyteClass::Integer, eb);
+            }
             let sz = t.byte_size.unwrap_or(0);
             if sz <= 0 || t.qualified_name == "void" || is_x87_or_128_float_name(&t.qualified_name)
             {
@@ -2111,7 +2117,7 @@ fn classify_type_bytes_into_eightbytes(
             true
         }
         "struct" | "class" | "union" => {
-            if t.is_non_trivial_for_calls || t.is_declaration || t.is_stl_stub {
+            if t.is_non_trivial_for_calls || t.is_declaration {
                 return false;
             }
             let Some(sz) = t.byte_size else {
@@ -2119,6 +2125,15 @@ fn classify_type_bytes_into_eightbytes(
             };
             if sz <= 0 || sz > 16 || base_offset + sz > 16 {
                 return false;
+            }
+            let has_members = raw_direct_members
+                .get(&utid)
+                .is_some_and(|mems| !mems.is_empty());
+            let has_inherits = raw_direct_inherits
+                .get(&utid)
+                .is_some_and(|inhs| !inhs.is_empty());
+            if t.is_stl_stub && !has_members && !has_inherits {
+                return add_span(base_offset, sz, EightbyteClass::Integer, eb);
             }
             if let Some(inhs) = raw_direct_inherits.get(&utid) {
                 for &(btid, boff, _, is_virt) in inhs {
@@ -2239,8 +2254,7 @@ fn classify_sysv_abi_class(
             let Some(sz) = t.byte_size else {
                 return Some("memory".to_string());
             };
-            if sz <= 0 || sz > 16 || t.is_non_trivial_for_calls || t.is_declaration || t.is_stl_stub
-            {
+            if sz <= 0 || sz > 16 || t.is_non_trivial_for_calls || t.is_declaration {
                 return Some("memory".to_string());
             }
             let mut eb = [EightbyteClass::NoClass, EightbyteClass::NoClass];
@@ -2264,10 +2278,15 @@ fn classify_sysv_abi_class(
                 return Some(label.to_string());
             }
             let label = match (eb[0], eb[1]) {
-                (EightbyteClass::Integer, EightbyteClass::Integer) => "int,int",
+                (EightbyteClass::Integer, EightbyteClass::Integer)
+                | (EightbyteClass::NoClass, EightbyteClass::Integer)
+                | (EightbyteClass::Integer, EightbyteClass::NoClass)
+                | (EightbyteClass::NoClass, EightbyteClass::NoClass) => "int,int",
                 (EightbyteClass::Sse, EightbyteClass::Sse) => "sse,sse",
-                (EightbyteClass::Sse, EightbyteClass::Integer) => "sse,int",
-                (EightbyteClass::Integer, EightbyteClass::Sse) => "int,sse",
+                (EightbyteClass::Sse, EightbyteClass::Integer)
+                | (EightbyteClass::Sse, EightbyteClass::NoClass) => "sse,int",
+                (EightbyteClass::Integer, EightbyteClass::Sse)
+                | (EightbyteClass::NoClass, EightbyteClass::Sse) => "int,sse",
                 _ => "memory",
             };
             Some(label.to_string())
@@ -3263,6 +3282,11 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
             f.is_sret = false;
         }
     }
+    propagate_sret_to_adjusting_thunks(
+        &mut batch.functions,
+        &func_id_by_linkage,
+        &func_param0_info,
+    );
 
     // Pass 3: Resolve pre-flattened struct layouts and synthesize `<Class>_vtbl` entries
     let mut next_member_id: i64 = 1;
@@ -3648,6 +3672,63 @@ fn resolve_global_underlying(types: &[TypeRow], mut tid: i64) -> i64 {
         }
     }
     tid
+}
+
+fn strip_adjusting_thunk_prefix(linkage: &str) -> Option<String> {
+    if let Some(rest) = linkage.strip_prefix("_ZTh") {
+        let (_, target) = rest.split_once('_')?;
+        if !target.is_empty() {
+            return Some(format!("_Z{target}"));
+        }
+        return None;
+    }
+    if let Some(rest) = linkage.strip_prefix("_ZTv") {
+        let (_, after_first) = rest.split_once('_')?;
+        let (_, target) = after_first.split_once('_')?;
+        if !target.is_empty() {
+            return Some(format!("_Z{target}"));
+        }
+    }
+    None
+}
+
+fn propagate_sret_to_adjusting_thunks(
+    functions: &mut [FunctionRow],
+    func_id_by_linkage: &HashMap<String, i64>,
+    func_param0_info: &FnvHashMap<i64, (i64, i64)>,
+) {
+    let target_sret_info: Vec<(bool, Option<i64>)> = functions
+        .iter()
+        .map(|f| (f.is_sret, f.return_type_id))
+        .collect();
+    for f in functions.iter_mut() {
+        let Some(ref linkage) = f.linkage_name else {
+            continue;
+        };
+        if !linkage.starts_with("_ZTh") && !linkage.starts_with("_ZTv") {
+            continue;
+        }
+        if let Some(target_linkage) = strip_adjusting_thunk_prefix(linkage)
+            && let Some(&target_fid) = func_id_by_linkage.get(&target_linkage)
+            && let Some(&(target_is_sret, target_ret_tid)) =
+                target_sret_info.get((target_fid - 1) as usize)
+        {
+            if target_is_sret {
+                f.is_sret = true;
+                if f.return_type_id.is_none() {
+                    f.return_type_id = target_ret_tid;
+                }
+            }
+            continue;
+        }
+        if f.has_object_pointer
+            && func_param0_info
+                .get(&f.function_id)
+                .is_some_and(|&(reg, _)| reg == 4)
+        {
+            f.is_sret = true;
+        }
+    }
 }
 
 fn compute_return_is_sret(types: &[TypeRow], return_type_id: Option<i64>) -> bool {
@@ -4794,6 +4875,117 @@ mod tests {
         assert_eq!(cls(17).as_deref(), Some("memory"));
         assert_eq!(cls(18).as_deref(), Some("memory"));
         assert_eq!(cls(19).as_deref(), Some("int"));
+    }
+
+    #[test]
+    fn test_classify_sysv_abi_class_stl_stub_nullptr_and_empty_base() {
+        let mut stl_iter = make_type(
+            1,
+            "struct",
+            "std::__detail::_Node_iterator<int, false, true>",
+            Some(8),
+            None,
+            false,
+        );
+        stl_iter.is_stl_stub = true;
+
+        let nullptr_t = make_type(2, "primitive", "decltype(nullptr)", None, None, false);
+        let bool_t = make_type(3, "primitive", "bool", Some(1), None, false);
+        let ptr_t = make_type(4, "pointer", "const void *", Some(8), None, false);
+        let empty_base = make_type(5, "struct", "std::iterator<tag, int>", Some(1), None, false);
+        let pair_iter_bool = make_type(6, "struct", "std::pair<iter, bool>", Some(16), None, false);
+        let pair_ptr_null =
+            make_type(7, "struct", "std::pair<const void *, nullptr_t>", Some(16), None, false);
+        let rev_iter = make_type(8, "class", "std::reverse_iterator<iter>", Some(16), None, false);
+
+        let types = vec![
+            stl_iter,
+            nullptr_t,
+            bool_t,
+            ptr_t,
+            empty_base,
+            pair_iter_bool,
+            pair_ptr_null,
+            rev_iter,
+        ];
+
+        let mut raw_direct_members: FnvHashMap<i64, Vec<RawMemberSpec>> = FnvHashMap::default();
+        raw_direct_members.insert(
+            6,
+            vec![make_member("first", 1, 0, 8), make_member("second", 3, 8, 1)],
+        );
+        raw_direct_members.insert(
+            7,
+            vec![make_member("first", 4, 0, 8), make_member("second", 2, 8, 8)],
+        );
+        raw_direct_members.insert(8, vec![make_member("current", 1, 8, 8)]);
+
+        let mut raw_direct_inherits: FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>> =
+            FnvHashMap::default();
+        raw_direct_inherits.insert(8, vec![(5, Some(0), None, false)]);
+
+        let cls = |id| classify_sysv_abi_class(id, &types, &raw_direct_members, &raw_direct_inherits);
+        assert_eq!(cls(1).as_deref(), Some("int"));
+        assert_eq!(cls(6).as_deref(), Some("int,int"));
+        assert_eq!(cls(7).as_deref(), Some("int,int"));
+        assert_eq!(cls(8).as_deref(), Some("int,int"));
+    }
+
+    #[test]
+    fn test_propagate_sret_to_adjusting_thunks() {
+        assert_eq!(
+            strip_adjusting_thunk_prefix("_ZThn32_NK12EMPIREBATTLE4UNIT3fooEv").as_deref(),
+            Some("_ZNK12EMPIREBATTLE4UNIT3fooEv")
+        );
+        assert_eq!(
+            strip_adjusting_thunk_prefix("_ZTv0_n24_NK3FOO3barEv").as_deref(),
+            Some("_ZNK3FOO3barEv")
+        );
+        assert_eq!(strip_adjusting_thunk_prefix("_ZN3FOO3barEv"), None);
+
+        let make_fn = |fid: i64, linkage: &str, ret_tid: Option<i64>, is_sret: bool| FunctionRow {
+            function_id: fid,
+            unit_id: 1,
+            address: Some(0x400000 + fid * 0x10),
+            byte_size: Some(16),
+            linkage_name: Some(linkage.to_string()),
+            qualified_name: linkage.to_string(),
+            containing_type_id: None,
+            return_type_id: ret_tid,
+            vtable_slot_index: None,
+            virtuality: 0,
+            is_inline: false,
+            is_declaration: false,
+            is_variadic: false,
+            has_object_pointer: true,
+            is_sret,
+            decl_file: None,
+            decl_line: None,
+        };
+
+        let mut functions = vec![
+            make_fn(1, "_ZNK4UNIT3posEv", Some(42), true),
+            make_fn(2, "_ZThn32_NK4UNIT3posEv", None, false),
+            make_fn(3, "_ZNK4UNIT2idEv", Some(2), false),
+            make_fn(4, "_ZThn32_NK4UNIT2idEv", None, false),
+            make_fn(5, "_ZTv0_n24_NK4UNIT7missingEv", None, false),
+        ];
+        let mut func_id_by_linkage: HashMap<String, i64> = HashMap::new();
+        for f in &functions {
+            if let Some(ref l) = f.linkage_name {
+                func_id_by_linkage.insert(l.clone(), f.function_id);
+            }
+        }
+        let mut func_param0_info: FnvHashMap<i64, (i64, i64)> = FnvHashMap::default();
+        func_param0_info.insert(5, (4, 1));
+
+        propagate_sret_to_adjusting_thunks(&mut functions, &func_id_by_linkage, &func_param0_info);
+
+        assert!(functions[1].is_sret);
+        assert_eq!(functions[1].return_type_id, Some(42));
+        assert!(!functions[3].is_sret);
+        assert_eq!(functions[3].return_type_id, None);
+        assert!(functions[4].is_sret);
     }
 
     #[test]

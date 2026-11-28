@@ -7,11 +7,14 @@ in twdll allowed to import `sqlite3`.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterable, Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import Final
+from types import TracebackType
+from typing import Final, Self
 
 from twdll.domain import (
+    Address,
     DwarfEnumeratorRow,
     DwarfFunctionRow,
     DwarfGlobalRow,
@@ -22,14 +25,101 @@ from twdll.domain import (
     DwarfTypeRow,
     DwarfVariableRow,
     DwarfVtableEntryRow,
+    ExtractMeta,
+    FunctionRow,
+    PseudocodeRow,
+    SectionRow,
+    StringRow,
+    SymbolRow,
+    XrefRow,
 )
 
-EXTRACT_STAGING_DDL: Final[str] = """
+CORE_EXTRACT_DDL: Final[str] = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sections (
+    section_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    start_address INTEGER NOT NULL,
+    end_address INTEGER NOT NULL,
+    byte_size INTEGER NOT NULL,
+    is_read INTEGER NOT NULL,
+    is_write INTEGER NOT NULL,
+    is_exec INTEGER NOT NULL,
+    is_initialized INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS functions (
+    address INTEGER PRIMARY KEY,
+    end_address INTEGER NOT NULL,
+    byte_size INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    calling_convention TEXT NOT NULL,
+    is_thunk INTEGER NOT NULL,
+    thunk_target_address INTEGER,
+    is_noreturn INTEGER NOT NULL,
+    is_variadic INTEGER NOT NULL,
+    is_default_name INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pseudocode (
+    function_address INTEGER PRIMARY KEY,
+    status TEXT NOT NULL,
+    c_code TEXT,
+    error_message TEXT,
+    line_count INTEGER NOT NULL,
+    decompile_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS symbols (
+    symbol_id INTEGER PRIMARY KEY,
+    address INTEGER,
+    name TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    is_primary INTEGER NOT NULL,
+    is_external INTEGER NOT NULL,
+    external_library TEXT
+);
+
+CREATE TABLE IF NOT EXISTS strings (
+    address INTEGER PRIMARY KEY,
+    value TEXT NOT NULL,
+    encoding TEXT NOT NULL,
+    byte_length INTEGER NOT NULL,
+    section_name TEXT
+);
+
+CREATE TABLE IF NOT EXISTS xrefs (
+    from_address INTEGER NOT NULL,
+    to_address INTEGER NOT NULL,
+    ref_type TEXT NOT NULL,
+    from_function_address INTEGER,
+    PRIMARY KEY (from_address, to_address, ref_type)
+);
+"""
+
+CORE_EXTRACT_INDEXES_DDL: Final[str] = """
+CREATE INDEX IF NOT EXISTS idx_functions_name
+    ON functions (name);
+CREATE INDEX IF NOT EXISTS idx_pseudocode_status
+    ON pseudocode (status);
+CREATE INDEX IF NOT EXISTS idx_symbols_address
+    ON symbols (address);
+CREATE INDEX IF NOT EXISTS idx_symbols_name
+    ON symbols (name);
+CREATE INDEX IF NOT EXISTS idx_xrefs_to_address
+    ON xrefs (to_address, ref_type);
+CREATE INDEX IF NOT EXISTS idx_xrefs_from_function
+    ON xrefs (from_function_address, ref_type);
+"""
+
+DWARF_EXTRACT_DDL: Final[str] = """
 CREATE TABLE IF NOT EXISTS dwarf_units (
     unit_id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -198,38 +288,243 @@ def _unlink_staging_files(staging_path: Path) -> None:
         candidate.unlink(missing_ok=True)
 
 
-def init_extract_staging_db(staging_path: Path) -> None:
-    """Create a fresh `.sqlite.staging` database initialized with the extract DDL."""
+def _readonly_uri(db_path: Path) -> str:
+    return f"{db_path.resolve().as_uri()}?mode=ro"
+
+
+def init_extract_staging_db(staging_path: Path, *, include_dwarf: bool = False) -> None:
+    """Create a fresh `.sqlite.staging` database initialized with core (and optional DWARF) DDL."""
     _unlink_staging_files(staging_path)
     staging_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(staging_path)) as conn:
+        conn.execute("PRAGMA page_size = 8192")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
-        conn.executescript(EXTRACT_STAGING_DDL)
+        conn.executescript(CORE_EXTRACT_DDL)
+        if include_dwarf:
+            conn.executescript(DWARF_EXTRACT_DDL)
         conn.commit()
+
+
+class ExtractStagingWriter:
+    """Opaque batch writer keeping one SQLite connection open for staging commits."""
+
+    def __init__(self, staging_path: Path) -> None:
+        self._staging_path = staging_path
+        self._conn: sqlite3.Connection | None = None
+
+    def __enter__(self) -> Self:
+        conn = sqlite3.connect(self._staging_path)
+        conn.execute("PRAGMA synchronous = NORMAL")
+        self._conn = conn
+        return self
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _tb: TracebackType | None,
+    ) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            msg = "ExtractStagingWriter must be entered as a context manager"
+            raise RuntimeError(msg)
+        return self._conn
+
+    def insert_sections_batch(self, rows: Sequence[SectionRow]) -> None:
+        if not rows:
+            return
+        conn = self._require_conn()
+        conn.executemany(
+            "INSERT INTO sections "
+            "(name, start_address, end_address, byte_size, is_read, is_write, is_exec, "
+            "is_initialized) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    r.name,
+                    int(r.start_address),
+                    int(r.end_address),
+                    r.byte_size,
+                    int(r.is_read),
+                    int(r.is_write),
+                    int(r.is_exec),
+                    int(r.is_initialized),
+                )
+                for r in rows
+            ],
+        )
+        conn.commit()
+
+    def insert_functions_batch(self, rows: Sequence[FunctionRow]) -> None:
+        if not rows:
+            return
+        conn = self._require_conn()
+        conn.executemany(
+            "INSERT OR REPLACE INTO functions "
+            "(address, end_address, byte_size, name, namespace, signature, calling_convention, "
+            "is_thunk, thunk_target_address, is_noreturn, is_variadic, is_default_name) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    int(r.address),
+                    int(r.end_address),
+                    r.byte_size,
+                    r.name,
+                    r.namespace,
+                    r.signature,
+                    r.calling_convention,
+                    int(r.is_thunk),
+                    int(r.thunk_target_address) if r.thunk_target_address is not None else None,
+                    int(r.is_noreturn),
+                    int(r.is_variadic),
+                    int(r.is_default_name),
+                )
+                for r in rows
+            ],
+        )
+        conn.commit()
+
+    def insert_pseudocode_batch(self, rows: Sequence[PseudocodeRow]) -> None:
+        if not rows:
+            return
+        conn = self._require_conn()
+        conn.executemany(
+            "INSERT OR REPLACE INTO pseudocode "
+            "(function_address, status, c_code, error_message, line_count, decompile_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    int(r.function_address),
+                    r.status.value,
+                    r.c_code,
+                    r.error_message,
+                    r.line_count,
+                    r.decompile_ms,
+                )
+                for r in rows
+            ],
+        )
+        conn.commit()
+
+    def insert_symbols_batch(self, rows: Sequence[SymbolRow]) -> None:
+        if not rows:
+            return
+        conn = self._require_conn()
+        conn.executemany(
+            "INSERT INTO symbols "
+            "(address, name, namespace, kind, is_primary, is_external, external_library) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    int(r.address) if r.address is not None else None,
+                    r.name,
+                    r.namespace,
+                    r.kind.value,
+                    int(r.is_primary),
+                    int(r.is_external),
+                    r.external_library,
+                )
+                for r in rows
+            ],
+        )
+        conn.commit()
+
+    def insert_strings_batch(self, rows: Sequence[StringRow]) -> None:
+        if not rows:
+            return
+        conn = self._require_conn()
+        conn.executemany(
+            "INSERT OR REPLACE INTO strings "
+            "(address, value, encoding, byte_length, section_name) VALUES (?, ?, ?, ?, ?)",
+            [
+                (
+                    int(r.address),
+                    r.value,
+                    r.encoding.value,
+                    r.byte_length,
+                    r.section_name,
+                )
+                for r in rows
+            ],
+        )
+        conn.commit()
+
+    def insert_xrefs_batch(self, rows: Sequence[XrefRow]) -> None:
+        if not rows:
+            return
+        conn = self._require_conn()
+        conn.executemany(
+            "INSERT OR IGNORE INTO xrefs "
+            "(from_address, to_address, ref_type, from_function_address) VALUES (?, ?, ?, ?)",
+            [
+                (
+                    int(r.from_address),
+                    int(r.to_address),
+                    r.ref_type.value,
+                    int(r.from_function_address) if r.from_function_address is not None else None,
+                )
+                for r in rows
+            ],
+        )
+        conn.commit()
+
+
+def count_function_dwarf_overlap(
+    staging_path: Path,
+    ghidra_addresses: Iterable[Address],
+) -> int:
+    """Return count of `ghidra_addresses` matching non-declaration `dwarf_functions.address`."""
+    with closing(sqlite3.connect(staging_path)) as conn:
+        dwarf_addrs = {
+            int(str(row[0]))
+            for row in conn.execute(
+                "SELECT address FROM dwarf_functions "
+                "WHERE address IS NOT NULL AND is_declaration = 0"
+            ).fetchall()
+        }
+    return sum(1 for addr in ghidra_addresses if int(addr) in dwarf_addrs)
 
 
 def finalize_extract_staging_db(
     staging_path: Path,
     final_path: Path,
     *,
-    binary_sha256: str,
-    image_base: int,
+    meta: ExtractMeta,
 ) -> None:
-    """Write completion metadata, checkpoint WAL, and atomically rename to `final_path`."""
+    """Write metadata, build secondary indexes, verify WAL checkpoint, and rename atomically."""
     final_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_rows: list[tuple[str, str]] = [
+        ("completed", "true"),
+        ("decompiler", meta.decompiler.value),
+        ("binary", meta.binary.value),
+        ("arch", meta.arch.value),
+        ("pointer_size", str(meta.pointer_size)),
+        ("binary_sha256", meta.binary_sha256),
+        ("image_base", str(int(meta.image_base))),
+        ("extracted_at", meta.extracted_at),
+    ]
+    if meta.dwarf_injection_report is not None:
+        meta_rows.append(("dwarf_injection_report", meta.dwarf_injection_report))
+
     with closing(sqlite3.connect(staging_path)) as conn:
         conn.executemany(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-            (
-                ("completed", "true"),
-                ("binary_sha256", binary_sha256),
-                ("image_base", str(image_base)),
-            ),
+            meta_rows,
         )
+        conn.executescript(CORE_EXTRACT_INDEXES_DDL)
         conn.commit()
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        conn.execute("PRAGMA journal_mode = DELETE")
+        ckpt_row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if ckpt_row is None or int(str(ckpt_row[0])) != 0:
+            msg = f"SQLite WAL checkpoint remained busy for {staging_path}: {ckpt_row!r}"
+            raise RuntimeError(msg)
+        mode_row = conn.execute("PRAGMA journal_mode = DELETE").fetchone()
+        if mode_row is None or str(mode_row[0]).lower() != "delete":
+            msg = f"Failed switching journal_mode to DELETE for {staging_path}: {mode_row!r}"
+            raise RuntimeError(msg)
     Path(f"{staging_path}-wal").unlink(missing_ok=True)
     Path(f"{staging_path}-shm").unlink(missing_ok=True)
     staging_path.replace(final_path)
@@ -239,7 +534,7 @@ def is_extract_db_complete(db_path: Path, expected_sha256: str) -> bool:
     """Return True if `db_path` exists and `meta` marks completion for `expected_sha256`."""
     if not db_path.is_file():
         return False
-    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    uri = _readonly_uri(db_path)
     try:
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             rows = conn.execute(
@@ -255,7 +550,7 @@ def list_sqlite_tables(db_path: Path) -> tuple[str, ...]:
     """Return user table names in a SQLite file if it exists, otherwise empty."""
     if not db_path.is_file():
         return ()
-    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    uri = _readonly_uri(db_path)
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         query = (
             "SELECT name FROM sqlite_master "
@@ -560,3 +855,22 @@ def load_dwarf_vtable_function_signatures(
         param = _row_to_dwarf_parameter(row)
         grouped_params.setdefault(param.function_id, []).append(param)
     return funcs, {fid: tuple(params) for fid, params in grouped_params.items()}
+
+
+def load_empty_struct_type_ids(staging_path: Path) -> frozenset[int]:
+    """Return `type_id`s of empty 1-byte `struct`/`class` types with no members or bases."""
+    with closing(sqlite3.connect(staging_path)) as conn:
+        rows = conn.execute(
+            "SELECT t.type_id "
+            "FROM dwarf_types AS t "
+            "WHERE t.kind IN ('struct', 'class') "
+            "  AND t.byte_size = 1 "
+            "  AND t.is_declaration = 0 "
+            "  AND NOT EXISTS ("
+            "      SELECT 1 FROM dwarf_members AS m WHERE m.parent_type_id = t.type_id"
+            "  ) "
+            "  AND NOT EXISTS ("
+            "      SELECT 1 FROM dwarf_inheritance AS i WHERE i.derived_type_id = t.type_id"
+            "  )"
+        ).fetchall()
+    return frozenset(int(str(row[0])) for row in rows)

@@ -31,7 +31,17 @@ def test_mcp_lists_slice1_tools_with_enum_schemas(tmp_path: Path) -> None:
     tools = asyncio.run(server.list_tools())
     by_name = {tool.name: tool for tool in tools}
 
-    assert set(by_name) == {"twdll_init", "twdll_status", "twdll_clean", "twdll_analyze"}
+    assert set(by_name) == {
+        "twdll_init",
+        "twdll_status",
+        "twdll_clean",
+        "twdll_analyze",
+        "twdll_extract",
+    }
+
+    extract_out = by_name["twdll_extract"].output_schema
+    assert extract_out is not None
+    assert "targets" in extract_out["properties"]
 
     clean_schema = by_name["twdll_clean"].input_schema
     assert "properties" in clean_schema
@@ -156,6 +166,65 @@ def test_mcp_analyze_runs_worker_subprocess_with_cwd_and_explicit_overrides(
     ]
     assert captured["kwargs"]["cwd"] == tmp_path
     assert captured["kwargs"]["stdin"] is subprocess.DEVNULL
+
+
+def test_mcp_extract_runs_worker_subprocess_with_force_and_7200s_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+    expected_db = WorkspaceContext.from_root(tmp_path).paths.extract_db_path(
+        Decompiler.GHIDRA,
+        BinaryName.ATTILA_LINUX_64,
+    )
+    worker_payload = {
+        "decompiler": Decompiler.GHIDRA.value,
+        "targets": [
+            {
+                "binary": BinaryName.ATTILA_LINUX_64.value,
+                "decompiler": Decompiler.GHIDRA.value,
+                "db_path": str(expected_db),
+                "skipped": False,
+                "duration_seconds": 12.5,
+                "functions_total": 100,
+                "pseudocode_ok": 99,
+                "pseudocode_timeout": 1,
+                "pseudocode_error": 0,
+                "pseudocode_skipped": 0,
+            }
+        ],
+    }
+
+    class _FakePopen:
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            self.pid = 23456
+            self.returncode = 0
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            captured["timeout"] = timeout
+            return json.dumps(worker_payload), ""
+
+    monkeypatch.setattr(mcp_mod.subprocess, "Popen", _FakePopen)
+    server = build_mcp_server(WorkspaceContext.from_root(tmp_path))
+
+    result = _call_tool(
+        server,
+        "twdll_extract",
+        {"binaries": [BinaryName.ATTILA_LINUX_64.value], "force": True},
+    )
+    assert result["decompiler"] == Decompiler.GHIDRA.value
+    assert captured["timeout"] == 7200.0
+    assert captured["cmd"] == [
+        sys.executable,
+        "-m",
+        "twdll.cli",
+        "extract",
+        BinaryName.ATTILA_LINUX_64.value,
+        "--force",
+        "--json",
+    ]
 
 
 def test_mcp_analyze_surfaces_non_json_stderr_and_timeout_errors(

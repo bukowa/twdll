@@ -7,6 +7,7 @@ directly by the CLI, PyGhidra, IDAPython, and derivation scripts.
 from __future__ import annotations
 
 import hashlib
+import json
 import struct
 import sys
 import tomllib
@@ -152,6 +153,7 @@ class BinarySpec:
     depot_command: str | None = None
     expected_sha256: str | None = None
     is_reference: bool = False
+    has_dwarf: bool = False
 
 
 BINARY_SPECS: dict[BinaryName, BinarySpec] = {
@@ -165,6 +167,7 @@ BINARY_SPECS: dict[BinaryName, BinarySpec] = {
         depot_command="download_depot 325610 325624 3804137149572368482",
         expected_sha256="217e14350c26d5edfd4e4205516b3498e45e4b6c675923c0e0b0df7190fd8784",
         is_reference=True,
+        has_dwarf=True,
     ),
     BinaryName.ATTILA_WINDOWS_32: BinarySpec(
         name=BinaryName.ATTILA_WINDOWS_32,
@@ -546,12 +549,150 @@ class AnalyzeResult:
         return to_dict(self)
 
 
+class DecompileStatus(StrEnum):
+    OK = "ok"
+    TIMEOUT = "timeout"
+    ERROR = "error"
+    SKIPPED = "skipped"
+
+
+class SymbolKind(StrEnum):
+    FUNCTION = "function"
+    DATA = "data"
+    LABEL = "label"
+    EXTERNAL = "external"
+
+
+class StringEncoding(StrEnum):
+    ASCII = "ascii"
+    UTF8 = "utf8"
+    UTF16LE = "utf16le"
+    UTF32LE = "utf32le"
+    UNKNOWN = "unknown"
+
+
+class XrefKind(StrEnum):
+    CALL = "call"
+    JUMP = "jump"
+    DATA_READ = "data_read"
+    DATA_WRITE = "data_write"
+    DATA_OFFSET = "data_offset"
+    OTHER = "other"
+
+
+@dataclass(frozen=True, slots=True)
+class SectionRow:
+    name: str
+    start_address: Address
+    end_address: Address
+    byte_size: int
+    is_read: bool
+    is_write: bool
+    is_exec: bool
+    is_initialized: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FunctionRow:
+    address: Address
+    end_address: Address
+    byte_size: int
+    name: str
+    namespace: str
+    signature: str
+    calling_convention: str
+    is_thunk: bool
+    thunk_target_address: Address | None
+    is_noreturn: bool
+    is_variadic: bool
+    is_default_name: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PseudocodeRow:
+    function_address: Address
+    status: DecompileStatus
+    c_code: str | None
+    error_message: str | None
+    line_count: int
+    decompile_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolRow:
+    address: Address | None
+    name: str
+    namespace: str
+    kind: SymbolKind
+    is_primary: bool
+    is_external: bool
+    external_library: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StringRow:
+    address: Address
+    value: str
+    encoding: StringEncoding
+    byte_length: int
+    section_name: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class XrefRow:
+    from_address: Address
+    to_address: Address
+    ref_type: XrefKind
+    from_function_address: Address | None
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractMeta:
+    decompiler: Decompiler
+    binary: BinaryName
+    arch: BinaryArch
+    pointer_size: int
+    binary_sha256: str
+    image_base: Address
+    extracted_at: str
+    dwarf_injection_report: str | None = None
+
+
 @dataclass(frozen=True)
 class ExtractTargetResult:
     binary: BinaryName
+    decompiler: Decompiler
     db_path: Path
     skipped: bool = False
     duration_seconds: float = 0.0
+    functions_total: int = 0
+    pseudocode_ok: int = 0
+    pseudocode_timeout: int = 0
+    pseudocode_error: int = 0
+    pseudocode_skipped: int = 0
+
+
+def is_analyze_meta_valid(
+    meta_path: Path,
+    binary: BinaryName,
+    expected_sha256: str,
+    decompiler: Decompiler,
+) -> bool:
+    """Return True if an analyze `.meta.json` exists and matches binary, sha256, and decompiler."""
+    if not meta_path.is_file():
+        return False
+    try:
+        raw: object = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    data = cast("dict[str, object]", raw)
+    return (
+        data.get("decompiler") == decompiler.value
+        and data.get("binary") == binary.value
+        and data.get("binary_sha256") == expected_sha256
+    )
 
 
 @dataclass(frozen=True)
@@ -606,7 +747,10 @@ def resolve_dwarf_exporter(ctx: WorkspaceContext) -> Path:
     if staged_exists:
         return staged_bin
     searched = ", ".join(str(path) for path in (repo_bin, staged_bin))
-    msg = f"twdll-dwarf binary not found; searched: {searched}"
+    msg = (
+        f"twdll-dwarf binary not found; searched: {searched}. "
+        "Build it with: cargo build --release --manifest-path tools/twdll-dwarf/Cargo.toml"
+    )
     raise RuntimeError(msg)
 
 

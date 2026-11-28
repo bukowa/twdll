@@ -26,6 +26,8 @@ from twdll.domain import (
     CleanResult,
     CleanTarget,
     Decompiler,
+    ExtractResult,
+    ExtractTargetResult,
     InitResult,
     WorkspaceContext,
     WorkspaceStatus,
@@ -34,6 +36,7 @@ from twdll.domain import (
 from twdll.init import clean, init, status
 
 _WORKER_TIMEOUT_SECONDS = 1800.0
+_EXTRACT_WORKER_TIMEOUT_SECONDS = 7200.0
 
 
 def _refresh_context(base_ctx: WorkspaceContext) -> WorkspaceContext:
@@ -152,6 +155,41 @@ def _parse_analyze_result(payload: dict[str, object]) -> AnalyzeResult:
     )
 
 
+def _as_int(value: object) -> int:
+    return int(value) if isinstance(value, (int, float)) else 0
+
+
+def _parse_extract_result(payload: dict[str, object]) -> ExtractResult:
+    raw_targets = payload.get("targets")
+    if not isinstance(raw_targets, list):
+        raise RuntimeError("Worker extract payload missing 'targets' list.")
+    targets: list[ExtractTargetResult] = []
+    for item in cast(list[object], raw_targets):
+        if not isinstance(item, dict):
+            raise RuntimeError("Worker extract target entry is not an object.")
+        entry = cast(dict[str, object], item)
+        raw_duration = entry.get("duration_seconds", 0.0)
+        duration = float(raw_duration) if isinstance(raw_duration, (int, float)) else 0.0
+        targets.append(
+            ExtractTargetResult(
+                binary=BinaryName(str(entry["binary"])),
+                decompiler=Decompiler(str(entry["decompiler"])),
+                db_path=Path(str(entry["db_path"])),
+                skipped=bool(entry.get("skipped", False)),
+                duration_seconds=duration,
+                functions_total=_as_int(entry.get("functions_total", 0)),
+                pseudocode_ok=_as_int(entry.get("pseudocode_ok", 0)),
+                pseudocode_timeout=_as_int(entry.get("pseudocode_timeout", 0)),
+                pseudocode_error=_as_int(entry.get("pseudocode_error", 0)),
+                pseudocode_skipped=_as_int(entry.get("pseudocode_skipped", 0)),
+            )
+        )
+    return ExtractResult(
+        decompiler=Decompiler(str(payload["decompiler"])),
+        targets=tuple(targets),
+    )
+
+
 def build_mcp_server(
     ctx: WorkspaceContext,
     cli_overrides: tuple[str, ...] = (),
@@ -205,6 +243,23 @@ def build_mcp_server(
         cmd = _build_worker_cmd(cli_overrides, "analyze", args)
         payload = _run_worker_json(ctx, cmd)
         return _parse_analyze_result(payload)
+
+    @server.tool(structured_output=True)
+    def twdll_extract(
+        binaries: list[BinaryName] | None = None,
+        force: bool = False,
+    ) -> ExtractResult:
+        """Extract facts and decompiled pseudocode into `.twdll/extract/*.sqlite`.
+
+        Note: Full extraction of `attila_linux_64` (~169k functions) can take 15-25+ minutes.
+        Prefer running `./twdll extract` in a terminal for long full-binary runs.
+        """
+        args: list[str] = [binary.value for binary in binaries] if binaries else []
+        if force:
+            args.append("--force")
+        cmd = _build_worker_cmd(cli_overrides, "extract", tuple(args))
+        payload = _run_worker_json(ctx, cmd, timeout_seconds=_EXTRACT_WORKER_TIMEOUT_SECONDS)
+        return _parse_extract_result(payload)
 
     return server
 

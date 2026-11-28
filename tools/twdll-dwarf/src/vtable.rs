@@ -1,7 +1,7 @@
 //! ELF `.symtab` `_ZTV*` vtable scanner and Itanium C++ vtable name parser.
 
 use std::collections::{HashMap, HashSet};
-use object::{Object, ObjectSection, ObjectSymbol, SymbolKind};
+use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
 
 #[derive(Clone, Debug)]
 pub struct ZtvSymbolInfo {
@@ -84,6 +84,20 @@ pub fn parse_itanium_ztv_name(sym: &str) -> Option<String> {
     }
 }
 
+fn is_valid_vtable_slot_target(
+    val: u64,
+    exec_ranges: &[(u64, u64)],
+    func_sym_by_addr: &HashMap<u64, String>,
+    pure_virtual_addrs: &HashSet<u64>,
+) -> bool {
+    val != 0
+        && (func_sym_by_addr.contains_key(&val)
+            || pure_virtual_addrs.contains(&val)
+            || exec_ranges
+                .iter()
+                .any(|&(start, end)| val >= start && val < end))
+}
+
 pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
     let mut ztv_raw: Vec<(String, String, u64, u64)> = Vec::new();
     let mut rtti_addrs: HashSet<u64> = HashSet::new();
@@ -126,6 +140,19 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
             pure_virtual_addrs.insert(sym.address());
         }
     }
+
+    let exec_ranges: Vec<(u64, u64)> = obj
+        .sections()
+        .filter_map(|sec| {
+            let addr = sec.address();
+            let size = sec.size();
+            if addr != 0 && size > 0 && sec.kind() == SectionKind::Text {
+                Some((addr, addr.saturating_add(size)))
+            } else {
+                None
+            }
+        })
+        .collect();
 
     let sections: Vec<(u64, u64, &[u8])> = obj
         .sections()
@@ -170,6 +197,18 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
             {
                 break;
             }
+            // Stop at any non-zero word that is neither an executable code address nor a known
+            // function/pure-virtual symbol (e.g. offset-to-top, vbase/vcall offsets, or RTTI).
+            if val != 0
+                && !is_valid_vtable_slot_target(
+                    val,
+                    &exec_ranges,
+                    &func_sym_by_addr,
+                    &pure_virtual_addrs,
+                )
+            {
+                break;
+            }
             slot_targets.push(val);
         }
         ztv_by_class.insert(
@@ -193,8 +232,12 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_indexable_data_symbol, is_itanium_ctor_symbol, parse_itanium_ztv_name};
+    use super::{
+        is_indexable_data_symbol, is_itanium_ctor_symbol, is_valid_vtable_slot_target,
+        parse_itanium_ztv_name,
+    };
     use object::SymbolKind;
+    use std::collections::{HashMap, HashSet};
 
     #[test]
     fn test_parse_itanium_ztv_name() {
@@ -270,6 +313,65 @@ mod tests {
             "_ZN15TEMPLATE_HANDLEC1ERKS_",
             0x402000,
             SymbolKind::Data
+        ));
+    }
+
+    #[test]
+    fn test_is_valid_vtable_slot_target() {
+        let exec_ranges = vec![(0x40_1000u64, 0x200_0000u64)];
+        let mut func_syms = HashMap::new();
+        func_syms.insert(0x40_2000u64, "_ZN4UNIT3fooEv".to_string());
+        let mut pure_virt = HashSet::new();
+        pure_virt.insert(0x300_0000u64);
+
+        assert!(is_valid_vtable_slot_target(
+            0x40_2000,
+            &exec_ranges,
+            &func_syms,
+            &pure_virt
+        ));
+        assert!(is_valid_vtable_slot_target(
+            0x40_5555,
+            &exec_ranges,
+            &func_syms,
+            &pure_virt
+        ));
+        assert!(is_valid_vtable_slot_target(
+            0x300_0000,
+            &exec_ranges,
+            &func_syms,
+            &pure_virt
+        ));
+        // Zero, negative offset-to-top, small positive offsets, and .rodata RTTI pointers are rejected
+        assert!(!is_valid_vtable_slot_target(
+            0,
+            &exec_ranges,
+            &func_syms,
+            &pure_virt
+        ));
+        assert!(!is_valid_vtable_slot_target(
+            (-8i64) as u64,
+            &exec_ranges,
+            &func_syms,
+            &pure_virt
+        ));
+        assert!(!is_valid_vtable_slot_target(
+            (-128i64) as u64,
+            &exec_ranges,
+            &func_syms,
+            &pure_virt
+        ));
+        assert!(!is_valid_vtable_slot_target(
+            128,
+            &exec_ranges,
+            &func_syms,
+            &pure_virt
+        ));
+        assert!(!is_valid_vtable_slot_target(
+            0x37a_2fc0,
+            &exec_ranges,
+            &func_syms,
+            &pure_virt
         ));
     }
 }

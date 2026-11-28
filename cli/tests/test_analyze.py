@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 from typer.testing import CliRunner
 
-from twdll._ghidra import ghidra_temp_dir, make_task_monitor
+from twdll._ghidra import ghidra_temp_dir, make_task_monitor, start_ghidra
 from twdll.analyze import analyze
 from twdll.cli import app
 from twdll.domain import (
@@ -344,3 +344,25 @@ def test_cli_analyze_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     assert len(payload["targets"]) == 1
     assert payload["targets"][0]["binary"] == BinaryName.ATTILA_LINUX_64.value
     assert payload["targets"][0]["analyzed"] is True
+
+
+def test_start_ghidra_is_idempotent_when_pyghidra_already_started(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    start_mock, _, _, _ = _install_fake_pyghidra(monkeypatch, analyzed_state=True)
+    started_flag = {"value": False}
+
+    def _is_started() -> bool:
+        return started_flag["value"]
+
+    def _mark_started() -> None:
+        started_flag["value"] = True
+
+    start_mock.side_effect = _mark_started
+    sys.modules["pyghidra"].__dict__["started"] = _is_started
+
+    start_ghidra(ctx)
+    start_ghidra(ctx)
+    assert start_mock.call_count == 1

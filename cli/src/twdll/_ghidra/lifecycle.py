@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import tempfile
@@ -27,6 +28,87 @@ from twdll.domain import (
 )
 
 _MAX_DETERMINATE_TOTAL = 100_000_000
+_GIB = 1024 * 1024 * 1024
+_LOW_RAM_THRESHOLD_BYTES = 16 * _GIB
+MAX_DECOMPILE_WORKERS = 8
+
+
+class _WindowsMemoryStatusEx(ctypes.Structure):
+    _fields_ = (
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    )
+
+
+def _detect_linux_ram_bytes(meminfo_path: Path) -> int | None:
+    try:
+        text = meminfo_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) * 1024
+    return None
+
+
+def _detect_windows_ram_bytes() -> int | None:
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    status = _WindowsMemoryStatusEx()
+    status.dwLength = ctypes.sizeof(_WindowsMemoryStatusEx)
+    if not windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return int(status.ullTotalPhys)
+
+
+def detect_host_ram_bytes(
+    host_os: HostOS,
+    *,
+    meminfo_path: Path | None = None,
+) -> int | None:
+    """Detect total physical host RAM in bytes using stdlib only (None if unavailable)."""
+    match host_os:
+        case HostOS.LINUX:
+            return _detect_linux_ram_bytes(meminfo_path or Path("/proc/meminfo"))
+        case HostOS.WINDOWS:
+            return _detect_windows_ram_bytes()
+
+
+def recommended_jvm_heap_gb(ram_bytes: int | None) -> int:
+    """Return conservative JVM `-Xmx` heap size in GiB based on total host RAM."""
+    if ram_bytes is None or ram_bytes <= _LOW_RAM_THRESHOLD_BYTES:
+        return 4
+    return 8
+
+
+def recommended_worker_count(
+    host_os: HostOS,
+    cpu_count: int | None,
+    ram_bytes: int | None,
+) -> int:
+    """Return bounded decompiler worker count safe for host RAM and CPU cores."""
+    _ = host_os
+    if ram_bytes is None or ram_bytes <= _LOW_RAM_THRESHOLD_BYTES:
+        return 1
+    ram_budget_workers = max(1, (ram_bytes - 12 * _GIB) // (3 * _GIB))
+    cpu_workers = max(1, (cpu_count or 2) // 2)
+    return min(ram_budget_workers, cpu_workers, MAX_DECOMPILE_WORKERS)
+
+
+def redirect_java_stdout_to_stderr() -> None:
+    """Redirect `java.lang.System.out` to `java.lang.System.err` for clean CLI `--json` output."""
+    java_system = jclass("java.lang.System")
+    java_system.setOut(java_system.err)
 
 
 class _GhidraProgressMonitor:
@@ -254,21 +336,27 @@ def require_ghidra_toolchain(ctx: WorkspaceContext) -> tuple[Path, Path]:
     return ghidra_dir, java_home
 
 
-def start_ghidra(ctx: WorkspaceContext) -> Path:
-    """Configure JVM environment variables and start `pyghidra`."""
+def start_ghidra(ctx: WorkspaceContext, *, redirect_stdout: bool = False) -> Path:
+    """Configure JVM environment variables and start `pyghidra` idempotently."""
     ghidra_dir, java_home = require_ghidra_toolchain(ctx)
     os.environ["JAVA_HOME"] = str(java_home)
     os.environ["JAVA_HOME_OVERRIDE"] = str(java_home)
     import pyghidra
 
     pyg = cast(Any, pyghidra)
-    launcher_cls = getattr(pyg, "HeadlessPyGhidraLauncher", None)
-    if launcher_cls is not None:
-        launcher = launcher_cls(install_dir=ghidra_dir)
-        launcher.add_vmargs("-Xmx8G")
-        launcher.start()
-    else:
-        pyg.start(install_dir=ghidra_dir)
+    started_fn = getattr(pyg, "started", None)
+    already_started = bool(started_fn()) if callable(started_fn) else False
+    if not already_started:
+        heap_gb = recommended_jvm_heap_gb(detect_host_ram_bytes(ctx.host_os))
+        launcher_cls = getattr(pyg, "HeadlessPyGhidraLauncher", None)
+        if launcher_cls is not None:
+            launcher = launcher_cls(install_dir=ghidra_dir)
+            launcher.add_vmargs(f"-Xmx{heap_gb}G")
+            launcher.start()
+        else:
+            pyg.start(install_dir=ghidra_dir)
+    if redirect_stdout:
+        redirect_java_stdout_to_stderr()
     return ghidra_dir
 
 
@@ -337,3 +425,24 @@ def analyze_and_save_project(
             pyg.analyze(program, monitor=monitor)
             monitor.setMessage("Saving project...")
             program.save("twdll initial analysis", monitor)
+
+
+@contextmanager
+def open_ghidra_program_copy(
+    gpr_path: Path,
+    rep_dir: Path,
+    program_name: str,
+    host_os: HostOS,
+) -> Generator[Any]:
+    """Copy a `.gpr`/`.rep` project into `ghidra_temp_dir` and yield its open `ProgramDB`."""
+    import pyghidra
+
+    pyg = cast(Any, pyghidra)
+    with ghidra_temp_dir(host_os) as tmp_dir:
+        shutil.copy2(gpr_path, tmp_dir / gpr_path.name)
+        shutil.copytree(rep_dir, tmp_dir / rep_dir.name)
+        with (
+            pyg.open_project(tmp_dir, gpr_path.stem, create=False) as project,
+            pyg.program_context(project, f"/{program_name}") as program,
+        ):
+            yield program

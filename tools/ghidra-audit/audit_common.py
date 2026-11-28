@@ -10,13 +10,17 @@ import subprocess
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 from twdll import _ghidra, database
 from twdll.domain import (
+    Address,
+    BinaryArch,
     BinaryName,
     Decompiler,
+    ExtractMeta,
     WorkspaceContext,
     compute_file_sha256,
     resolve_dwarf_exporter,
@@ -137,13 +141,20 @@ def rebuild_local_dwarf_db(ctx: WorkspaceContext, target_path: Path) -> Path:
     if elf_sha is None:
         raise FileNotFoundError(f"Failed computing SHA-256 for {elf_path}")
 
-    database.init_extract_staging_db(staging_path)
+    database.init_extract_staging_db(staging_path, include_dwarf=True)
     subprocess.run([str(exporter), str(elf_path), str(staging_path)], check=True)
     database.finalize_extract_staging_db(
         staging_path,
         target_path,
-        binary_sha256=elf_sha,
-        image_base=0,
+        meta=ExtractMeta(
+            decompiler=Decompiler.GHIDRA,
+            binary=BinaryName.ATTILA_LINUX_64,
+            arch=BinaryArch.ELF64,
+            pointer_size=8,
+            binary_sha256=elf_sha,
+            image_base=Address(0),
+            extracted_at=datetime.now(UTC).isoformat(),
+        ),
     )
     return target_path
 
@@ -191,6 +202,7 @@ def _run_passes_sequentially(program: Any, db_path: Path) -> dict[str, Any]:
     print(f"[{time.monotonic() - t0:6.2f}s] Pass 2 complete", flush=True)
 
     funcs, params = database.load_dwarf_function_signatures(db_path)
+    empty_struct_type_ids = database.load_empty_struct_type_ids(db_path)
     p3 = _ghidra.pass3_signatures(
         program,
         _ghidra.DwarfSignatureInputs(
@@ -198,6 +210,7 @@ def _run_passes_sequentially(program: Any, db_path: Path) -> dict[str, Any]:
             type_rows=type_rows,
             functions=funcs,
             parameters=params,
+            empty_struct_type_ids=empty_struct_type_ids,
         ),
     )
     del params

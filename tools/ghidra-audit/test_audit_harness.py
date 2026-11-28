@@ -18,7 +18,7 @@ from twdll.database import init_extract_staging_db
 
 
 def _seed_test_db(db_path: Path) -> None:
-    init_extract_staging_db(db_path)
+    init_extract_staging_db(db_path, include_dwarf=True)
     with closing(sqlite3.connect(db_path)) as conn:
         conn.executemany(
             "INSERT INTO dwarf_types "

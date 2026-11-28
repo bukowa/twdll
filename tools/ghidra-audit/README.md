@@ -34,6 +34,13 @@ Lean two-stage pipeline for extracting DWARF-injected Ghidra C pseudocode (`extr
    .twdll/uv/venv/bin/python tools/ghidra-audit/merge_findings.py --batch-dir <RUN_DIR>
    ```
 
+6. **Zero-JVM SQLite Golden Set & 100%-binary Census Gate (after `./twdll extract attila_linux_64`):**
+   ```bash
+   .twdll/uv/venv/bin/python tools/ghidra-audit/verify_extract.py --mode golden
+   .twdll/uv/venv/bin/python tools/ghidra-audit/verify_extract.py --mode census --json
+   .twdll/uv/venv/bin/pytest tools/ghidra-audit/test_extract_gate.py -m local_extract
+   ```
+
 ## Residual Risk Register
 
 Campaign totals across `Attila` (`166,593` concrete DWARF functions): **1,750** audited functions (`batch_001`: 1,000, `batch_002`: 250, `batch_003` exit gate: 500, plus `reverify_001`: 131), **18** pinned regression assertions in `golden_set.json`, and **9 / 166,593** (`0.0054%`) Pass 3 signature-application errors.
