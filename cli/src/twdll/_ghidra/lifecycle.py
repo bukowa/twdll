@@ -374,7 +374,7 @@ def ghidra_temp_dir(host_os: HostOS) -> Generator[Path]:
     match host_os:
         case HostOS.LINUX:
             var_tmp = Path("/var/tmp")
-            if var_tmp.is_dir():
+            if var_tmp.is_dir() and os.access(var_tmp, os.W_OK):
                 base_dir = var_tmp
         case HostOS.WINDOWS:
             base_dir = None

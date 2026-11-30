@@ -92,6 +92,7 @@ class _FakeBlock:
     overlay: bool = False
     memory: bool = True
     exec_: bool = False
+    initialized: bool = True
 
     def getName(self) -> str:
         return self.name
@@ -121,7 +122,7 @@ class _FakeBlock:
         return self.exec_
 
     def isInitialized(self) -> bool:
-        return True
+        return self.initialized
 
 
 class _FakeBody:
@@ -309,6 +310,7 @@ class _FakeProgram:
         self._blocks = [
             _FakeBlock(".text", 0x401000, 0x1000, exec_=True),
             _FakeBlock(".rodata", 0x405000, 0x1000, exec_=False),
+            _FakeBlock("EXTERNAL", 0x800000, 0x100, exec_=True, initialized=False),
             _FakeBlock(".debug_info", 0x900000, 0x100, loaded=False),
             _FakeBlock("overlay", 0x910000, 0x100, overlay=True),
         ]
@@ -320,7 +322,8 @@ class _FakeProgram:
         ram_thunk = _FakeFunction(
             _FakeAddr(0x401050), "update_thunk", g_ns, size=8, thunk_target=real_fn
         )
-        self._funcs = [real_fn, plt_thunk, ram_thunk, ext_target]
+        ext_block_fn = _FakeFunction(_FakeAddr(0x800010), "malloc", g_ns, size=1)
+        self._funcs = [real_fn, plt_thunk, ram_thunk, ext_block_fn, ext_target]
         self._funcs_by_addr = {
             f.getEntryPoint().offset: f for f in self._funcs if f.getEntryPoint().memory
         }
@@ -430,11 +433,12 @@ def test_streaming_structural_fact_extractors() -> None:
     prog = _FakeProgram()
 
     sections = list(iter_sections(prog))
-    assert [s.name for s in sections] == [".text", ".rodata"]
+    assert [s.name for s in sections] == [".text", ".rodata", "EXTERNAL"]
     assert sections[0].is_exec is True
+    assert sections[2].is_initialized is False
 
     funcs = list(iter_functions(prog))
-    assert [f.name for f in funcs] == ["update", "abort_plt", "update_thunk"]
+    assert [f.name for f in funcs] == ["update", "abort_plt", "update_thunk", "malloc"]
     assert funcs[0].namespace == "UNIT"
     assert funcs[1].is_thunk is True
     assert funcs[1].thunk_target_address is None
@@ -495,13 +499,33 @@ class _FakeTaskMonitorAdapter:
         self.cancelled = True
 
 
+class _FakeGhidraDecompileOptions:
+    def __init__(self) -> None:
+        self.grabbed_program: Any = None
+        self.max_payload_mb: int = 50
+
+    def grabFromProgram(self, program: Any) -> None:
+        self.grabbed_program = program
+
+    def getMaxPayloadMBytes(self) -> int:
+        return self.max_payload_mb
+
+    def setMaxPayloadMBytes(self, val: int) -> None:
+        self.max_payload_mb = val
+
+
 class _FakeDecompInterface:
     disposed: ClassVar[list[int]] = []
+    payload_mbs: ClassVar[list[int]] = []
     next_id: ClassVar[int] = 0
 
     def __init__(self) -> None:
         _FakeDecompInterface.next_id += 1
         self.id = _FakeDecompInterface.next_id
+
+    def setOptions(self, opts: _FakeGhidraDecompileOptions) -> bool:
+        _FakeDecompInterface.payload_mbs.append(opts.max_payload_mb)
+        return True
 
     def openProgram(self, _program: Any) -> bool:
         return True
@@ -523,11 +547,14 @@ def test_iter_pseudocode_handles_ok_timeout_error_skipped_and_recycle(
 ) -> None:
     prog = _FakeProgram()
     _FakeDecompInterface.disposed = []
+    _FakeDecompInterface.payload_mbs = []
     _FakeDecompInterface.next_id = 0
 
     def _fake_jclass(name: str) -> Any:
         if name == "ghidra.app.decompiler.DecompInterface":
             return _FakeDecompInterface
+        if name == "ghidra.app.decompiler.DecompileOptions":
+            return _FakeGhidraDecompileOptions
         if name == "ghidra.util.task.TaskMonitorAdapter":
             return _FakeTaskMonitorAdapter
         raise AssertionError(f"Unexpected jclass: {name}")
@@ -538,7 +565,13 @@ def test_iter_pseudocode_handles_ok_timeout_error_skipped_and_recycle(
         r.function_address: r
         for r in iter_pseudocode(
             prog,
-            [Address(0x401000), Address(0x401040), Address(0x401050), Address(0x999999)],
+            [
+                Address(0x401000),
+                Address(0x401040),
+                Address(0x401050),
+                Address(0x800010),
+                Address(0x999999),
+            ],
             DecompileOptions(timeout_seconds=30, recycle_every=2, max_workers=1),
         )
     }
@@ -548,7 +581,10 @@ def test_iter_pseudocode_handles_ok_timeout_error_skipped_and_recycle(
     assert rows[Address(0x401040)].c_code is None
     assert rows[Address(0x401050)].status == DecompileStatus.ERROR
     assert rows[Address(0x401050)].error_message == "bad pcode"
+    assert rows[Address(0x800010)].status == DecompileStatus.SKIPPED
     assert rows[Address(0x999999)].status == DecompileStatus.SKIPPED
+    assert _FakeDecompInterface.payload_mbs
+    assert all(mb == 512 for mb in _FakeDecompInterface.payload_mbs)
     assert len(_FakeDecompInterface.disposed) >= 2
 
 
@@ -560,6 +596,9 @@ class _FakeRetryDecompInterface:
     def __init__(self) -> None:
         _FakeRetryDecompInterface.next_id += 1
         self.id = _FakeRetryDecompInterface.next_id
+
+    def setOptions(self, _opts: _FakeGhidraDecompileOptions) -> bool:
+        return True
 
     def openProgram(self, _program: Any) -> bool:
         return True
@@ -590,6 +629,8 @@ def test_iter_pseudocode_retry_paths_and_disabled(monkeypatch: pytest.MonkeyPatc
     def _fake_jclass(name: str) -> Any:
         if name == "ghidra.app.decompiler.DecompInterface":
             return _FakeRetryDecompInterface
+        if name == "ghidra.app.decompiler.DecompileOptions":
+            return _FakeGhidraDecompileOptions
         if name == "ghidra.util.task.TaskMonitorAdapter":
             return _FakeTaskMonitorAdapter
         raise AssertionError(f"Unexpected jclass: {name}")

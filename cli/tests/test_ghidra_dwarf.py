@@ -925,11 +925,10 @@ def test_pass4_and_build_injection_report(monkeypatch: pytest.MonkeyPatch) -> No
     )
     assert dict(p4_stats.counts) == {
         "inline_comments_set": 1,
-        "local_reg_entry_skip": 1,
         "local_stack_oob": 1,
-        "locals_reg_added": 1,
         "locals_stack_added": 1,
     }
+    assert [lv.name for lv, _ in fn.locals_added] == ["ok_stack"]
     assert prog.listing.comments[0x405004] == "inline helper @ a.cpp:12"
 
     p1 = DwarfPassStats(DwarfPassName.PASS1_TYPES, error_counts=(("e1", 2),))

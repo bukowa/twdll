@@ -13,6 +13,8 @@ from typing import Any
 from twdll._ghidra import lifecycle
 from twdll.domain import Address, DecompileStatus, PseudocodeRow
 
+_MIN_DECOMPILE_PAYLOAD_MB = 512
+
 
 @dataclass(frozen=True, slots=True)
 class DecompileOptions:
@@ -76,12 +78,20 @@ def _try_build_cached_bridge(decomp: Any) -> _CachedDecompileBridge | None:
         return None
 
 
+def _configure_decompiler_payload(decomp: Any, program: Any) -> None:
+    opts = lifecycle.jclass("ghidra.app.decompiler.DecompileOptions")()
+    opts.grabFromProgram(program)
+    opts.setMaxPayloadMBytes(max(int(opts.getMaxPayloadMBytes()), _MIN_DECOMPILE_PAYLOAD_MB))
+    decomp.setOptions(opts)
+
+
 class _DecompileWorker:
     """Single-thread `DecompInterface` + `TaskMonitorAdapter` lifecycle wrapper."""
 
     def __init__(self, program: Any) -> None:
         self.decomp = lifecycle.jclass("ghidra.app.decompiler.DecompInterface")()
         self.monitor = lifecycle.jclass("ghidra.util.task.TaskMonitorAdapter")(True)
+        _configure_decompiler_payload(self.decomp, program)
         self.decomp.openProgram(program)
         self._cached = _try_build_cached_bridge(self.decomp)
         self.count = 0
@@ -129,6 +139,7 @@ class _WorkerPoolState:
         self._program = program
         self._options = options
         self._addr_space = program.getAddressFactory().getDefaultAddressSpace()
+        self._memory = program.getMemory()
         self._fm = program.getFunctionManager()
         self._local = threading.local()
         self._lock = threading.Lock()
@@ -203,7 +214,11 @@ class _WorkerPoolState:
         started = time.monotonic()
         gh_func: Any = None
         try:
-            gh_func = self._fm.getFunctionAt(self._addr_space.getAddress(int(addr)))
+            gh_addr = self._addr_space.getAddress(int(addr))
+            block = self._memory.getBlock(gh_addr)
+            if block is not None and not bool(block.isInitialized()):
+                return PseudocodeRow(addr, DecompileStatus.SKIPPED, None, None, 0, 0)
+            gh_func = self._fm.getFunctionAt(gh_addr)
             if gh_func is None:
                 return PseudocodeRow(addr, DecompileStatus.SKIPPED, None, None, 0, 0)
             worker = self._get_worker()

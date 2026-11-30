@@ -1,4 +1,4 @@
-"""Pass 4: stack/register local variables and inlined subroutine pre-comments."""
+"""Pass 4: stack local variables and inlined subroutine pre-comments."""
 
 from __future__ import annotations
 
@@ -66,30 +66,6 @@ def _try_add_stack_local(
     return True
 
 
-def _try_add_register_local(
-    lctx: _LocalCtx,
-    gh_func: Any,
-    vr: DwarfVariableRow,
-    vdt: Any,
-) -> bool:
-    if not vr.reg_name:
-        return False
-    if vr.first_use_offset <= 0:
-        lctx.stats.inc("local_reg_entry_skip")
-        return False
-    sz = max(int(vdt.getLength()), 1)
-    reg = lctx.program.getRegister(vr.reg_name)
-    if reg is None or int(reg.getMinimumByteSize()) < sz:
-        return False
-    storage = lctx.var_storage_cls(lctx.program, reg)
-    lv = lctx.local_var_cls(
-        _local_var_name(vr), int(vr.first_use_offset), vdt, storage, lctx.program
-    )
-    gh_func.addLocalVariable(lv, lctx.source_imported)
-    lctx.stats.inc("locals_reg_added")
-    return True
-
-
 def _populate_function_locals(
     lctx: _LocalCtx,
     gh_func: Any,
@@ -98,6 +74,8 @@ def _populate_function_locals(
     used_stack: list[tuple[int, int]] = []
     used_names: set[str] = {str(p.getName()) for p in gh_func.getParameters()}
     for vr in vlist:
+        if vr.storage_kind != "stack":
+            continue
         vdt = lctx.type_map.get(vr.type_id, lctx.default_ptr_dt)
         if vdt == lctx.void_dt:
             continue
@@ -105,12 +83,7 @@ def _populate_function_locals(
         if vname in used_names:
             continue
         try:
-            added = (
-                _try_add_stack_local(lctx, gh_func, vr, vdt, used_stack)
-                if vr.storage_kind == "stack"
-                else _try_add_register_local(lctx, gh_func, vr, vdt)
-            )
-            if added:
+            if _try_add_stack_local(lctx, gh_func, vr, vdt, used_stack):
                 used_names.add(vname)
         except Exception as exc:
             lctx.stats.record_error("local_err", f"{gh_func.getName()}:{vname}", exc)
