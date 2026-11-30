@@ -1,14 +1,14 @@
 //! Four-pass streaming DWARF v4 and `.symtab` `_ZTV` extractor for `attila_linux_64`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
 use fnv::{FnvHashMap, FnvHashSet};
 use object::{Object, ObjectSection};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::db::{
     DwarfBatch, EnumeratorRow, FunctionRow, GlobalRow, InlineRow, ParameterRow, SecondaryVtableRow,
     TypeRow, UnitRow, VariableRow, VtableEntryRow,
 };
-use crate::layout::{is_stl_stub_name, resolve_struct_layout, RawInheritSpec, RawMemberSpec};
+use crate::layout::{RawInheritSpec, RawMemberSpec, is_stl_stub_name, resolve_struct_layout};
 use crate::vtable::build_elf_vtable_index;
 
 #[derive(Clone, Debug)]
@@ -237,10 +237,8 @@ fn eval_member_location<R: gimli::Reader<Offset = usize>>(
             }
             // Virtual base vtable offset pattern: `Pick(0), Deref(..), UnsignedConstant(off), Minus, ...`
             for window in ops_vec.windows(2) {
-                if let (
-                    gimli::Operation::UnsignedConstant { value },
-                    gimli::Operation::Minus,
-                ) = (&window[0], &window[1])
+                if let (gimli::Operation::UnsignedConstant { value }, gimli::Operation::Minus) =
+                    (&window[0], &window[1])
                 {
                     return (None, Some(*value as i64));
                 }
@@ -290,10 +288,14 @@ impl EhCfaIndex {
     fn from_elf(obj: &object::File<'_>) -> Self {
         use gimli::{BaseAddresses, CfaRule, CieOrFde, EhFrame, UnwindContext, UnwindSection};
         let Some(sec) = obj.section_by_name(".eh_frame") else {
-            return Self { entries: Vec::new() };
+            return Self {
+                entries: Vec::new(),
+            };
         };
         let Ok(data) = sec.uncompressed_data() else {
-            return Self { entries: Vec::new() };
+            return Self {
+                entries: Vec::new(),
+            };
         };
         let eh_frame = EhFrame::new(data.as_ref(), gimli::RunTimeEndian::Little);
         let mut bases = BaseAddresses::default().set_eh_frame(sec.address());
@@ -435,33 +437,25 @@ fn parse_single_expr<R: gimli::Reader<Offset = usize>>(
 
     while let Ok(Some(op)) = ops.next() {
         match op {
-            gimli::Operation::Register { register } => {
-                if reg.is_none() && fb_off.is_none() {
-                    reg = Some(register.0);
-                }
+            gimli::Operation::Register { register } if reg.is_none() && fb_off.is_none() => {
+                reg = Some(register.0);
             }
-            gimli::Operation::FrameOffset { offset } => {
-                if fb_off.is_none() && reg.is_none() {
-                    fb_off = Some(offset + cfa_ctx.fb_adjust);
-                }
+            gimli::Operation::FrameOffset { offset } if fb_off.is_none() && reg.is_none() => {
+                fb_off = Some(offset + cfa_ctx.fb_adjust);
             }
             gimli::Operation::RegisterOffset {
                 register: gimli::Register(7),
                 offset,
                 ..
-            } => {
-                if fb_off.is_none() && reg.is_none() {
-                    fb_off = Some(offset + 8 - cfa_ctx.rsp_cfa);
-                }
+            } if fb_off.is_none() && reg.is_none() => {
+                fb_off = Some(offset + 8 - cfa_ctx.rsp_cfa);
             }
             gimli::Operation::RegisterOffset {
                 register: gimli::Register(6),
                 offset,
                 ..
-            } => {
-                if fb_off.is_none() && reg.is_none() {
-                    fb_off = Some(offset + 8 - cfa_ctx.rbp_cfa);
-                }
+            } if fb_off.is_none() && reg.is_none() => {
+                fb_off = Some(offset + 8 - cfa_ctx.rbp_cfa);
             }
             gimli::Operation::UnsignedConstant { value } => {
                 const_val = Some(value as i64);
@@ -889,9 +883,7 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
                 _ => "struct",
             };
             let qual_name = make_qual(ns_stack, name.as_deref(), off);
-            let push_name = name
-                .clone()
-                .unwrap_or_else(|| format!("anon_0x{off:x}"));
+            let push_name = name.clone().unwrap_or_else(|| format!("anon_0x{off:x}"));
 
             let mut members = Vec::new();
             let mut inherits = Vec::new();
@@ -1109,10 +1101,7 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
                             virtual_methods.push(CuVirtualMethod {
                                 subprog_off: *sp_off,
                                 slot_index: slot,
-                                name: sp
-                                    .name
-                                    .clone()
-                                    .unwrap_or_else(|| format!("vfunc_{slot}")),
+                                name: sp.name.clone().unwrap_or_else(|| format!("vfunc_{slot}")),
                                 linkage_name: sp.linkage_name.clone(),
                                 is_pure_virtual: sp.virtuality == 2,
                             });
@@ -1251,9 +1240,7 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
 
             let func_low = low_pc.unwrap_or(0);
             let func_high = func_low + high_pc_size.unwrap_or(0);
-            let (rsp_cfa, rbp_cfa) = low_pc
-                .map(|pc| eh_cfa.lookup(pc as u64))
-                .unwrap_or((8, 16));
+            let (rsp_cfa, rbp_cfa) = low_pc.map(|pc| eh_cfa.lookup(pc as u64)).unwrap_or((8, 16));
             let cfa_ctx = match &frame_base_attr {
                 Some(fb) => eval_frame_base_cfa_context(unit, fb, rsp_cfa, rbp_cfa),
                 None => FrameCfaContext {
@@ -1491,26 +1478,26 @@ fn walk_subprog_body<R: gimli::Reader<Offset = usize>>(
                         addr: op_addr,
                         is_static_member: false,
                     });
-                } else if low_pc.is_some() {
-                    if let Some(vn) = vname {
-                        if let Some(loc_attr) = vloc {
-                            let ranges = resolve_variable_ranges(
-                                unit, vn, vtype, loc_attr, func_low, func_high, cfa_ctx,
-                            );
-                            variables.extend(ranges);
-                        } else if let Some(cv) = vconst {
-                            variables.push(CuVarRange {
-                                name: vn,
-                                type_off: vtype,
-                                range_index: 0,
-                                start_address: func_low,
-                                end_address: func_high.max(func_low + 1),
-                                storage_kind: "constant",
-                                reg_name: None,
-                                stack_offset: None,
-                                const_value: Some(cv),
-                            });
-                        }
+                } else if low_pc.is_some()
+                    && let Some(vn) = vname
+                {
+                    if let Some(loc_attr) = vloc {
+                        let ranges = resolve_variable_ranges(
+                            unit, vn, vtype, loc_attr, func_low, func_high, cfa_ctx,
+                        );
+                        variables.extend(ranges);
+                    } else if let Some(cv) = vconst {
+                        variables.push(CuVarRange {
+                            name: vn,
+                            type_off: vtype,
+                            range_index: 0,
+                            start_address: func_low,
+                            end_address: func_high.max(func_low + 1),
+                            storage_kind: "constant",
+                            reg_name: None,
+                            stack_offset: None,
+                            const_value: Some(cv),
+                        });
                     }
                 }
             }
@@ -1672,6 +1659,31 @@ struct AlignedParam<'a> {
     mid: Option<&'a CuParam>,
 }
 
+fn canonical_param_type_signature(types: &[TypeRow], mut tid: i64) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for _ in 0..16 {
+        let t = types.get((tid - 1) as usize)?;
+        match t.kind {
+            "typedef" | "const" | "volatile" => {
+                tid = t.target_type_id?;
+            }
+            "pointer" | "reference" | "rvalue_reference" => {
+                parts.push(t.kind.to_string());
+                tid = t.target_type_id?;
+            }
+            "array" => {
+                parts.push(format!("array[{}]", t.array_count.unwrap_or(1)));
+                tid = t.target_type_id?;
+            }
+            _ => {
+                parts.push(format!("{}:{}", t.kind, t.qualified_name));
+                return Some(parts.join("->"));
+            }
+        }
+    }
+    None
+}
+
 fn align_concrete_params<'a>(
     sp: &'a CuSubprog,
     spec1: Option<&'a CuSubprog>,
@@ -1730,6 +1742,12 @@ fn align_concrete_params<'a>(
             .get((utid - 1) as usize)
             .map(|t| t.qualified_name.as_str())
     };
+    let deep_type_sig = |p: &CuParam| -> Option<String> {
+        let tid = p
+            .type_off
+            .and_then(|o| cu_to_global_type.get(&o).copied())?;
+        canonical_param_type_signature(types, tid)
+    };
 
     let mut used = vec![false; sp.params.len()];
     let mut aligned = Vec::with_capacity(decl_params.len());
@@ -1741,6 +1759,7 @@ fn align_concrete_params<'a>(
         });
         let dp_utid = underlying_tid(dp).or_else(|| mid_p.and_then(underlying_tid));
         let dp_qname = canonical_type_name(dp).or_else(|| mid_p.and_then(canonical_type_name));
+        let dp_deep = deep_type_sig(dp).or_else(|| mid_p.and_then(deep_type_sig));
 
         let mut matched_idx = (0..sp.params.len()).find(|&i| {
             !used[i]
@@ -1755,7 +1774,8 @@ fn align_concrete_params<'a>(
                 || obj_ptr_off == Some(dp.die_off))
             && let Some(sp_obj) = sp.object_pointer_off
         {
-            matched_idx = (0..sp.params.len()).find(|&i| !used[i] && sp.params[i].die_off == sp_obj);
+            matched_idx =
+                (0..sp.params.len()).find(|&i| !used[i] && sp.params[i].die_off == sp_obj);
         }
 
         let same_ord_obj_ok = !(ord == 0
@@ -1770,6 +1790,7 @@ fn align_concrete_params<'a>(
             && same_ord_obj_ok
             && ((dp_utid.is_some() && underlying_tid(&sp.params[ord]) == dp_utid)
                 || (dp_qname.is_some() && canonical_type_name(&sp.params[ord]) == dp_qname)
+                || (dp_deep.is_some() && deep_type_sig(&sp.params[ord]) == dp_deep)
                 || (dp_utid.is_none() && underlying_tid(&sp.params[ord]).is_none()))
         {
             matched_idx = Some(ord);
@@ -1787,6 +1808,13 @@ fn align_concrete_params<'a>(
         {
             matched_idx = (0..sp.params.len())
                 .find(|&i| !used[i] && canonical_type_name(&sp.params[i]) == Some(qname));
+        }
+
+        if matched_idx.is_none()
+            && let Some(ref dsig) = dp_deep
+        {
+            matched_idx = (0..sp.params.len())
+                .find(|&i| !used[i] && deep_type_sig(&sp.params[i]).as_ref() == Some(dsig));
         }
 
         let concrete = matched_idx.map(|i| {
@@ -1946,9 +1974,7 @@ fn is_int_or_ptr_abi_param(types: &[TypeRow], tid: i64) -> bool {
     };
     match t.kind {
         "pointer" | "reference" | "rvalue_reference" | "enum" => true,
-        "primitive" => {
-            t.qualified_name != "void" && !is_float_primitive_name(&t.qualified_name)
-        }
+        "primitive" => t.qualified_name != "void" && !is_float_primitive_name(&t.qualified_name),
         _ => false,
     }
 }
@@ -2056,12 +2082,17 @@ fn is_float_primitive_name(name: &str) -> bool {
     !is_x87_or_128_float_name(&lower) && (lower.contains("float") || lower.contains("double"))
 }
 
+type RawDirectInherit = (i64, Option<i64>, Option<i64>, bool);
+type RawDirectInheritsMap = FnvHashMap<i64, Vec<RawDirectInherit>>;
+type StructuralTypeKey = (&'static str, Option<i64>, Option<i64>, Option<i64>);
+type StructuralTypeIdMap = FnvHashMap<StructuralTypeKey, i64>;
+
 fn classify_type_bytes_into_eightbytes(
     tid: i64,
     base_offset: i64,
     types: &[TypeRow],
     raw_direct_members: &FnvHashMap<i64, Vec<RawMemberSpec>>,
-    raw_direct_inherits: &FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>>,
+    raw_direct_inherits: &RawDirectInheritsMap,
     eb: &mut [EightbyteClass; 2],
     depth: usize,
 ) -> bool {
@@ -2072,18 +2103,19 @@ fn classify_type_bytes_into_eightbytes(
     let Some(t) = types.get((utid - 1) as usize) else {
         return false;
     };
-    let add_span = |start: i64, size: i64, cls: EightbyteClass, out: &mut [EightbyteClass; 2]| -> bool {
-        if start < 0 || size <= 0 || start + size > 16 {
-            return false;
-        }
-        if start < 8 {
-            out[0] = merge_eightbyte(out[0], cls);
-        }
-        if start + size > 8 {
-            out[1] = merge_eightbyte(out[1], cls);
-        }
-        true
-    };
+    let add_span =
+        |start: i64, size: i64, cls: EightbyteClass, out: &mut [EightbyteClass; 2]| -> bool {
+            if start < 0 || size <= 0 || start + size > 16 {
+                return false;
+            }
+            if start < 8 {
+                out[0] = merge_eightbyte(out[0], cls);
+            }
+            if start + size > 8 {
+                out[1] = merge_eightbyte(out[1], cls);
+            }
+            true
+        };
 
     match t.kind {
         "pointer" | "reference" | "rvalue_reference" => {
@@ -2171,7 +2203,7 @@ fn classify_type_bytes_into_eightbytes(
             true
         }
         "struct" | "class" | "union" => {
-            if t.is_non_trivial_for_calls || t.is_declaration {
+            if (depth == 0 && t.is_non_trivial_for_calls) || t.is_declaration {
                 return false;
             }
             let Some(sz) = t.byte_size else {
@@ -2273,7 +2305,7 @@ fn classify_sysv_abi_class(
     tid: i64,
     types: &[TypeRow],
     raw_direct_members: &FnvHashMap<i64, Vec<RawMemberSpec>>,
-    raw_direct_inherits: &FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>>,
+    raw_direct_inherits: &RawDirectInheritsMap,
 ) -> Option<String> {
     let utid = resolve_global_underlying(types, tid);
     let t = types.get((utid - 1) as usize)?;
@@ -2378,14 +2410,12 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
     // Named aggregates/enums/primitives/typedefs -> canonical type_id
     let mut named_type_ids: HashMap<&'static str, HashMap<String, i64>> = HashMap::new();
     // Structural modifier/pointer/array types: `(kind, target_type_id, array_count, containing_type_id)` -> canonical type_id
-    let mut structural_type_ids: FnvHashMap<(&'static str, Option<i64>, Option<i64>, Option<i64>), i64> =
-        FnvHashMap::default();
+    let mut structural_type_ids: StructuralTypeIdMap = FnvHashMap::default();
 
     // Raw layout & vtable specs per canonical `type_id` (populated once when concrete definition is seen)
     let mut type_populated_def: FnvHashSet<i64> = FnvHashSet::default();
     let mut raw_pending_members: FnvHashMap<i64, Vec<PendingMemberSpec>> = FnvHashMap::default();
-    let mut raw_direct_inherits: FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>> =
-        FnvHashMap::default();
+    let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
     let mut raw_vtable_decls: FnvHashMap<i64, Vec<RawVtableDecl>> = FnvHashMap::default();
 
     // Ensure `void` exists as type_id 1
@@ -2512,26 +2542,23 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         let mut cu_to_global_type: FnvHashMap<usize, i64> =
             FnvHashMap::with_capacity_and_hasher(cu_types.len(), Default::default());
 
-        fn intern_cu_type(
-            off: usize,
-            cu_types: &FnvHashMap<usize, CuType>,
-            cu_to_global: &mut FnvHashMap<usize, i64>,
-            named_ids: &mut HashMap<&'static str, HashMap<String, i64>>,
-            structural_ids: &mut FnvHashMap<
-                (&'static str, Option<i64>, Option<i64>, Option<i64>),
-                i64,
-            >,
-            types_out: &mut Vec<TypeRow>,
-            ztv_by_class: &HashMap<String, crate::vtable::ZtvSymbolInfo>,
-            depth: usize,
-        ) -> i64 {
-            if let Some(&existing) = cu_to_global.get(&off) {
+        struct InternCuTypeCtx<'a> {
+            cu_types: &'a FnvHashMap<usize, CuType>,
+            cu_to_global: &'a mut FnvHashMap<usize, i64>,
+            named_ids: &'a mut HashMap<&'static str, HashMap<String, i64>>,
+            structural_ids: &'a mut StructuralTypeIdMap,
+            types_out: &'a mut Vec<TypeRow>,
+            ztv_by_class: &'a HashMap<String, crate::vtable::ZtvSymbolInfo>,
+        }
+
+        fn intern_cu_type(ctx: &mut InternCuTypeCtx<'_>, off: usize, depth: usize) -> i64 {
+            if let Some(&existing) = ctx.cu_to_global.get(&off) {
                 return existing;
             }
             if depth > 48 {
                 return 1;
             }
-            let Some(ct) = cu_types.get(&off) else {
+            let Some(ct) = ctx.cu_types.get(&off) else {
                 return 1;
             };
 
@@ -2547,48 +2574,41 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                 } else {
                     ct.kind
                 };
-                if let Some(&tid) = named_ids
+                if let Some(&tid) = ctx
+                    .named_ids
                     .get(dedup_kind)
                     .and_then(|m| m.get(ct.qual_name.as_str()))
                 {
-                    cu_to_global.insert(off, tid);
+                    ctx.cu_to_global.insert(off, tid);
                     let idx = (tid - 1) as usize;
-                    if !ct.is_decl && types_out[idx].is_declaration {
-                        types_out[idx].is_declaration = false;
-                        types_out[idx].kind = ct.kind;
+                    if !ct.is_decl && ctx.types_out[idx].is_declaration {
+                        ctx.types_out[idx].is_declaration = false;
+                        ctx.types_out[idx].kind = ct.kind;
                         if ct.byte_size.is_some() {
-                            types_out[idx].byte_size = ct.byte_size;
+                            ctx.types_out[idx].byte_size = ct.byte_size;
                         }
                     }
                     if ct.has_virtual_method || ct.has_destructor {
-                        types_out[idx].is_non_trivial_for_calls = true;
+                        ctx.types_out[idx].is_non_trivial_for_calls = true;
                     }
-                    if types_out[idx].target_type_id.is_none()
+                    if ctx.types_out[idx].target_type_id.is_none()
                         && let Some(toff) = ct.target_off
                     {
-                        let target_id = intern_cu_type(
-                            toff,
-                            cu_types,
-                            cu_to_global,
-                            named_ids,
-                            structural_ids,
-                            types_out,
-                            ztv_by_class,
-                            depth + 1,
-                        );
-                        types_out[idx].target_type_id = Some(target_id);
+                        let target_id = intern_cu_type(ctx, toff, depth + 1);
+                        ctx.types_out[idx].target_type_id = Some(target_id);
                     }
                     return tid;
                 }
 
-                let tid = (types_out.len() as i64) + 1;
-                named_ids
+                let tid = (ctx.types_out.len() as i64) + 1;
+                ctx.named_ids
                     .entry(dedup_kind)
                     .or_default()
                     .insert(ct.qual_name.clone(), tid);
-                cu_to_global.insert(off, tid);
+                ctx.cu_to_global.insert(off, tid);
 
-                let (vtable_symbol, vtable_address) = ztv_by_class
+                let (vtable_symbol, vtable_address) = ctx
+                    .ztv_by_class
                     .get(&ct.qual_name)
                     .map(|z| (Some(z.symbol_name.clone()), Some(z.vtable_address as i64)))
                     .unwrap_or((None, None));
@@ -2596,7 +2616,7 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                 let direct_non_trivial = ct.has_virtual_method || ct.has_destructor;
                 let stl_stub = is_stl_stub_name(&ct.qual_name);
 
-                types_out.push(TypeRow {
+                ctx.types_out.push(TypeRow {
                     type_id: tid,
                     kind: ct.kind,
                     qualified_name: ct.qual_name.clone(),
@@ -2614,68 +2634,32 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                 });
 
                 if let Some(toff) = ct.target_off {
-                    let target_id = intern_cu_type(
-                        toff,
-                        cu_types,
-                        cu_to_global,
-                        named_ids,
-                        structural_ids,
-                        types_out,
-                        ztv_by_class,
-                        depth + 1,
-                    );
-                    types_out[(tid - 1) as usize].target_type_id = Some(target_id);
+                    let target_id = intern_cu_type(ctx, toff, depth + 1);
+                    ctx.types_out[(tid - 1) as usize].target_type_id = Some(target_id);
                 }
                 if let Some(coff) = ct.containing_off {
-                    let c_id = intern_cu_type(
-                        coff,
-                        cu_types,
-                        cu_to_global,
-                        named_ids,
-                        structural_ids,
-                        types_out,
-                        ztv_by_class,
-                        depth + 1,
-                    );
-                    types_out[(tid - 1) as usize].containing_type_id = Some(c_id);
+                    let c_id = intern_cu_type(ctx, coff, depth + 1);
+                    ctx.types_out[(tid - 1) as usize].containing_type_id = Some(c_id);
                 }
                 tid
             } else {
-                let target_id = ct.target_off.map(|toff| {
-                    intern_cu_type(
-                        toff,
-                        cu_types,
-                        cu_to_global,
-                        named_ids,
-                        structural_ids,
-                        types_out,
-                        ztv_by_class,
-                        depth + 1,
-                    )
-                });
-                let containing_id = ct.containing_off.map(|coff| {
-                    intern_cu_type(
-                        coff,
-                        cu_types,
-                        cu_to_global,
-                        named_ids,
-                        structural_ids,
-                        types_out,
-                        ztv_by_class,
-                        depth + 1,
-                    )
-                });
+                let target_id = ct
+                    .target_off
+                    .map(|toff| intern_cu_type(ctx, toff, depth + 1));
+                let containing_id = ct
+                    .containing_off
+                    .map(|coff| intern_cu_type(ctx, coff, depth + 1));
                 let key = (ct.kind, target_id, ct.array_count, containing_id);
-                if let Some(&tid) = structural_ids.get(&key) {
-                    cu_to_global.insert(off, tid);
+                if let Some(&tid) = ctx.structural_ids.get(&key) {
+                    ctx.cu_to_global.insert(off, tid);
                     return tid;
                 }
-                let tid = (types_out.len() as i64) + 1;
-                structural_ids.insert(key, tid);
-                cu_to_global.insert(off, tid);
+                let tid = (ctx.types_out.len() as i64) + 1;
+                ctx.structural_ids.insert(key, tid);
+                ctx.cu_to_global.insert(off, tid);
 
                 let target_name = target_id
-                    .and_then(|id| types_out.get((id - 1) as usize))
+                    .and_then(|id| ctx.types_out.get((id - 1) as usize))
                     .map(|t| t.qualified_name.as_str())
                     .unwrap_or("void");
                 let qual_name = match ct.kind {
@@ -2687,7 +2671,7 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                     "array" => format!("{target_name}[{}]", ct.array_count.unwrap_or(1)),
                     _ => ct.qual_name.clone(),
                 };
-                types_out.push(TypeRow {
+                ctx.types_out.push(TypeRow {
                     type_id: tid,
                     kind: ct.kind,
                     qualified_name: qual_name,
@@ -2708,17 +2692,18 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         }
 
         let cu_type_offs: Vec<usize> = cu_types.keys().copied().collect();
-        for off in &cu_type_offs {
-            intern_cu_type(
-                *off,
-                &cu_types,
-                &mut cu_to_global_type,
-                &mut named_type_ids,
-                &mut structural_type_ids,
-                &mut batch.types,
-                &vtable_index.ztv_by_class,
-                0,
-            );
+        {
+            let mut intern_ctx = InternCuTypeCtx {
+                cu_types: &cu_types,
+                cu_to_global: &mut cu_to_global_type,
+                named_ids: &mut named_type_ids,
+                structural_ids: &mut structural_type_ids,
+                types_out: &mut batch.types,
+                ztv_by_class: &vtable_index.ztv_by_class,
+            };
+            for off in &cu_type_offs {
+                intern_cu_type(&mut intern_ctx, *off, 0);
+            }
         }
 
         for (cls_off, has_concrete_def, ln) in cu_ctor_candidates {
@@ -3053,21 +3038,22 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                         && (part || pname.as_deref() == Some("this")));
                 // Prologue-spilled parameters (`stack_offset < 8`) are not incoming ABI stack arguments;
                 // demote them to `none` so the backend binds their incoming register instead.
-                let (p_storage_kind, p_dwarf_reg, p_reg_name, p_stack_offset) =
-                    if let Some(cp) = ap.concrete {
-                        if cp.storage_kind == "stack" && cp.stack_offset.is_some_and(|off| off < 8) {
-                            ("none", cp.dwarf_reg, cp.reg_name.clone(), None)
-                        } else {
-                            (
-                                cp.storage_kind,
-                                cp.dwarf_reg,
-                                cp.reg_name.clone(),
-                                cp.stack_offset,
-                            )
-                        }
+                let (p_storage_kind, p_dwarf_reg, p_reg_name, p_stack_offset) = if let Some(cp) =
+                    ap.concrete
+                {
+                    if cp.storage_kind == "stack" && cp.stack_offset.is_some_and(|off| off < 8) {
+                        ("none", cp.dwarf_reg, cp.reg_name.clone(), None)
                     } else {
-                        ("none", None, None, None)
-                    };
+                        (
+                            cp.storage_kind,
+                            cp.dwarf_reg,
+                            cp.reg_name.clone(),
+                            cp.stack_offset,
+                        )
+                    }
+                } else {
+                    ("none", None, None, None)
+                };
                 batch.parameters.push(ParameterRow {
                     function_id: fid,
                     ordinal: ord as i64,
@@ -3167,10 +3153,9 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                         let s1 = cu_subprogs.get(&ao)?;
                         let s2_off = s1.specification_off.or(s1.abstract_origin_off);
                         let s2 = s2_off.and_then(|o| cu_subprogs.get(&o));
-                        let cfid = cu_subprog_to_func_id
-                            .get(&ao)
-                            .copied()
-                            .or_else(|| s2_off.and_then(|o| cu_subprog_to_func_id.get(&o).copied()));
+                        let cfid = cu_subprog_to_func_id.get(&ao).copied().or_else(|| {
+                            s2_off.and_then(|o| cu_subprog_to_func_id.get(&o).copied())
+                        });
                         let cname = s2
                             .map(|spec| spec.qual_name.clone())
                             .unwrap_or_else(|| s1.qual_name.clone());
@@ -3264,7 +3249,6 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         &vtable_index.ctor_sym_names,
         &func_id_by_linkage,
     );
-    apply_empirical_rdi_rsi_triviality(&mut batch.types, &batch.functions, &func_param0_info);
 
     // Fixed-point propagation of `is_non_trivial_for_calls` across bases and members
     for _ in 0..6 {
@@ -3306,13 +3290,14 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         }
     }
 
+    // Apply empirical `RDI`/`RSI` return witnesses AFTER upward base/member propagation so
+    // `<= 16B` wrappers (e.g. `std::tuple<...>` inheriting from `_Tuple_impl`) keep their
+    // binary-proven trivial return ABI instead of being re-marked non-trivial by base classes.
+    apply_empirical_rdi_rsi_triviality(&mut batch.types, &batch.functions, &func_param0_info);
+
     for tid in 1..=(batch.types.len() as i64) {
-        let abi = classify_sysv_abi_class(
-            tid,
-            &batch.types,
-            &raw_direct_members,
-            &raw_direct_inherits,
-        );
+        let abi =
+            classify_sysv_abi_class(tid, &batch.types, &raw_direct_members, &raw_direct_inherits);
         batch.types[(tid - 1) as usize].abi_class = abi;
     }
 
@@ -3413,10 +3398,7 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
     // Synthesize `dwarf_vtable_entries` (inheriting primary base vtable slots + `_ZTV` D1Ev/D0Ev)
     let resolve_class_vtable_slots = |tid: i64,
                                       raw_vtable_decls: &FnvHashMap<i64, Vec<RawVtableDecl>>,
-                                      raw_direct_inherits: &FnvHashMap<
-        i64,
-        Vec<(i64, Option<i64>, Option<i64>, bool)>,
-    >,
+                                      raw_direct_inherits: &RawDirectInheritsMap,
                                       types: &[TypeRow]|
      -> Vec<RawVtableDecl> {
         let mut chain = Vec::new();
@@ -3507,8 +3489,7 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                 let d0_target = ztv_info
                     .and_then(|z| z.slot_targets.get(d0_slot as usize).copied())
                     .filter(|&a| a != 0);
-                let d0_sym = d0_target
-                    .and_then(|a| vtable_index.func_sym_by_addr.get(&a).cloned());
+                let d0_sym = d0_target.and_then(|a| vtable_index.func_sym_by_addr.get(&a).cloned());
                 let d0_fid = d0_sym
                     .as_ref()
                     .and_then(|l| func_id_by_linkage.get(l).copied())
@@ -3598,10 +3579,7 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
 
     let mut queue: VecDeque<i64> = VecDeque::new();
     let enqueue = |tid: i64, types: &mut [TypeRow], q: &mut VecDeque<i64>| {
-        if tid >= 1
-            && (tid as usize) <= types.len()
-            && !types[(tid - 1) as usize].is_referenced
-        {
+        if tid >= 1 && (tid as usize) <= types.len() && !types[(tid - 1) as usize].is_referenced {
             types[(tid - 1) as usize].is_referenced = true;
             q.push_back(tid);
         }
@@ -3870,7 +3848,7 @@ fn collect_non_virtual_base_members(
     tid: i64,
     types: &[TypeRow],
     raw_direct_members: &FnvHashMap<i64, Vec<RawMemberSpec>>,
-    raw_direct_inherits: &FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>>,
+    raw_direct_inherits: &RawDirectInheritsMap,
     visiting: &mut FnvHashSet<i64>,
 ) -> Vec<RawMemberSpec> {
     let u = resolve_global_underlying(types, tid);
@@ -3907,7 +3885,7 @@ fn is_recursively_empty_base(
     tid: i64,
     types: &[TypeRow],
     raw_direct_members: &FnvHashMap<i64, Vec<RawMemberSpec>>,
-    raw_direct_inherits: &FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>>,
+    raw_direct_inherits: &RawDirectInheritsMap,
     visiting: &mut FnvHashSet<i64>,
 ) -> bool {
     let u = resolve_global_underlying(types, tid);
@@ -3976,7 +3954,12 @@ mod tests {
         }
     }
 
-    fn make_member(name: &str, member_type_id: i64, byte_offset: i64, byte_size: i64) -> RawMemberSpec {
+    fn make_member(
+        name: &str,
+        member_type_id: i64,
+        byte_offset: i64,
+        byte_size: i64,
+    ) -> RawMemberSpec {
         RawMemberSpec {
             name: name.to_string(),
             member_type_id,
@@ -3999,11 +3982,17 @@ mod tests {
             make_type(2, "class", "CA_STD::ALLOCATOR_BASE", Some(1), None, false),
             make_type(3, "class", "CA_STD::ALLOCATOR<int>", Some(1), None, false),
             make_type(4, "typedef", "AllocAlias", None, Some(3), false),
-            make_type(5, "class", "CA::EMPTY_BASE_OPTIMISATION", Some(8), None, false),
+            make_type(
+                5,
+                "class",
+                "CA::EMPTY_BASE_OPTIMISATION",
+                Some(8),
+                None,
+                false,
+            ),
         ];
         let raw_direct_members: FnvHashMap<i64, Vec<RawMemberSpec>> = FnvHashMap::default();
-        let mut raw_direct_inherits: FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>> =
-            FnvHashMap::default();
+        let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
         raw_direct_inherits.insert(3, vec![(2, Some(0), None, false)]);
 
         let mut visiting = FnvHashSet::default();
@@ -4068,8 +4057,7 @@ mod tests {
         let mut raw_direct_members: FnvHashMap<i64, Vec<RawMemberSpec>> = FnvHashMap::default();
         raw_direct_members.insert(4, vec![make_member("m_flag", 1, 0, 1)]);
 
-        let mut raw_direct_inherits: FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>> =
-            FnvHashMap::default();
+        let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
         raw_direct_inherits.insert(5, vec![(4, Some(0), None, false)]);
         raw_direct_inherits.insert(6, vec![(1, None, Some(-24), true)]);
 
@@ -4101,11 +4089,13 @@ mod tests {
             make_type(6, "class", "Y", Some(1), None, false),
         ];
         let raw_direct_members: FnvHashMap<i64, Vec<RawMemberSpec>> = FnvHashMap::default();
-        let mut raw_direct_inherits: FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>> =
-            FnvHashMap::default();
+        let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
         raw_direct_inherits.insert(2, vec![(1, Some(0), None, false)]);
         raw_direct_inherits.insert(3, vec![(1, Some(0), None, false)]);
-        raw_direct_inherits.insert(4, vec![(2, Some(0), None, false), (3, Some(0), None, false)]);
+        raw_direct_inherits.insert(
+            4,
+            vec![(2, Some(0), None, false), (3, Some(0), None, false)],
+        );
         raw_direct_inherits.insert(5, vec![(6, Some(0), None, false)]);
         raw_direct_inherits.insert(6, vec![(5, Some(0), None, false)]);
 
@@ -4144,8 +4134,7 @@ mod tests {
         ];
         let mut raw_direct_members: FnvHashMap<i64, Vec<RawMemberSpec>> = FnvHashMap::default();
         raw_direct_members.insert(1, vec![make_member("field_a", 4, 0, 4)]);
-        let mut raw_direct_inherits: FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>> =
-            FnvHashMap::default();
+        let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
         raw_direct_inherits.insert(2, vec![(1, Some(0), None, false)]);
 
         let mut visiting = FnvHashSet::default();
@@ -4338,10 +4327,7 @@ mod tests {
             (1, 7, 2)
         );
         // Fallback with neither offset attr
-        assert_eq!(
-            normalize_bitfield_location(4, 4, None, None, 3),
-            (4, 0, 1)
-        );
+        assert_eq!(normalize_bitfield_location(4, 4, None, None, 3), (4, 0, 1));
     }
 
     #[test]
@@ -4775,7 +4761,10 @@ mod tests {
         valid_bytes.extend_from_slice(&0x57d0a0u64.to_le_bytes());
         assert_eq!(
             parse_op_addr_expr(
-                gimli::Expression(gimli::EndianSlice::new(&valid_bytes, gimli::RunTimeEndian::Little)),
+                gimli::Expression(gimli::EndianSlice::new(
+                    &valid_bytes,
+                    gimli::RunTimeEndian::Little
+                )),
                 enc
             ),
             Some(0x57d0a0)
@@ -4786,7 +4775,10 @@ mod tests {
         zero_bytes.extend_from_slice(&0u64.to_le_bytes());
         assert_eq!(
             parse_op_addr_expr(
-                gimli::Expression(gimli::EndianSlice::new(&zero_bytes, gimli::RunTimeEndian::Little)),
+                gimli::Expression(gimli::EndianSlice::new(
+                    &zero_bytes,
+                    gimli::RunTimeEndian::Little
+                )),
                 enc
             ),
             None
@@ -4797,7 +4789,10 @@ mod tests {
         multi_bytes.extend_from_slice(&[0x23, 0x08]);
         assert_eq!(
             parse_op_addr_expr(
-                gimli::Expression(gimli::EndianSlice::new(&multi_bytes, gimli::RunTimeEndian::Little)),
+                gimli::Expression(gimli::EndianSlice::new(
+                    &multi_bytes,
+                    gimli::RunTimeEndian::Little
+                )),
                 enc
             ),
             None
@@ -4809,7 +4804,10 @@ mod tests {
         tls_bytes.push(0xe0);
         assert_eq!(
             parse_op_addr_expr(
-                gimli::Expression(gimli::EndianSlice::new(&tls_bytes, gimli::RunTimeEndian::Little)),
+                gimli::Expression(gimli::EndianSlice::new(
+                    &tls_bytes,
+                    gimli::RunTimeEndian::Little
+                )),
                 enc
             ),
             None
@@ -4923,11 +4921,11 @@ mod tests {
             vec![make_member("b", 2, 0, 1), make_member("f", 3, 1, 4)],
         );
 
-        let mut raw_direct_inherits: FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>> =
-            FnvHashMap::default();
+        let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
         raw_direct_inherits.insert(13, vec![(10, Some(0), None, false)]);
 
-        let cls = |id| classify_sysv_abi_class(id, &types, &raw_direct_members, &raw_direct_inherits);
+        let cls =
+            |id| classify_sysv_abi_class(id, &types, &raw_direct_members, &raw_direct_inherits);
         assert_eq!(cls(1), None);
         assert_eq!(cls(2).as_deref(), Some("int"));
         assert_eq!(cls(3).as_deref(), Some("sse"));
@@ -4965,9 +4963,22 @@ mod tests {
         let ptr_t = make_type(4, "pointer", "const void *", Some(8), None, false);
         let empty_base = make_type(5, "struct", "std::iterator<tag, int>", Some(1), None, false);
         let pair_iter_bool = make_type(6, "struct", "std::pair<iter, bool>", Some(16), None, false);
-        let pair_ptr_null =
-            make_type(7, "struct", "std::pair<const void *, nullptr_t>", Some(16), None, false);
-        let rev_iter = make_type(8, "class", "std::reverse_iterator<iter>", Some(16), None, false);
+        let pair_ptr_null = make_type(
+            7,
+            "struct",
+            "std::pair<const void *, nullptr_t>",
+            Some(16),
+            None,
+            false,
+        );
+        let rev_iter = make_type(
+            8,
+            "class",
+            "std::reverse_iterator<iter>",
+            Some(16),
+            None,
+            false,
+        );
 
         let types = vec![
             stl_iter,
@@ -4983,19 +4994,25 @@ mod tests {
         let mut raw_direct_members: FnvHashMap<i64, Vec<RawMemberSpec>> = FnvHashMap::default();
         raw_direct_members.insert(
             6,
-            vec![make_member("first", 1, 0, 8), make_member("second", 3, 8, 1)],
+            vec![
+                make_member("first", 1, 0, 8),
+                make_member("second", 3, 8, 1),
+            ],
         );
         raw_direct_members.insert(
             7,
-            vec![make_member("first", 4, 0, 8), make_member("second", 2, 8, 8)],
+            vec![
+                make_member("first", 4, 0, 8),
+                make_member("second", 2, 8, 8),
+            ],
         );
         raw_direct_members.insert(8, vec![make_member("current", 1, 8, 8)]);
 
-        let mut raw_direct_inherits: FnvHashMap<i64, Vec<(i64, Option<i64>, Option<i64>, bool)>> =
-            FnvHashMap::default();
+        let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
         raw_direct_inherits.insert(8, vec![(5, Some(0), None, false)]);
 
-        let cls = |id| classify_sysv_abi_class(id, &types, &raw_direct_members, &raw_direct_inherits);
+        let cls =
+            |id| classify_sysv_abi_class(id, &types, &raw_direct_members, &raw_direct_inherits);
         assert_eq!(cls(1).as_deref(), Some("int"));
         assert_eq!(cls(6).as_deref(), Some("int,int"));
         assert_eq!(cls(7).as_deref(), Some("int,int"));
@@ -5112,19 +5129,20 @@ mod tests {
             variables: Vec::new(),
             inlines: Vec::new(),
         };
-        let mk_p = |name: Option<&str>, toff: usize, art: bool, die: usize, reg: Option<(i64, &str)>| {
-            CuParam {
-                name: name.map(|s| s.to_string()),
-                type_off: Some(toff),
-                is_artificial: art,
-                die_off: die,
-                abstract_origin_off: None,
-                storage_kind: if reg.is_some() { "register" } else { "none" },
-                dwarf_reg: reg.map(|r| r.0),
-                reg_name: reg.map(|r| r.1.to_string()),
-                stack_offset: None,
-            }
-        };
+        let mk_p =
+            |name: Option<&str>, toff: usize, art: bool, die: usize, reg: Option<(i64, &str)>| {
+                CuParam {
+                    name: name.map(|s| s.to_string()),
+                    type_off: Some(toff),
+                    is_artificial: art,
+                    die_off: die,
+                    abstract_origin_off: None,
+                    storage_kind: if reg.is_some() { "register" } else { "none" },
+                    dwarf_reg: reg.map(|r| r.0),
+                    reg_name: reg.map(|r| r.1.to_string()),
+                    stack_offset: None,
+                }
+            };
 
         // Case 1: `[this, check_allies, character]` vs decl `[this, character, check_allies]`
         let decl1 = make_sp(
@@ -5143,7 +5161,14 @@ mod tests {
                 mk_p(Some("character"), 102, false, 22, None),
             ],
         );
-        let res1 = align_concrete_params(&conc1, Some(&decl1), None, Some(20), &cu_to_global_type, &types);
+        let res1 = align_concrete_params(
+            &conc1,
+            Some(&decl1),
+            None,
+            Some(20),
+            &cu_to_global_type,
+            &types,
+        );
         let names1: Vec<_> = res1
             .iter()
             .map(|a| a.concrete.and_then(|p| p.name.as_deref()).unwrap_or(""))
@@ -5167,7 +5192,14 @@ mod tests {
                 mk_p(Some("pos"), 102, false, 42, None),
             ],
         );
-        let res2 = align_concrete_params(&conc2, Some(&decl2), None, Some(41), &cu_to_global_type, &types);
+        let res2 = align_concrete_params(
+            &conc2,
+            Some(&decl2),
+            None,
+            Some(41),
+            &cu_to_global_type,
+            &types,
+        );
         let names2: Vec<_> = res2
             .iter()
             .map(|a| a.concrete.and_then(|p| p.name.as_deref()).unwrap_or(""))
@@ -5231,19 +5263,20 @@ mod tests {
             variables: Vec::new(),
             inlines: Vec::new(),
         };
-        let mk_p = |name: Option<&str>, toff: usize, art: bool, die: usize, reg: Option<(i64, &str)>| {
-            CuParam {
-                name: name.map(|s| s.to_string()),
-                type_off: Some(toff),
-                is_artificial: art,
-                die_off: die,
-                abstract_origin_off: None,
-                storage_kind: if reg.is_some() { "register" } else { "none" },
-                dwarf_reg: reg.map(|r| r.0),
-                reg_name: reg.map(|r| r.1.to_string()),
-                stack_offset: None,
-            }
-        };
+        let mk_p =
+            |name: Option<&str>, toff: usize, art: bool, die: usize, reg: Option<(i64, &str)>| {
+                CuParam {
+                    name: name.map(|s| s.to_string()),
+                    type_off: Some(toff),
+                    is_artificial: art,
+                    die_off: die,
+                    abstract_origin_off: None,
+                    storage_kind: if reg.is_some() { "register" } else { "none" },
+                    dwarf_reg: reg.map(|r| r.0),
+                    reg_name: reg.map(|r| r.1.to_string()),
+                    stack_offset: None,
+                }
+            };
 
         let decl = make_sp(
             None,
@@ -5262,7 +5295,14 @@ mod tests {
                 mk_p(Some("parent"), 104, false, 23, Some((2, "RCX"))),
             ],
         );
-        let res = align_concrete_params(&conc, Some(&decl), None, Some(20), &cu_to_global_type, &types);
+        let res = align_concrete_params(
+            &conc,
+            Some(&decl),
+            None,
+            Some(20),
+            &cu_to_global_type,
+            &types,
+        );
         let names: Vec<_> = res
             .iter()
             .map(|a| a.concrete.and_then(|p| p.name.as_deref()).unwrap_or(""))
@@ -5291,7 +5331,11 @@ mod tests {
         let types = vec![
             make_type(1, "pointer", "lua_State *"),
             make_type(2, "pointer", "lua_State *"),
-            make_type(3, "class", "EMPIRECAMPAIGN::GARRISON_RESIDENCE::BUILDING_CONST_ITERATOR"),
+            make_type(
+                3,
+                "class",
+                "EMPIRECAMPAIGN::GARRISON_RESIDENCE::BUILDING_CONST_ITERATOR",
+            ),
         ];
         let mut cu_to_global_type = FnvHashMap::default();
         cu_to_global_type.insert(101, 1);
@@ -5323,8 +5367,8 @@ mod tests {
             variables: Vec::new(),
             inlines: Vec::new(),
         };
-        let mk_p = |name: Option<&str>, toff: usize, die: usize, reg: Option<(i64, &str)>| {
-            CuParam {
+        let mk_p =
+            |name: Option<&str>, toff: usize, die: usize, reg: Option<(i64, &str)>| CuParam {
                 name: name.map(|s| s.to_string()),
                 type_off: Some(toff),
                 is_artificial: false,
@@ -5334,8 +5378,7 @@ mod tests {
                 dwarf_reg: reg.map(|r| r.0),
                 reg_name: reg.map(|r| r.1.to_string()),
                 stack_offset: None,
-            }
-        };
+            };
 
         let decl = make_sp(vec![
             mk_p(None, 102, 10, None),
@@ -5359,9 +5402,7 @@ mod tests {
 
     #[test]
     fn test_walk_subprog_body_extracts_local_statics_when_low_pc_none() {
-        use gimli::write::{
-            Address, AttributeValue, DwarfUnit, EndianVec, Expression, Sections,
-        };
+        use gimli::write::{Address, AttributeValue, DwarfUnit, EndianVec, Expression, Sections};
 
         let enc = gimli::Encoding {
             format: gimli::Format::Dwarf32,
@@ -5371,17 +5412,20 @@ mod tests {
         let mut wunit = DwarfUnit::new(enc);
         let root = wunit.unit.root();
         let subprog_id = wunit.unit.add(root, gimli::DW_TAG_subprogram);
-        wunit.unit.get_mut(subprog_id).set(
-            gimli::DW_AT_name,
-            AttributeValue::String(b"foo".to_vec()),
-        );
+        wunit
+            .unit
+            .get_mut(subprog_id)
+            .set(gimli::DW_AT_name, AttributeValue::String(b"foo".to_vec()));
 
         // 1. Lexical block containing a linkage-named static (no DW_OP_addr) + a plain auto var
         let block_id = wunit.unit.add(subprog_id, gimli::DW_TAG_lexical_block);
         let static_link_id = wunit.unit.add(block_id, gimli::DW_TAG_variable);
         {
             let e = wunit.unit.get_mut(static_link_id);
-            e.set(gimli::DW_AT_name, AttributeValue::String(b"s_link".to_vec()));
+            e.set(
+                gimli::DW_AT_name,
+                AttributeValue::String(b"s_link".to_vec()),
+            );
             e.set(
                 gimli::DW_AT_linkage_name,
                 AttributeValue::String(b"_ZZ3foovE6s_link".to_vec()),
@@ -5466,9 +5510,198 @@ mod tests {
         assert!(variables.is_empty(), "no stack vars when low_pc is None");
         assert!(inlines.is_empty(), "no inline ranges when low_pc is None");
         assert_eq!(cu_globals.len(), 2);
-        assert_eq!(cu_globals[0].linkage_name.as_deref(), Some("_ZZ3foovE6s_link"));
+        assert_eq!(
+            cu_globals[0].linkage_name.as_deref(),
+            Some("_ZZ3foovE6s_link")
+        );
         assert_eq!(cu_globals[0].addr, None);
         assert_eq!(cu_globals[1].name.as_deref(), Some("s_inlined"));
         assert_eq!(cu_globals[1].addr, Some(0x4f1_7e70));
+    }
+
+    #[test]
+    fn test_align_concrete_params_unwraps_nested_typedef_and_qualifiers() {
+        // Decl uses `const SOURCE_EFFECT_PAIR &` (typedef -> std::pair<int, int>),
+        // concrete definition uses `const std::pair<int, int> &`.
+        let types = vec![
+            make_type(1, "pointer", "SOURCED_EFFECT_LIST *", Some(8), None, false),
+            make_type(2, "struct", "std::pair<int, int>", Some(8), None, false),
+            make_type(3, "typedef", "SOURCE_EFFECT_PAIR", None, Some(2), false),
+            make_type(4, "const", "const SOURCE_EFFECT_PAIR", None, Some(3), false),
+            make_type(
+                5,
+                "reference",
+                "const SOURCE_EFFECT_PAIR &",
+                Some(8),
+                Some(4),
+                false,
+            ),
+            make_type(
+                6,
+                "const",
+                "const std::pair<int, int>",
+                None,
+                Some(2),
+                false,
+            ),
+            make_type(
+                7,
+                "reference",
+                "const std::pair<int, int> &",
+                Some(8),
+                Some(6),
+                false,
+            ),
+        ];
+        let mut cu_to_global_type = FnvHashMap::default();
+        cu_to_global_type.insert(101, 1);
+        cu_to_global_type.insert(105, 5);
+        cu_to_global_type.insert(107, 7);
+
+        let make_sp = |obj: Option<usize>, params: Vec<CuParam>| CuSubprog {
+            name: Some("add_pair".to_string()),
+            qual_name: "SOURCED_EFFECT_LIST::add_pair".to_string(),
+            linkage_name: None,
+            enclosing_type_off: None,
+            containing_type_off: None,
+            return_type_off: None,
+            specification_off: None,
+            abstract_origin_off: None,
+            object_pointer_off: obj,
+            low_pc: None,
+            byte_size: None,
+            vtable_slot_index: None,
+            virtuality: 0,
+            is_inline: false,
+            is_decl: false,
+            is_variadic: false,
+            is_artificial: false,
+            decl_file: None,
+            decl_line: None,
+            params,
+            variables: Vec::new(),
+            inlines: Vec::new(),
+        };
+        let mk_p =
+            |name: Option<&str>, toff: usize, art: bool, die: usize, reg: Option<(i64, &str)>| {
+                CuParam {
+                    name: name.map(|s| s.to_string()),
+                    type_off: Some(toff),
+                    is_artificial: art,
+                    die_off: die,
+                    abstract_origin_off: None,
+                    storage_kind: if reg.is_some() { "register" } else { "none" },
+                    dwarf_reg: reg.map(|r| r.0),
+                    reg_name: reg.map(|r| r.1.to_string()),
+                    stack_offset: None,
+                }
+            };
+
+        let decl = make_sp(
+            None,
+            vec![
+                mk_p(None, 101, true, 10, None),
+                mk_p(None, 105, false, 11, None),
+            ],
+        );
+        let conc = make_sp(
+            Some(20),
+            vec![
+                mk_p(Some("this"), 101, true, 20, Some((5, "RDI"))),
+                mk_p(Some("pair"), 107, false, 21, Some((4, "RSI"))),
+            ],
+        );
+
+        let aligned = align_concrete_params(
+            &conc,
+            Some(&decl),
+            None,
+            Some(20),
+            &cu_to_global_type,
+            &types,
+        );
+        assert_eq!(
+            aligned.len(),
+            2,
+            "must not duplicate typedef-aliased reference parameter"
+        );
+        assert_eq!(
+            aligned[0].concrete.and_then(|p| p.name.as_deref()),
+            Some("this")
+        );
+        assert_eq!(
+            aligned[1].concrete.and_then(|p| p.name.as_deref()),
+            Some("pair")
+        );
+        assert_eq!(aligned[1].decl.map(|d| d.die_off), Some(11));
+    }
+
+    #[test]
+    fn test_empirical_rdi_triviality_overrides_tuple_impl_base_to_int_sse() {
+        // 12B `std::tuple<Pos(4B), uint(4B), float(4B)>` inheriting from `_Tuple_impl`
+        // marked `is_non_trivial_for_calls = true`. After empirical RDI witness clears
+        // the top-level tuple's `is_non_trivial_for_calls`, ABI classification must
+        // recurse through `_Tuple_impl` and classify the tuple as `"int,sse"`.
+        let mut tuple_impl = make_type(4, "struct", "std::_Tuple_impl<0>", Some(12), None, false);
+        tuple_impl.is_non_trivial_for_calls = true;
+        let mut tuple_t = make_type(
+            5,
+            "class",
+            "std::tuple<Pos, uint, float>",
+            Some(12),
+            None,
+            false,
+        );
+        tuple_t.is_non_trivial_for_calls = true;
+
+        let mut types = vec![
+            make_type(1, "primitive", "int", Some(4), None, false),
+            make_type(2, "primitive", "unsigned int", Some(4), None, false),
+            make_type(3, "primitive", "float", Some(4), None, false),
+            tuple_impl,
+            tuple_t,
+        ];
+
+        let mut raw_direct_members: FnvHashMap<i64, Vec<RawMemberSpec>> = FnvHashMap::default();
+        raw_direct_members.insert(
+            4,
+            vec![
+                make_member("pos", 1, 0, 4),
+                make_member("id", 2, 4, 4),
+                make_member("score", 3, 8, 4),
+            ],
+        );
+        let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
+        raw_direct_inherits.insert(5, vec![(4, Some(0), None, false)]);
+
+        let functions = vec![FunctionRow {
+            function_id: 1,
+            unit_id: 1,
+            address: Some(0x183_c050),
+            byte_size: Some(64),
+            linkage_name: Some("_ZNK3FOO3barEv".to_string()),
+            qualified_name: "FOO::bar".to_string(),
+            containing_type_id: None,
+            return_type_id: Some(5),
+            vtable_slot_index: None,
+            virtuality: 0,
+            is_inline: false,
+            is_declaration: false,
+            is_variadic: false,
+            has_object_pointer: true,
+            is_sret: false,
+            decl_file: None,
+            decl_line: None,
+        }];
+        let mut func_param0_info: FnvHashMap<i64, (i64, i64)> = FnvHashMap::default();
+        func_param0_info.insert(1, (5, 1)); // param[0] (`this`) in RDI => non-sret return
+
+        apply_empirical_rdi_rsi_triviality(&mut types, &functions, &func_param0_info);
+        assert!(!types[4].is_non_trivial_for_calls);
+        assert_eq!(
+            classify_sysv_abi_class(5, &types, &raw_direct_members, &raw_direct_inherits)
+                .as_deref(),
+            Some("int,sse"),
+        );
     }
 }

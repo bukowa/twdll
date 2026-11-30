@@ -666,7 +666,6 @@ mod tests {
 
     const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 
-    #[link(name = "sqlite3")]
     unsafe extern "C" {
         fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, i_col: c_int) -> *const c_char;
     }
