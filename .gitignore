@@ -44,3 +44,4 @@ twdll.toml
 .ruff_cache/
 tools/twdll-dwarf/target/
 tools/ghidra-audit/runs/
+.agents/rules/bukdevice.md
