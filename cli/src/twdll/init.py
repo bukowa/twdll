@@ -22,13 +22,13 @@ import vdf
 
 from twdll.domain import (
     BINARY_SPECS,
+    C_TOOLCHAIN_PORTABLE_SPECS,
     CARGO_HOME_DIR_NAME,
     DWARF_EXPORTER_DIR_NAME,
     DWARF_EXPORTER_EXECUTABLES,
     DWARF_EXPORTER_SOURCE_REL_DIR,
     GHIDRA_PORTABLE_SPEC,
     JDK_PORTABLE_SPECS,
-    MINGW_PORTABLE_SPEC,
     RUST_PORTABLE_SPECS,
     STEAM_CONSOLE_URL,
     BinaryArch,
@@ -153,10 +153,11 @@ def _default_download(
             on_progress(ProgressEvent(ProgressKind.DOWNLOAD, task_key, label, completed, total))
 
 
-def _unpack_tar_gz(archive_path: Path, tools_dir: Path, on_progress: ProgressCallback) -> None:
+def _unpack_tar(archive_path: Path, tools_dir: Path, on_progress: ProgressCallback) -> None:
     task_key = f"extract:{archive_path.name}"
     label = f"Extracting {archive_path.name}"
-    with tarfile.open(archive_path, "r:gz") as tar:
+    mode = "r:xz" if archive_path.name.endswith(".tar.xz") else "r:gz"
+    with tarfile.open(archive_path, mode) as tar:
         members = tar.getmembers()
         total = len(members)
         on_progress(ProgressEvent(ProgressKind.EXTRACT_ARCHIVE, task_key, label, 0, total))
@@ -195,9 +196,9 @@ def unpack_portable_archive(
     tools_dir: Path,
     on_progress: ProgressCallback = noop_progress,
 ) -> None:
-    """Extract `.tar.gz` (with `filter='data'`) or `.zip` into `tools_dir` with progress."""
-    if archive_path.name.endswith(".tar.gz"):
-        _unpack_tar_gz(archive_path, tools_dir, on_progress)
+    """Extract `.tar.gz`, `.tar.xz`, or `.zip` into `tools_dir` with progress."""
+    if archive_path.name.endswith((".tar.gz", ".tar.xz")):
+        _unpack_tar(archive_path, tools_dir, on_progress)
         return
     _unpack_zip(archive_path, tools_dir, on_progress)
 
@@ -282,10 +283,68 @@ def _download_and_extract(
             archive_path.unlink()
 
 
+_LINUX_CC_WRAPPER_SCRIPT = """\
+#!/bin/sh
+ZIG_EXE="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/zig"
+for arg do
+    case "$arg" in
+        --target=*-unknown-linux-gnu)
+            p1="${arg%%-unknown-*}"
+            p2="${arg##*-unknown-}"
+            set -- "$@" "$p1-$p2"
+            ;;
+        *)
+            set -- "$@" "$arg"
+            ;;
+    esac
+    shift
+done
+exec "$ZIG_EXE" cc "$@"
+"""
+
+_LINUX_AR_WRAPPER_SCRIPT = """\
+#!/bin/sh
+ZIG_EXE="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/zig"
+exec "$ZIG_EXE" ar "$@"
+"""
+
+
+def _ensure_linux_zig_wrappers(bin_dir: Path, zig_exe: Path) -> None:
+    if (zig_exe.stat().st_mode & 0o111) == 0:
+        zig_exe.chmod(zig_exe.stat().st_mode | 0o755)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    cc_path = bin_dir / "cc"
+    ar_path = bin_dir / "ar"
+    if not cc_path.is_file():
+        cc_path.write_text(_LINUX_CC_WRAPPER_SCRIPT, encoding="utf-8")
+        cc_path.chmod(0o755)
+    if not ar_path.is_file():
+        ar_path.write_text(_LINUX_AR_WRAPPER_SCRIPT, encoding="utf-8")
+        ar_path.chmod(0o755)
+
+
+def _find_linux_zig_bin(tools_dir: Path) -> Path | None:
+    if not tools_dir.is_dir():
+        return None
+    prefix = C_TOOLCHAIN_PORTABLE_SPECS[HostOS.LINUX].extracted_prefix
+    candidates = sorted(
+        (d for d in tools_dir.iterdir() if d.is_dir() and d.name.startswith(prefix)),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    for candidate in candidates:
+        zig_exe = candidate / "zig"
+        if zig_exe.is_file():
+            bin_dir = candidate / "bin"
+            _ensure_linux_zig_wrappers(bin_dir, zig_exe)
+            return bin_dir
+    return None
+
+
 def _find_windows_mingw_bin(tools_dir: Path) -> Path | None:
     if not tools_dir.is_dir():
         return None
-    prefix = MINGW_PORTABLE_SPEC.extracted_prefix
+    prefix = C_TOOLCHAIN_PORTABLE_SPECS[HostOS.WINDOWS].extracted_prefix
     candidates = sorted(
         (d for d in tools_dir.iterdir() if d.is_dir() and d.name.startswith(prefix)),
         key=lambda p: p.name,
@@ -298,15 +357,29 @@ def _find_windows_mingw_bin(tools_dir: Path) -> Path | None:
     return None
 
 
-def _provision_windows_mingw(
+def _find_c_toolchain_bin(tools_dir: Path, host_os: HostOS) -> Path | None:
+    match host_os:
+        case HostOS.WINDOWS:
+            return _find_windows_mingw_bin(tools_dir)
+        case HostOS.LINUX:
+            return _find_linux_zig_bin(tools_dir)
+
+
+def _provision_c_toolchain(
     ctx: WorkspaceContext,
     downloader: Downloader,
     on_progress: ProgressCallback,
 ) -> None:
-    if ctx.host_os is not HostOS.WINDOWS or ctx.config.toolchain.rust_dir is not None:
+    if ctx.config.toolchain.rust_dir is not None:
         return
-    if _find_windows_mingw_bin(ctx.paths.tools_dir) is None:
-        _download_and_extract(MINGW_PORTABLE_SPEC, ctx.paths.tools_dir, downloader, on_progress)
+    if _find_c_toolchain_bin(ctx.paths.tools_dir, ctx.host_os) is None:
+        _download_and_extract(
+            C_TOOLCHAIN_PORTABLE_SPECS[ctx.host_os],
+            ctx.paths.tools_dir,
+            downloader,
+            on_progress,
+        )
+        _find_c_toolchain_bin(ctx.paths.tools_dir, ctx.host_os)
 
 
 def provision_toolchain(
@@ -317,7 +390,7 @@ def provision_toolchain(
     """Provision missing portable Ghidra 12.2, JDK 25, and Rust into `.twdll/init/tools/`."""
     current = resolve_toolchain(ctx)
     if current.ready:
-        _provision_windows_mingw(ctx, downloader, on_progress)
+        _provision_c_toolchain(ctx, downloader, on_progress)
         return current
 
     by_name = {tool.name: tool for tool in current.tools}
@@ -341,7 +414,7 @@ def provision_toolchain(
             downloader,
             on_progress,
         )
-    _provision_windows_mingw(ctx, downloader, on_progress)
+    _provision_c_toolchain(ctx, downloader, on_progress)
 
     return resolve_toolchain(ctx)
 
@@ -357,21 +430,40 @@ def _is_dwarf_exporter_stale(source_dir: Path, staged_bin: Path) -> bool:
     return any(path.is_file() and path.stat().st_mtime_ns > bin_mtime for path in candidates)
 
 
+def _apply_windows_cargo_env(
+    env: dict[str, str], path_entries: list[str], rust_dir: Path, tools_dir: Path
+) -> None:
+    mingw_bin = rust_dir / "lib" / "rustlib" / "x86_64-pc-windows-gnu" / "bin"
+    if mingw_bin.is_dir():
+        path_entries.append(str(mingw_bin))
+    portable_mingw = _find_windows_mingw_bin(tools_dir)
+    if portable_mingw is not None:
+        env["CC"] = str(portable_mingw / "gcc.exe")
+        ar_exe = portable_mingw / "ar.exe"
+        if ar_exe.is_file():
+            env["AR"] = str(ar_exe)
+
+
+def _apply_linux_cargo_env(env: dict[str, str], path_entries: list[str], tools_dir: Path) -> None:
+    portable_zig = _find_linux_zig_bin(tools_dir)
+    if portable_zig is not None:
+        path_entries.append(str(portable_zig))
+        env["CC"] = str(portable_zig / "cc")
+        ar_exe = portable_zig / "ar"
+        if ar_exe.is_file():
+            env["AR"] = str(ar_exe)
+
+
 def _build_cargo_env(rust_dir: Path, tools_dir: Path, host_os: HostOS) -> dict[str, str]:
     env = os.environ.copy()
     bin_dir = rust_dir / "bin"
     rustc_exe = "rustc.exe" if host_os is HostOS.WINDOWS else "rustc"
     path_entries = [str(bin_dir)]
-    if host_os is HostOS.WINDOWS:
-        mingw_bin = rust_dir / "lib" / "rustlib" / "x86_64-pc-windows-gnu" / "bin"
-        if mingw_bin.is_dir():
-            path_entries.append(str(mingw_bin))
-        portable_mingw = _find_windows_mingw_bin(tools_dir)
-        if portable_mingw is not None:
-            env["CC"] = str(portable_mingw / "gcc.exe")
-            ar_exe = portable_mingw / "ar.exe"
-            if ar_exe.is_file():
-                env["AR"] = str(ar_exe)
+    match host_os:
+        case HostOS.WINDOWS:
+            _apply_windows_cargo_env(env, path_entries, rust_dir, tools_dir)
+        case HostOS.LINUX:
+            _apply_linux_cargo_env(env, path_entries, tools_dir)
     existing_path = env.get("PATH", "")
     if existing_path:
         path_entries.append(existing_path)

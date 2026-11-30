@@ -255,12 +255,20 @@ RUST_PORTABLE_SPECS: dict[HostOS, PortableArchiveSpec] = {
     ),
 }
 
-MINGW_PORTABLE_SPEC = PortableArchiveSpec(
-    tool=ToolName.RUST,
-    url="https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-msvcrt-x86_64.zip",
-    archive_name="llvm-mingw-20261117-msvcrt-x86_64.zip",
-    extracted_prefix="llvm-mingw-",
-)
+C_TOOLCHAIN_PORTABLE_SPECS: dict[HostOS, PortableArchiveSpec] = {
+    HostOS.LINUX: PortableArchiveSpec(
+        tool=ToolName.RUST,
+        url="https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz",
+        archive_name="zig-linux-x86_64-0.14.0.tar.xz",
+        extracted_prefix="zig-linux-x86_64-",
+    ),
+    HostOS.WINDOWS: PortableArchiveSpec(
+        tool=ToolName.RUST,
+        url="https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-msvcrt-x86_64.zip",
+        archive_name="llvm-mingw-20261117-msvcrt-x86_64.zip",
+        extracted_prefix="llvm-mingw-",
+    ),
+}
 
 
 def default_ida_dirs(host_os: HostOS, home_dir: Path) -> tuple[Path, ...]:

@@ -214,6 +214,14 @@ def _write_fake_tool_archive(
             tar.add(inner_file, arcname=f"jdk-25.0.5.1+2/bin/{exe}")
         return
 
+    if "zig" in url.lower():
+        inner_file = scratch_dir / "zig"
+        inner_file.write_text("echo zig", encoding="utf-8")
+        inner_file.chmod(0o755)
+        with tarfile.open(destination, "w:xz") as tar:
+            tar.add(inner_file, arcname="zig-linux-x86_64-0.14.0/zig")
+        return
+
     with zipfile.ZipFile(destination, "w") as archive:
         if "ghidra" in url.lower():
             script = "analyzeHeadless.bat" if host_os is HostOS.WINDOWS else "analyzeHeadless"
@@ -223,6 +231,16 @@ def _write_fake_tool_archive(
         else:
             exe = "java.exe" if host_os is HostOS.WINDOWS else "java"
             archive.writestr(f"jdk-25.0.5.1+2/bin/{exe}", "echo java")
+
+
+def _assert_provisioned_c_toolchain(tools_dir: Path, host_os: HostOS) -> None:
+    if host_os is HostOS.WINDOWS:
+        assert (tools_dir / "llvm-mingw-20261117-msvcrt-x86_64" / "bin" / "gcc.exe").is_file()
+        return
+    zig_root = tools_dir / "zig-linux-x86_64-0.14.0"
+    assert (zig_root / "zig").is_file()
+    assert (zig_root / "bin" / "cc").is_file()
+    assert (zig_root / "bin" / "ar").is_file()
 
 
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
@@ -266,9 +284,7 @@ def test_toolchain_provisioning_and_resolution_without_path(
     assert not (rust_root / "manifest.in").exists()
     if host_os is HostOS.WINDOWS:
         assert (rust_root / "bin" / "gcc.exe").is_file()
-        assert (
-            ghidra_ctx.paths.tools_dir / "llvm-mingw-20261117-msvcrt-x86_64" / "bin" / "gcc.exe"
-        ).is_file()
+    _assert_provisioned_c_toolchain(ghidra_ctx.paths.tools_dir, host_os)
 
     ida_default_dir = tmp_path / "ida95"
     ida_default_dir.mkdir()
@@ -731,15 +747,25 @@ def _assert_cargo_env(
         assert env["CC"] == str(portable_mingw_bin / "gcc.exe")
         assert env["AR"] == str(portable_mingw_bin / "ar.exe")
         assert str(portable_mingw_bin) not in env["PATH"].split(os.pathsep)
+    else:
+        portable_zig_bin = tools_dir / "zig-linux-x86_64-0.14.0" / "bin"
+        assert env["CC"] == str(portable_zig_bin / "cc")
+        assert env["AR"] == str(portable_zig_bin / "ar")
+        assert str(portable_zig_bin) in env["PATH"].split(os.pathsep)
 
 
-def _setup_fake_portable_mingw(tools_dir: Path, host_os: HostOS) -> None:
-    if host_os is not HostOS.WINDOWS:
-        return
-    portable_mingw = tools_dir / "llvm-mingw-20261117-msvcrt-x86_64" / "bin"
-    portable_mingw.mkdir(parents=True)
-    (portable_mingw / "gcc.exe").write_text("gcc", encoding="utf-8")
-    (portable_mingw / "ar.exe").write_text("ar", encoding="utf-8")
+def _setup_fake_portable_c_toolchain(tools_dir: Path, host_os: HostOS) -> None:
+    if host_os is HostOS.WINDOWS:
+        portable_mingw = tools_dir / "llvm-mingw-20261117-msvcrt-x86_64" / "bin"
+        portable_mingw.mkdir(parents=True)
+        (portable_mingw / "gcc.exe").write_text("gcc", encoding="utf-8")
+        (portable_mingw / "ar.exe").write_text("ar", encoding="utf-8")
+    else:
+        zig_dir = tools_dir / "zig-linux-x86_64-0.14.0"
+        zig_dir.mkdir(parents=True)
+        zig_bin = zig_dir / "zig"
+        zig_bin.write_text("zig", encoding="utf-8")
+        zig_bin.chmod(0o755)
 
 
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
@@ -758,7 +784,7 @@ def test_dwarf_exporter_build_and_stale_rebuild(
         config=WorkspaceConfig(toolchain=ToolchainConfig(rust_dir=rust_dir)),
         host_os=host_os,
     )
-    _setup_fake_portable_mingw(ctx.paths.tools_dir, host_os)
+    _setup_fake_portable_c_toolchain(ctx.paths.tools_dir, host_os)
     tc = resolve_toolchain(ctx)
     calls: list[tuple[list[str], dict[str, str]]] = []
 
@@ -836,8 +862,9 @@ def test_provision_toolchain_ida_provisions_rust_only_when_unconfigured(tmp_path
         host_os=HostOS.LINUX,
     )
     res = provision_toolchain(ida_ctx, downloader=downloader)
-    assert len(downloaded) == 1
-    assert "rust" in downloaded[0].lower()
+    assert len(downloaded) == 2
+    assert any("rust" in url.lower() for url in downloaded)
+    assert any("zig" in url.lower() for url in downloaded)
     rust_loc = next(t for t in res.tools if t.name is ToolName.RUST)
     assert rust_loc.ready is True
 
