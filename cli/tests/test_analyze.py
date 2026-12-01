@@ -19,7 +19,6 @@ from twdll.analyze import analyze
 from twdll.cli import app
 from twdll.domain import (
     BinaryName,
-    Decompiler,
     FileSuffix,
     HostOS,
     ToolchainConfig,
@@ -32,7 +31,6 @@ def _make_ctx(
     tmp_path: Path,
     *,
     host_os: HostOS = HostOS.LINUX,
-    decompiler: Decompiler = Decompiler.GHIDRA,
     with_toolchain: bool = True,
 ) -> WorkspaceContext:
     ghidra_dir = tmp_path / "opt_ghidra"
@@ -42,7 +40,6 @@ def _make_ctx(
         java_home.mkdir(parents=True, exist_ok=True)
 
     config = WorkspaceConfig(
-        decompiler=decompiler,
         targets=(BinaryName.ATTILA_LINUX_64,),
         toolchain=ToolchainConfig(
             ghidra_dir=ghidra_dir if with_toolchain else None,
@@ -141,13 +138,6 @@ def _install_fake_pyghidra(
 
 
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
-def test_analyze_ida_not_implemented(tmp_path: Path, host_os: HostOS) -> None:
-    ctx = _make_ctx(tmp_path, host_os=host_os, decompiler=Decompiler.IDA)
-    with pytest.raises(NotImplementedError, match="IDA"):
-        analyze(ctx)
-
-
-@pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
 def test_analyze_missing_toolchain_raises(tmp_path: Path, host_os: HostOS) -> None:
     ctx = _make_ctx(tmp_path, host_os=host_os, with_toolchain=False)
     with pytest.raises(FileNotFoundError, match="Ghidra"):
@@ -178,9 +168,12 @@ def test_analyze_fresh_and_skip_when_analyzed(
     assert len(first.targets) == 1
     assert (first.targets[0].analyzed, first.targets[0].skipped) == (True, False)
     assert first.targets[0].project_path == ctx.paths.ghidra_gpr_path(BinaryName.ATTILA_LINUX_64)
-    meta_path = ctx.paths.analyze_meta_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
+    assert first.targets[0].project_path.name == "attila_linux_64.gpr"
+    meta_path = ctx.paths.analyze_meta_path(BinaryName.ATTILA_LINUX_64)
     assert meta_path.is_file()
-    assert "schema_version" not in json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert "schema_version" not in meta_payload
+    assert "decompiler" not in meta_payload
     assert (start_mock.call_count, len(calls), calls[-1][3], len(programs)) == (1, 1, True, 1)
     loader_builder.addLoaderArg.assert_called_once_with("-loader-includeOtherBlocks", "false")
     programs[0].startTransaction.assert_called_once_with(
@@ -207,7 +200,6 @@ def test_analyze_fresh_and_skip_when_analyzed(
     assert len(second.targets) == 1
     assert second.targets[0].analyzed is True
     assert second.targets[0].skipped is True
-    # O(1) .meta.json skip check must not start Ghidra or open the project.
     assert start_mock.call_count == 1
     assert len(calls) == 1
 
@@ -286,7 +278,7 @@ def test_analyze_recreates_incomplete_or_corrupt_meta_project(
     _stage_binary(ctx, BinaryName.ATTILA_LINUX_64)
     gpr = ctx.paths.ghidra_gpr_path(BinaryName.ATTILA_LINUX_64)
     rep = ctx.paths.ghidra_rep_dir(BinaryName.ATTILA_LINUX_64)
-    meta = ctx.paths.analyze_meta_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
+    meta = ctx.paths.analyze_meta_path(BinaryName.ATTILA_LINUX_64)
     gpr.parent.mkdir(parents=True, exist_ok=True)
     gpr.write_text("stale", encoding="utf-8")
     rep.mkdir(parents=True, exist_ok=True)
@@ -315,7 +307,6 @@ def test_analyze_filters_by_active_binaries(
     _stage_binary(ctx, BinaryName.ATTILA_WINDOWS_32)
     _install_fake_pyghidra(monkeypatch, analyzed_state=True)
 
-    # _make_ctx configures targets=(ATTILA_LINUX_64,), so ATTILA_WINDOWS_32 is not active.
     result = analyze(ctx)
     assert [target.binary for target in result.targets] == [BinaryName.ATTILA_LINUX_64]
 
@@ -340,7 +331,7 @@ def test_cli_analyze_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     )
     assert res.exit_code == 0, res.output
     payload = json.loads(res.stdout)
-    assert payload["decompiler"] == Decompiler.GHIDRA.value
+    assert "decompiler" not in payload
     assert len(payload["targets"]) == 1
     assert payload["targets"][0]["binary"] == BinaryName.ATTILA_LINUX_64.value
     assert payload["targets"][0]["analyzed"] is True

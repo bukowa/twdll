@@ -25,7 +25,6 @@ from twdll.domain import (
     BinaryName,
     CleanResult,
     CleanTarget,
-    Decompiler,
     ExtractResult,
     ExtractTargetResult,
     InitResult,
@@ -47,16 +46,11 @@ def _refresh_context(base_ctx: WorkspaceContext) -> WorkspaceContext:
 
 def _apply_init_overrides(
     ctx: WorkspaceContext,
-    decompiler: Decompiler | None,
     targets: list[BinaryName] | None,
 ) -> tuple[WorkspaceContext, bool]:
-    if decompiler is None and targets is None:
+    if targets is None:
         return ctx, False
-    updated_config = replace(
-        ctx.config,
-        decompiler=decompiler if decompiler is not None else ctx.config.decompiler,
-        targets=normalize_targets(targets) if targets is not None else ctx.config.targets,
-    )
+    updated_config = replace(ctx.config, targets=normalize_targets(targets))
     return replace(ctx, config=updated_config), True
 
 
@@ -142,17 +136,13 @@ def _parse_analyze_result(payload: dict[str, object]) -> AnalyzeResult:
         targets.append(
             AnalyzeTargetResult(
                 binary=BinaryName(str(entry["binary"])),
-                decompiler=Decompiler(str(entry["decompiler"])),
                 project_path=Path(str(entry["project_path"])),
                 analyzed=bool(entry["analyzed"]),
                 skipped=bool(entry["skipped"]),
                 duration_seconds=duration,
             )
         )
-    return AnalyzeResult(
-        decompiler=Decompiler(str(payload["decompiler"])),
-        targets=tuple(targets),
-    )
+    return AnalyzeResult(targets=tuple(targets))
 
 
 def _as_int(value: object) -> int:
@@ -173,7 +163,6 @@ def _parse_extract_result(payload: dict[str, object]) -> ExtractResult:
         targets.append(
             ExtractTargetResult(
                 binary=BinaryName(str(entry["binary"])),
-                decompiler=Decompiler(str(entry["decompiler"])),
                 db_path=Path(str(entry["db_path"])),
                 skipped=bool(entry.get("skipped", False)),
                 duration_seconds=duration,
@@ -184,10 +173,7 @@ def _parse_extract_result(payload: dict[str, object]) -> ExtractResult:
                 pseudocode_skipped=_as_int(entry.get("pseudocode_skipped", 0)),
             )
         )
-    return ExtractResult(
-        decompiler=Decompiler(str(payload["decompiler"])),
-        targets=tuple(targets),
-    )
+    return ExtractResult(targets=tuple(targets))
 
 
 def build_mcp_server(
@@ -199,7 +185,6 @@ def build_mcp_server(
 
     @server.tool(structured_output=True)
     def twdll_init(
-        decompiler: Decompiler | None = None,
         targets: list[BinaryName] | None = None,
         skip_toolchain: bool = False,
         skip_binaries: bool = False,
@@ -213,7 +198,7 @@ def build_mcp_server(
         Ghidra 12.2 + JDK 25 are downloaded into `.twdll/init/tools/`.
         """
         current_ctx = _refresh_context(ctx)
-        updated_ctx, persist = _apply_init_overrides(current_ctx, decompiler, targets)
+        updated_ctx, persist = _apply_init_overrides(current_ctx, targets)
         return init(
             ctx=updated_ctx,
             persist_config=persist,

@@ -31,3 +31,25 @@ def test_execution_steps_use_resolve_toolchain() -> None:
         assert ".config.toolchain" not in source, (
             f"{module_path.name} must use resolve_toolchain(ctx) instead of .config.toolchain"
         )
+
+
+def test_step_and_ghidra_facades_define_explicit_all() -> None:
+    """Public step modules and `_ghidra` packages must declare explicit `__all__` facades."""
+    import twdll._ghidra as ghidra_pkg
+    import twdll._ghidra.analyze_passes as analyze_passes_pkg
+    import twdll._ghidra.enrich_passes as enrich_passes_pkg
+    import twdll._ghidra.extract_passes as extract_passes_pkg
+    import twdll.analyze as analyze_mod
+    import twdll.extract as extract_mod
+    import twdll.init as init_mod
+
+    assert analyze_mod.__all__ == ["analyze"]
+    assert extract_mod.__all__ == ["extract"]
+    assert "build_cargo_env" in init_mod.__all__
+    assert {"init", "status", "clean"}.issubset(init_mod.__all__)
+    assert {"ANALYZER_PROFILES", "ANALYZE_PASSES", "ENRICH_PASSES", "EXTRACT_PASSES"}.issubset(
+        ghidra_pkg.__all__
+    )
+    assert "ANALYZE_PASSES" in analyze_passes_pkg.__all__
+    assert "ENRICH_PASSES" in enrich_passes_pkg.__all__
+    assert "EXTRACT_PASSES" in extract_passes_pkg.__all__

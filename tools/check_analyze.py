@@ -16,7 +16,6 @@ from twdll.domain import (
     BinaryArch,
     BinaryName,
     BinarySpec,
-    Decompiler,
     WorkspaceContext,
     active_binaries,
     compute_file_sha256,
@@ -248,19 +247,13 @@ def _rule_ghidra_analyzed_and_coverage(
 
 
 def check_single_analyze_target(ctx: WorkspaceContext, spec: BinarySpec) -> bool:
-    if ctx.decompiler is not Decompiler.GHIDRA:
-        print(
-            f"[FAIL] check analyze currently supports Ghidra only (got {ctx.decompiler.value})"
-        )
-        return False
-
     actx = AnalyzeCheckContext(
         ctx=ctx,
         spec=spec,
         binary_path=ctx.paths.staged_binary_path(spec.name),
         gpr_path=ctx.paths.ghidra_gpr_path(spec.name),
         rep_dir=ctx.paths.ghidra_rep_dir(spec.name),
-        meta_path=ctx.paths.analyze_meta_path(Decompiler.GHIDRA, spec.name),
+        meta_path=ctx.paths.analyze_meta_path(spec.name),
     )
     print(
         f"==> Checking analyze project: {actx.gpr_path} ({spec.name.value}, {spec.arch.value})"

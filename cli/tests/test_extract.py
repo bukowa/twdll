@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Generator, Sequence
+from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -15,18 +15,20 @@ from typer.testing import CliRunner
 
 import twdll.extract as extract_mod
 from twdll.cli import app
-from twdll.database import list_sqlite_tables
+from twdll.database import ExtractStagingWriter, list_sqlite_tables
 from twdll.domain import (
     DWARF_EXPORTER_BUILD_REL_DIR,
     DWARF_EXPORTER_EXECUTABLES,
     Address,
+    BinaryArch,
     BinaryName,
-    Decompiler,
     DecompileStatus,
     DwarfPassName,
-    DwarfPassStats,
+    ExtractPassName,
     FunctionRow,
     HostOS,
+    PassStats,
+    ProgressCallback,
     PseudocodeRow,
     SectionRow,
     StringEncoding,
@@ -39,6 +41,7 @@ from twdll.domain import (
     XrefKind,
     XrefRow,
     compute_file_sha256,
+    noop_progress,
 )
 
 
@@ -46,14 +49,12 @@ def _make_ctx(
     tmp_path: Path,
     *,
     host_os: HostOS = HostOS.LINUX,
-    decompiler: Decompiler = Decompiler.GHIDRA,
 ) -> WorkspaceContext:
     ghidra_dir = tmp_path / "opt_ghidra"
     java_home = tmp_path / "opt_jdk"
     ghidra_dir.mkdir(parents=True, exist_ok=True)
     java_home.mkdir(parents=True, exist_ok=True)
     config = WorkspaceConfig(
-        decompiler=decompiler,
         targets=(BinaryName.ATTILA_WINDOWS_32,),
         toolchain=ToolchainConfig(ghidra_dir=ghidra_dir, java_home=java_home),
     )
@@ -69,18 +70,12 @@ def _stage_analyzed_binary(ctx: WorkspaceContext, binary: BinaryName) -> str:
 
     gpr = ctx.paths.ghidra_gpr_path(binary)
     rep = ctx.paths.ghidra_rep_dir(binary)
-    meta = ctx.paths.analyze_meta_path(Decompiler.GHIDRA, binary)
+    meta = ctx.paths.analyze_meta_path(binary)
     gpr.parent.mkdir(parents=True, exist_ok=True)
     gpr.write_text("gpr", encoding="utf-8")
     rep.mkdir(parents=True, exist_ok=True)
     meta.write_text(
-        json.dumps(
-            {
-                "decompiler": Decompiler.GHIDRA.value,
-                "binary": binary.value,
-                "binary_sha256": sha,
-            }
-        ),
+        json.dumps({"binary": binary.value, "binary_sha256": sha}),
         encoding="utf-8",
     )
     return sha
@@ -112,72 +107,86 @@ class _FakeProgram:
         return self._pointer_size
 
 
-def _fake_pass2(_prog: Any, _inp: Any) -> DwarfPassStats:
-    return DwarfPassStats(DwarfPassName.PASS2_LAYOUTS)
+def _fake_core_tables_pass(
+    _prog: Any,
+    writer: ExtractStagingWriter,
+    _ctx: WorkspaceContext,
+    *,
+    prefix: str = "",
+    on_progress: ProgressCallback = noop_progress,
+) -> PassStats:
+    _ = (prefix, on_progress)
+    writer.insert_sections_batch(
+        [SectionRow(".text", Address(0x401000), Address(0x402000), 0x1000, True, False, True, True)]
+    )
+    writer.insert_functions_batch(
+        [
+            FunctionRow(
+                Address(0x401000),
+                Address(0x401020),
+                0x20,
+                "update",
+                "UNIT",
+                "void update(void)",
+                "default",
+                False,
+                None,
+                False,
+                False,
+                False,
+            )
+        ]
+    )
+    writer.insert_symbols_batch(
+        [SymbolRow(Address(0x401000), "update", "UNIT", SymbolKind.FUNCTION, True, False, None)]
+    )
+    writer.insert_strings_batch(
+        [StringRow(Address(0x405000), "ok", StringEncoding.ASCII, 2, ".rdata")]
+    )
+    writer.insert_xrefs_batch(
+        [XrefRow(Address(0x401004), Address(0x405000), XrefKind.DATA_OFFSET, Address(0x401000))]
+    )
+    return PassStats(ExtractPassName.CORE_TABLES, counts=(("functions", 1),))
 
 
-def _fake_pass3(_prog: Any, _inp: Any) -> DwarfPassStats:
-    return DwarfPassStats(DwarfPassName.PASS3_SIGNATURES)
-
-
-def _fake_pass4(_prog: Any, _inp: Any) -> DwarfPassStats:
-    return DwarfPassStats(DwarfPassName.PASS4_LOCALS)
-
-
-def _fake_sections(_prog: Any) -> list[SectionRow]:
-    return [
-        SectionRow(".text", Address(0x401000), Address(0x402000), 0x1000, True, False, True, True)
-    ]
-
-
-def _fake_functions(_prog: Any) -> list[FunctionRow]:
-    return [
-        FunctionRow(
-            Address(0x401000),
-            Address(0x401020),
-            0x20,
-            "update",
-            "UNIT",
-            "void update(void)",
-            "default",
-            False,
-            None,
-            False,
-            False,
-            False,
-        )
-    ]
-
-
-def _fake_symbols(_prog: Any) -> list[SymbolRow]:
-    return [SymbolRow(Address(0x401000), "update", "UNIT", SymbolKind.FUNCTION, True, False, None)]
-
-
-def _fake_strings(_prog: Any) -> list[StringRow]:
-    return [StringRow(Address(0x405000), "ok", StringEncoding.ASCII, 2, ".rdata")]
-
-
-def _fake_xrefs(_prog: Any) -> list[XrefRow]:
-    return [XrefRow(Address(0x401004), Address(0x405000), XrefKind.DATA_OFFSET, Address(0x401000))]
-
-
-def _make_fake_pseudocode(status: DecompileStatus) -> Any:
+def _make_fake_pseudocode_pass(status: DecompileStatus) -> Any:
     is_ok = status is DecompileStatus.OK
 
-    def _fn(_prog: Any, addrs: Sequence[Address], _opts: Any) -> list[PseudocodeRow]:
-        return [
-            PseudocodeRow(
-                a,
-                status,
-                "void update(void) {}" if is_ok else None,
-                None if is_ok else "failed",
-                1 if is_ok else 0,
-                5,
-            )
-            for a in addrs
-        ]
+    def _run_pseudocode(
+        _prog: Any,
+        writer: ExtractStagingWriter,
+        _ctx: WorkspaceContext,
+        *,
+        prefix: str = "",
+        on_progress: ProgressCallback = noop_progress,
+    ) -> PassStats:
+        _ = (prefix, on_progress)
+        addrs = writer.load_function_addresses()
+        writer.insert_pseudocode_batch(
+            [
+                PseudocodeRow(
+                    a,
+                    status,
+                    "void update(void) {}" if is_ok else None,
+                    None if is_ok else "failed",
+                    1 if is_ok else 0,
+                    5,
+                )
+                for a in addrs
+            ]
+        )
+        return PassStats(
+            ExtractPassName.PSEUDOCODE,
+            counts=(
+                ("functions_total", len(addrs)),
+                ("ok", len(addrs) if is_ok else 0),
+                ("timeout", len(addrs) if status is DecompileStatus.TIMEOUT else 0),
+                ("error", len(addrs) if status is DecompileStatus.ERROR else 0),
+                ("skipped", len(addrs) if status is DecompileStatus.SKIPPED else 0),
+            ),
+        )
 
-    return _fn
+    return _run_pseudocode
 
 
 def _make_fake_subprocess_run(dwarf_func_addr: int | None) -> Any:
@@ -195,6 +204,17 @@ def _make_fake_subprocess_run(dwarf_func_addr: int | None) -> Any:
             conn.commit()
 
     return _run
+
+
+def _fake_collect_addrs(_prog: Any) -> tuple[Address, ...]:
+    return (Address(0x401000),)
+
+
+def _fake_noop_enrich(name: DwarfPassName) -> Any:
+    def _fn(_prog: Any, _db: Path) -> PassStats:
+        return PassStats(name)
+
+    return _fn
 
 
 def _install_extract_fakes(
@@ -218,26 +238,32 @@ def _install_extract_fakes(
     ) -> Generator[_FakeProgram]:
         yield _FakeProgram(image_base=image_base, pointer_size=pointer_size)
 
-    def _fake_pass1(_prog: Any, _t: Any, _e: Any) -> tuple[dict[int, Any], dict[int, Any], Any]:
+    def _fake_enrich_p1(_prog: Any, _db: Path) -> PassStats:
         calls["dwarf_passes"] += 1
-        return {}, {}, DwarfPassStats(DwarfPassName.PASS1_TYPES)
+        return PassStats(DwarfPassName.PASS1_TYPES)
 
-    patches: tuple[tuple[str, Any], ...] = (
-        ("start_ghidra", _fake_start),
-        ("open_ghidra_program_copy", _fake_open_copy),
-        ("pass1_type_shells", _fake_pass1),
-        ("pass2_vtables_and_structs", _fake_pass2),
-        ("pass3_signatures", _fake_pass3),
-        ("pass4_locals_and_inlines", _fake_pass4),
-        ("iter_sections", _fake_sections),
-        ("iter_functions", _fake_functions),
-        ("iter_symbols", _fake_symbols),
-        ("iter_strings", _fake_strings),
-        ("iter_xrefs", _fake_xrefs),
-        ("iter_pseudocode", _make_fake_pseudocode(pseudocode_status)),
+    extract_tuple = (_fake_core_tables_pass, _make_fake_pseudocode_pass(pseudocode_status))
+    monkeypatch.setattr(extract_mod, "start_ghidra", _fake_start)
+    monkeypatch.setattr(extract_mod, "open_ghidra_program_copy", _fake_open_copy)
+    monkeypatch.setattr(extract_mod, "collect_program_function_addresses", _fake_collect_addrs)
+    monkeypatch.setattr(
+        extract_mod,
+        "ENRICH_PASSES",
+        {
+            BinaryArch.ELF64: (
+                _fake_enrich_p1,
+                _fake_noop_enrich(DwarfPassName.PASS2_LAYOUTS),
+                _fake_noop_enrich(DwarfPassName.PASS3_SIGNATURES),
+                _fake_noop_enrich(DwarfPassName.PASS4_LOCALS),
+            ),
+            BinaryArch.PE32: (),
+        },
     )
-    for attr, impl in patches:
-        monkeypatch.setattr(extract_mod, attr, impl)
+    monkeypatch.setattr(
+        extract_mod,
+        "EXTRACT_PASSES",
+        {BinaryArch.ELF64: extract_tuple, BinaryArch.PE32: extract_tuple},
+    )
     monkeypatch.setattr(extract_mod.subprocess, "run", _make_fake_subprocess_run(dwarf_func_addr))
     return calls
 
@@ -258,6 +284,7 @@ def test_extract_pe32_skip_and_force(
     assert t.skipped is False
     assert t.functions_total == 1
     assert t.pseudocode_ok == 1
+    assert t.db_path.name == "attila_windows_32.sqlite"
     assert list_sqlite_tables(t.db_path) == (
         "functions",
         "meta",
@@ -296,7 +323,6 @@ def test_extract_elf64_runs_dwarf_and_overlap_guard(
         meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
     assert "dwarf_injection_report" in meta
 
-    # Zero overlap must fail fast BEFORE Pass 1-4.
     calls_zero = _install_extract_fakes(monkeypatch, pointer_size=8, dwarf_func_addr=0x999999)
     with pytest.raises(RuntimeError, match="Zero address overlap"):
         extract_mod.extract(ctx, (BinaryName.ATTILA_LINUX_64,), force=True)
@@ -313,7 +339,7 @@ def test_extract_blocks_promotion_when_all_decompiles_fail(
 
     with pytest.raises(RuntimeError, match="0/1 functions decompiled"):
         extract_mod.extract(ctx, (BinaryName.ATTILA_WINDOWS_32,))
-    assert not ctx.paths.extract_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_WINDOWS_32).exists()
+    assert not ctx.paths.extract_db_path(BinaryName.ATTILA_WINDOWS_32).exists()
 
 
 def test_cli_extract_json_and_error_handling(
@@ -340,10 +366,9 @@ def test_cli_extract_json_and_error_handling(
     )
     assert res.exit_code == 0, res.output
     payload = json.loads(res.stdout)
-    assert payload["decompiler"] == Decompiler.GHIDRA.value
+    assert "decompiler" not in payload
     assert payload["targets"][0]["pseudocode_ok"] == 1
 
-    # Missing analyze project prints clean single-line error with exit code 1.
     bad = runner.invoke(
         app,
         [

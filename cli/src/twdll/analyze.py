@@ -1,4 +1,4 @@
-"""Headless decompiler analysis step (`.twdll/analyze/`)."""
+"""Closed core runner for headless Ghidra analysis (`.twdll/analyze/`)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from twdll._ghidra import (
+    ANALYZE_PASSES,
+    ANALYZER_PROFILES,
+    AnalyzeSessionOptions,
     analyze_and_save_project,
+    apply_analyzer_profile,
     ghidra_temp_dir,
     make_task_monitor,
     remove_ghidra_project,
@@ -25,7 +29,6 @@ from twdll.domain import (
     AnalyzeTargetResult,
     BinaryArch,
     BinaryName,
-    Decompiler,
     ProgressCallback,
     ProgressEvent,
     ProgressKind,
@@ -35,6 +38,8 @@ from twdll.domain import (
     is_analyze_meta_valid,
     noop_progress,
 )
+
+__all__ = ["analyze"]
 
 
 def _emit(
@@ -92,7 +97,6 @@ def _resolve_targets(
 
 def _write_meta_atomic(meta_path: Path, binary: BinaryName, binary_sha256: str) -> None:
     payload = {
-        "decompiler": Decompiler.GHIDRA.value,
         "binary": binary.value,
         "binary_sha256": binary_sha256,
         "analyzed_at": datetime.now(UTC).isoformat(),
@@ -117,11 +121,11 @@ def _write_meta_atomic(meta_path: Path, binary: BinaryName, binary_sha256: str) 
 def _can_skip_target(ctx: WorkspaceContext, binary: BinaryName, expected_sha256: str) -> bool:
     gpr_path = ctx.paths.ghidra_gpr_path(binary)
     rep_dir = ctx.paths.ghidra_rep_dir(binary)
-    meta_path = ctx.paths.analyze_meta_path(Decompiler.GHIDRA, binary)
+    meta_path = ctx.paths.analyze_meta_path(binary)
     return (
         gpr_path.is_file()
         and rep_dir.is_dir()
-        and is_analyze_meta_valid(meta_path, binary, expected_sha256, Decompiler.GHIDRA)
+        and is_analyze_meta_valid(meta_path, binary, expected_sha256)
     )
 
 
@@ -182,7 +186,7 @@ def _analyze_single_binary(
     base_step = (index - 1) * _STEPS_PER_BINARY
     gpr_path = ctx.paths.ghidra_gpr_path(binary)
     rep_dir = ctx.paths.ghidra_rep_dir(binary)
-    meta_path = ctx.paths.analyze_meta_path(Decompiler.GHIDRA, binary)
+    meta_path = ctx.paths.analyze_meta_path(binary)
 
     if gpr_path.exists() or rep_dir.exists() or meta_path.exists():
         _emit(on_progress, f"{prefix}: incomplete project found, recreating...")
@@ -191,7 +195,13 @@ def _analyze_single_binary(
 
     ctx.paths.analyze_dir.mkdir(parents=True, exist_ok=True)
     staged_path = ctx.paths.staged_binary_path(binary)
-    stem = ctx.paths.analyze_stem(Decompiler.GHIDRA, binary)
+    spec = BINARY_SPECS[binary]
+    profile = ANALYZER_PROFILES[spec.arch]
+    options = AnalyzeSessionOptions(
+        loader_args=profile.loader_args,
+        configure_program=lambda prog: apply_analyzer_profile(prog, profile),
+        passes=ANALYZE_PASSES[spec.arch],
+    )
 
     first_stage = _ANALYZE_STAGES[0][0]
     _emit(
@@ -201,7 +211,6 @@ def _analyze_single_binary(
         total=total_steps,
     )
     started = time.monotonic()
-    disable_dwarf = BINARY_SPECS[binary].has_dwarf
     on_stage = _make_stage_tracker(on_progress, prefix, index, total)
     with ghidra_temp_dir(ctx.host_os) as tmp_dir:
         monitor = make_task_monitor(
@@ -210,13 +219,7 @@ def _analyze_single_binary(
             task_key="analyze_detail",
             on_message=on_stage,
         )
-        analyze_and_save_project(
-            tmp_dir,
-            staged_path,
-            stem,
-            monitor,
-            disable_dwarf=disable_dwarf,
-        )
+        analyze_and_save_project(tmp_dir, staged_path, binary.value, monitor, options)
         shutil.move(str(tmp_dir / gpr_path.name), str(gpr_path))
         shutil.move(str(tmp_dir / rep_dir.name), str(rep_dir))
     _write_meta_atomic(meta_path, binary, expected_sha256)
@@ -230,7 +233,6 @@ def _analyze_single_binary(
 
     return AnalyzeTargetResult(
         binary=binary,
-        decompiler=Decompiler.GHIDRA,
         project_path=gpr_path,
         analyzed=True,
         skipped=False,
@@ -241,7 +243,6 @@ def _analyze_single_binary(
 def _skipped_result(ctx: WorkspaceContext, binary: BinaryName) -> AnalyzeTargetResult:
     return AnalyzeTargetResult(
         binary=binary,
-        decompiler=Decompiler.GHIDRA,
         project_path=ctx.paths.ghidra_gpr_path(binary),
         analyzed=True,
         skipped=True,
@@ -254,13 +255,7 @@ def analyze(
     binaries: tuple[BinaryName, ...] = (),
     on_progress: ProgressCallback = noop_progress,
 ) -> AnalyzeResult:
-    """Run headless decompiler analysis on selected or active staged binaries."""
-    match ctx.decompiler:
-        case Decompiler.IDA:
-            raise NotImplementedError("IDA analysis is not implemented yet.")
-        case Decompiler.GHIDRA:
-            pass
-
+    """Run headless Ghidra analysis on selected or active staged binaries."""
     require_ghidra_toolchain(ctx)
     targets = _resolve_targets(ctx, binaries)
     hashes = {binary: _require_sha256(ctx.paths.staged_binary_path(binary)) for binary in targets}
@@ -285,4 +280,4 @@ def analyze(
         results.append(
             _analyze_single_binary(ctx, binary, hashes[binary], (idx, total), on_progress)
         )
-    return AnalyzeResult(decompiler=ctx.decompiler, targets=tuple(results))
+    return AnalyzeResult(targets=tuple(results))

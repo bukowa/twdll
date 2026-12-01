@@ -482,6 +482,11 @@ class ExtractStagingWriter:
         )
         conn.commit()
 
+    def load_function_addresses(self) -> tuple[Address, ...]:
+        conn = self._require_conn()
+        rows = conn.execute("SELECT address FROM functions ORDER BY address").fetchall()
+        return tuple(Address(int(str(row[0]))) for row in rows)
+
 
 def count_function_dwarf_overlap(
     staging_path: Path,
@@ -509,7 +514,6 @@ def finalize_extract_staging_db(
     final_path.parent.mkdir(parents=True, exist_ok=True)
     meta_rows: list[tuple[str, str]] = [
         ("completed", "true"),
-        ("decompiler", meta.decompiler.value),
         ("binary", meta.binary.value),
         ("arch", meta.arch.value),
         ("pointer_size", str(meta.pointer_size)),
@@ -757,10 +761,8 @@ def _row_to_dwarf_parameter(row: tuple[object, ...]) -> DwarfParameterRow:
     )
 
 
-def load_dwarf_function_signatures(
-    staging_path: Path,
-) -> tuple[tuple[DwarfFunctionRow, ...], tuple[DwarfParameterRow, ...]]:
-    """Pass 3 loader: stream concrete functions (`address IS NOT NULL`) and their parameters."""
+def load_dwarf_concrete_functions(staging_path: Path) -> tuple[DwarfFunctionRow, ...]:
+    """Stream concrete DWARF functions (`address IS NOT NULL AND is_declaration = 0`)."""
     with closing(sqlite3.connect(staging_path)) as conn:
         func_rows = conn.execute(
             "SELECT function_id, unit_id, address, byte_size, linkage_name, qualified_name, "
@@ -770,6 +772,15 @@ def load_dwarf_function_signatures(
             "WHERE address IS NOT NULL AND is_declaration = 0 "
             "ORDER BY address, function_id"
         ).fetchall()
+    return tuple(_row_to_dwarf_function(r) for r in func_rows)
+
+
+def load_dwarf_function_signatures(
+    staging_path: Path,
+) -> tuple[tuple[DwarfFunctionRow, ...], tuple[DwarfParameterRow, ...]]:
+    """Pass 3 loader: stream concrete functions (`address IS NOT NULL`) and their parameters."""
+    funcs = load_dwarf_concrete_functions(staging_path)
+    with closing(sqlite3.connect(staging_path)) as conn:
         param_rows = conn.execute(
             "SELECT p.function_id, p.ordinal, p.name, p.type_id, p.is_artificial, "
             "p.is_object_pointer, p.storage_kind, p.dwarf_reg, p.reg_name, p.stack_offset "
@@ -778,10 +789,7 @@ def load_dwarf_function_signatures(
             "WHERE f.address IS NOT NULL AND f.is_declaration = 0 "
             "ORDER BY p.function_id, p.ordinal"
         ).fetchall()
-    return (
-        tuple(_row_to_dwarf_function(r) for r in func_rows),
-        tuple(_row_to_dwarf_parameter(r) for r in param_rows),
-    )
+    return funcs, tuple(_row_to_dwarf_parameter(r) for r in param_rows)
 
 
 def _row_to_dwarf_variable(row: tuple[object, ...]) -> DwarfVariableRow:

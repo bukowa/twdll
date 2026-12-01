@@ -1,4 +1,4 @@
-"""Shared internal PyGhidra/JVM lifecycle, Java bridge, and pass telemetry helpers."""
+"""Shared PyGhidra/JVM runtime, project staging, Java bridge, and pass telemetry helpers."""
 
 from __future__ import annotations
 
@@ -10,15 +10,18 @@ import time
 from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
 from twdll.domain import (
+    Address,
     BinaryName,
     DwarfInjectionReport,
     DwarfPassName,
-    DwarfPassStats,
+    DwarfTypeRow,
     HostOS,
+    PassStats,
     ProgressCallback,
     ProgressEvent,
     ProgressKind,
@@ -31,6 +34,104 @@ _MAX_DETERMINATE_TOTAL = 100_000_000
 _GIB = 1024 * 1024 * 1024
 _LOW_RAM_THRESHOLD_BYTES = 16 * _GIB
 MAX_DECOMPILE_WORKERS = 8
+
+_PROGRAM_DWARF_TYPES: dict[int, tuple[dict[int, Any], dict[int, DwarfTypeRow]]] = {}
+
+
+def set_program_dwarf_types(
+    program: Any,
+    type_map: dict[int, Any],
+    type_rows: dict[int, DwarfTypeRow],
+) -> None:
+    """Bind materialized DWARF `type_map` and `type_rows` to `program` for downstream passes."""
+    _PROGRAM_DWARF_TYPES[id(program)] = (type_map, type_rows)
+
+
+def get_program_dwarf_types(program: Any) -> tuple[dict[int, Any], dict[int, DwarfTypeRow]]:
+    """Retrieve materialized DWARF `type_map` and `type_rows` bound to `program`."""
+    cached = _PROGRAM_DWARF_TYPES.get(id(program))
+    if cached is None:
+        msg = "DWARF type shells have not been materialized for this ProgramDB instance."
+        raise RuntimeError(msg)
+    return cached
+
+
+def clear_program_dwarf_types(program: Any) -> None:
+    """Release any cached DWARF type dictionaries bound to `program`."""
+    _PROGRAM_DWARF_TYPES.pop(id(program), None)
+
+
+def split_cpp_namespace(qualified_name: str) -> tuple[tuple[str, ...], str]:
+    """Split a C++ qualified name at top-level `::` into `(namespace_parts, leaf)`."""
+    parts: list[str] = []
+    angle = 0
+    paren = 0
+    start = 0
+    i = 0
+    n = len(qualified_name)
+    while i < n:
+        ch = qualified_name[i]
+        if ch == "<":
+            angle += 1
+        elif ch == ">" and angle > 0:
+            angle -= 1
+        elif ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == ":" and angle == 0 and paren == 0 and qualified_name[i : i + 2] == "::":
+            seg = qualified_name[start:i].replace("/", "_")
+            if seg:
+                parts.append(seg)
+            i += 2
+            start = i
+            continue
+        i += 1
+    leaf = qualified_name[start:].replace("/", "_") or "unnamed"
+    return tuple(parts), leaf
+
+
+def make_category_path(category_path_cls: Any, ns_parts: tuple[str, ...]) -> Any:
+    """Build a Ghidra `/dwarf/...` `CategoryPath` from namespace segments."""
+    safe = [p[:120] for p in ns_parts if p]
+    if not safe:
+        return category_path_cls("/dwarf")
+    return category_path_cls("/dwarf/" + "/".join(safe))
+
+
+def unwrap_type_row(tid: int | None, type_rows: dict[int, DwarfTypeRow]) -> DwarfTypeRow | None:
+    """Follow `typedef`/`const`/`volatile` wrappers up to 8 hops."""
+    cur = tid
+    for _ in range(8):
+        if cur is None or cur not in type_rows:
+            return None
+        t = type_rows[cur]
+        if t.kind in ("typedef", "const", "volatile"):
+            cur = t.target_type_id
+            continue
+        return t
+    return None
+
+
+def is_ptr_to_member_func(t: DwarfTypeRow, type_rows: dict[int, DwarfTypeRow]) -> bool:
+    """Return True if a `ptr_to_member` targets a subroutine (16-byte Itanium ABI)."""
+    if t.target_type_id is not None:
+        target = unwrap_type_row(t.target_type_id, type_rows)
+        if target is not None:
+            return target.kind == "subroutine"
+    return t.byte_size == 16
+
+
+def unwrap_type_size(tid: int | None, type_rows: dict[int, DwarfTypeRow]) -> int | None:
+    """Return ABI byte size after unwrapping `typedef`/`const`/`volatile`."""
+    t = unwrap_type_row(tid, type_rows)
+    if t is None:
+        return None
+    if t.kind in ("pointer", "reference", "rvalue_reference"):
+        return 8
+    if t.kind == "ptr_to_member":
+        return 16 if is_ptr_to_member_func(t, type_rows) else 8
+    return t.byte_size
 
 
 class _WindowsMemoryStatusEx(ctypes.Structure):
@@ -260,33 +361,34 @@ def make_task_monitor(
     except Exception:
         import pyghidra
 
-        return cast(Any, pyghidra).task_monitor()
+        return cast("Any", pyghidra).task_monitor()
 
 
 def jclass(name: str) -> Any:
     """Load a Java class by fully-qualified name via `jpype.JClass`."""
     import jpype
 
-    return cast(Any, jpype).JClass(name)
+    return cast("Any", jpype).JClass(name)
 
 
 def jarray(cls_name: str, items: Sequence[Any]) -> Any:
     """Construct a typed Java array from `items` via `jpype.JArray`."""
     import jpype
 
-    jp = cast(Any, jpype)
+    jp = cast("Any", jpype)
     return jp.JArray(jp.JClass(cls_name))(list(items))
 
 
 class StatsCollector:
-    """Mutable pass-local telemetry accumulator exporting frozen `DwarfPassStats`."""
+    """Mutable pass-local telemetry accumulator exporting frozen `PassStats`."""
 
-    def __init__(self, pass_name: DwarfPassName, max_samples: int = 10) -> None:
-        self._pass_name = pass_name
+    def __init__(self, pass_name: str, max_samples: int = 10) -> None:
+        self._pass_name = str(pass_name)
         self._max_samples = max_samples
         self._counts: Counter[str] = Counter()
         self._error_counts: Counter[str] = Counter()
         self._sample_errors: list[str] = []
+        self._started = time.monotonic()
 
     def inc(self, key: str, amount: int = 1) -> None:
         self._counts[key] += amount
@@ -296,20 +398,21 @@ class StatsCollector:
         if len(self._sample_errors) < self._max_samples:
             self._sample_errors.append(f"{context}: {type(exc).__name__}: {exc}")
 
-    def freeze(self) -> DwarfPassStats:
-        return DwarfPassStats(
+    def freeze(self) -> PassStats:
+        return PassStats(
             pass_name=self._pass_name,
             counts=tuple(sorted(self._counts.items())),
             error_counts=tuple(sorted(self._error_counts.items())),
             sample_errors=tuple(self._sample_errors),
+            duration_seconds=round(time.monotonic() - self._started, 3),
         )
 
 
 def build_injection_report(
-    pass1: DwarfPassStats,
-    pass2: DwarfPassStats,
-    pass3: DwarfPassStats,
-    pass4: DwarfPassStats,
+    pass1: PassStats,
+    pass2: PassStats,
+    pass3: PassStats,
+    pass4: PassStats,
 ) -> DwarfInjectionReport:
     """Aggregate Pass 1-4 telemetry into an immutable `DwarfInjectionReport`."""
     total_errors = sum(count for s in (pass1, pass2, pass3, pass4) for _, count in s.error_counts)
@@ -320,6 +423,28 @@ def build_injection_report(
         pass4=pass4,
         total_errors=total_errors,
     )
+
+
+def build_injection_report_from_passes(stats_seq: Sequence[PassStats]) -> DwarfInjectionReport:
+    """Build `DwarfInjectionReport` from a sequence of DWARF enrich `PassStats`."""
+    by_name = {s.pass_name: s for s in stats_seq}
+    p1 = by_name.get(DwarfPassName.PASS1_TYPES.value, PassStats(DwarfPassName.PASS1_TYPES))
+    p2 = by_name.get(DwarfPassName.PASS2_LAYOUTS.value, PassStats(DwarfPassName.PASS2_LAYOUTS))
+    p3 = by_name.get(
+        DwarfPassName.PASS3_SIGNATURES.value, PassStats(DwarfPassName.PASS3_SIGNATURES)
+    )
+    p4 = by_name.get(DwarfPassName.PASS4_LOCALS.value, PassStats(DwarfPassName.PASS4_LOCALS))
+    return build_injection_report(p1, p2, p3, p4)
+
+
+def collect_program_function_addresses(program: Any) -> tuple[Address, ...]:
+    """Return non-external memory function entry addresses from `program`."""
+    addrs: list[Address] = []
+    for fn in program.getFunctionManager().getFunctions(True):
+        entry = fn.getEntryPoint()
+        if bool(entry.isMemoryAddress()):
+            addrs.append(Address(int(entry.getOffset())))
+    return tuple(addrs)
 
 
 def require_ghidra_toolchain(ctx: WorkspaceContext) -> tuple[Path, Path]:
@@ -343,7 +468,7 @@ def start_ghidra(ctx: WorkspaceContext, *, redirect_stdout: bool = False) -> Pat
     os.environ["JAVA_HOME_OVERRIDE"] = str(java_home)
     import pyghidra
 
-    pyg = cast(Any, pyghidra)
+    pyg = cast("Any", pyghidra)
     started_fn = getattr(pyg, "started", None)
     already_started = bool(started_fn()) if callable(started_fn) else False
     if not already_started:
@@ -382,49 +507,41 @@ def ghidra_temp_dir(host_os: HostOS) -> Generator[Path]:
         yield Path(tmp_str)
 
 
-def _disable_dwarf_analyzer(program: Any) -> None:
-    """Disable redundant or broken ELF64 analyzers replaced by `twdll-dwarf`."""
-    tx_id = int(program.startTransaction("Configure ELF64 low-RAM DWARF-external analyzers"))
-    try:
-        options = program.getOptions("Analyzers")
-        options.setBoolean("DWARF", False)
-        options.setBoolean("GCC Exception Handlers", False)
-        options.setBoolean("Embedded Media", False)
-        options.setBoolean("Call Convention ID", False)
-        options.setBoolean("Demangler GNU.Apply Function Signatures", False)
-        options.setBoolean("Demangler GNU.Apply Function Calling Conventions", False)
-        options.setBoolean("Create Address Tables", False)
-        options.setBoolean("Stack", False)
-        options.setBoolean("Variadic Function Signature Override", False)
-        options.setBoolean("Non-Returning Functions - Discovered", False)
-    finally:
-        program.endTransaction(tx_id, True)
+@dataclass(frozen=True, slots=True)
+class AnalyzeSessionOptions:
+    loader_args: tuple[tuple[str, str], ...] = ()
+    configure_program: Callable[[Any], None] | None = None
+    passes: tuple[Callable[[Any], PassStats], ...] = ()
 
 
 def analyze_and_save_project(
     tmp_dir: Path,
     staged_path: Path,
-    stem: str,
+    project_name: str,
     monitor: Any,
-    *,
-    disable_dwarf: bool = False,
-) -> None:
-    """Create, load, analyze, and save a Ghidra project inside `tmp_dir`."""
+    options: AnalyzeSessionOptions | None = None,
+) -> tuple[PassStats, ...]:
+    """Create, load, configure, analyze, run passes, and save a Ghidra project inside `tmp_dir`."""
     import pyghidra
 
-    pyg = cast(Any, pyghidra)
-    with pyg.open_project(tmp_dir, stem, create=True) as project:
+    opts = options or AnalyzeSessionOptions()
+    pyg = cast("Any", pyghidra)
+    pass_stats: list[PassStats] = []
+    with pyg.open_project(tmp_dir, project_name, create=True) as project:
         loader = pyg.program_loader().project(project).source(str(staged_path))
-        if disable_dwarf:
-            loader = loader.addLoaderArg("-loader-includeOtherBlocks", "false")
+        for arg_name, arg_value in opts.loader_args:
+            loader = loader.addLoaderArg(arg_name, arg_value)
         with loader.load() as load_results:
             load_results.save(monitor)
         with pyg.program_context(project, f"/{staged_path.name}") as program:
-            if disable_dwarf:
-                _disable_dwarf_analyzer(program)
+            if opts.configure_program is not None:
+                opts.configure_program(program)
             pyg.analyze(program, monitor=monitor)
+            for pass_fn in opts.passes:
+                pass_stats.append(pass_fn(program))
             monitor.setMessage("Saving project...")
             program.save("twdll initial analysis", monitor)
+    return tuple(pass_stats)
 
 
 @contextmanager
@@ -437,7 +554,7 @@ def open_ghidra_program_copy(
     """Copy a `.gpr`/`.rep` project into `ghidra_temp_dir` and yield its open `ProgramDB`."""
     import pyghidra
 
-    pyg = cast(Any, pyghidra)
+    pyg = cast("Any", pyghidra)
     with ghidra_temp_dir(host_os) as tmp_dir:
         shutil.copy2(gpr_path, tmp_dir / gpr_path.name)
         shutil.copytree(rep_dir, tmp_dir / rep_dir.name)
@@ -445,4 +562,7 @@ def open_ghidra_program_copy(
             pyg.open_project(tmp_dir, gpr_path.stem, create=False) as project,
             pyg.program_context(project, f"/{program_name}") as program,
         ):
-            yield program
+            try:
+                yield program
+            finally:
+                clear_program_dwarf_types(program)

@@ -42,30 +42,23 @@ from twdll.domain import (
     BinarySpec,
     BinaryStatus,
     CleanTarget,
-    Decompiler,
     HostOS,
     ProgressCallback,
     ProgressEvent,
     ProgressKind,
     StepSummary,
     ToolchainStatus,
-    ToolName,
     WorkspaceContext,
-    active_binaries,
     noop_progress,
     normalize_targets,
-    resolve_toolchain,
     verify_binary_header,
 )
 from twdll.extract import extract
 from twdll.init import (
-    candidate_steam_roots,
     clean,
-    discover_steamapps_dirs,
-    find_binary_in_steam,
+    discover_steam_binaries,
     init,
     open_depot_console,
-    resolve_binary,
     status,
 )
 
@@ -92,10 +85,6 @@ def _get_context(cli_ctx: typer.Context) -> WorkspaceContext:
 @app.callback()
 def main_callback(
     cli_ctx: typer.Context,
-    decompiler: Annotated[
-        Decompiler | None,
-        typer.Option("--decompiler", help="Override active decompiler ('ghidra' or 'ida')."),
-    ] = None,
     ghidra_dir: Annotated[
         Path | None,
         typer.Option("--ghidra-dir", help="Override Ghidra installation directory."),
@@ -104,10 +93,6 @@ def main_callback(
         Path | None,
         typer.Option("--java-home", help="Override JDK installation directory (JAVA_HOME)."),
     ] = None,
-    ida_dir: Annotated[
-        Path | None,
-        typer.Option("--ida-dir", help="Override IDA 9.5 installation directory."),
-    ] = None,
 ) -> None:
     """Build WorkspaceContext from twdll.toml and root CLI overrides."""
     ctx = WorkspaceContext.from_root(_resolve_root())
@@ -115,24 +100,14 @@ def main_callback(
         ctx.config.toolchain,
         ghidra_dir=ghidra_dir if ghidra_dir is not None else ctx.config.toolchain.ghidra_dir,
         java_home=java_home if java_home is not None else ctx.config.toolchain.java_home,
-        ida_dir=ida_dir if ida_dir is not None else ctx.config.toolchain.ida_dir,
     )
-    config = replace(
-        ctx.config,
-        decompiler=decompiler if decompiler is not None else ctx.config.decompiler,
-        toolchain=toolchain,
-    )
-    cli_ctx.obj = replace(ctx, config=config)
+    cli_ctx.obj = replace(ctx, config=replace(ctx.config, toolchain=toolchain))
 
     overrides: list[str] = []
-    if decompiler is not None:
-        overrides.extend(["--decompiler", decompiler.value])
     if ghidra_dir is not None:
         overrides.extend(["--ghidra-dir", str(ghidra_dir)])
     if java_home is not None:
         overrides.extend(["--java-home", str(java_home)])
-    if ida_dir is not None:
-        overrides.extend(["--ida-dir", str(ida_dir)])
     cli_ctx.meta["twdll_cli_overrides"] = tuple(overrides)
 
 
@@ -230,7 +205,7 @@ def _binary_state_badge(binary: BinaryStatus) -> str:
 def _print_toolchain(toolchain: ToolchainStatus) -> None:
     badge = "[bold green]READY[/]" if toolchain.ready else "[bold red]MISSING[/]"
     table = Table(
-        title=f"Toolchain ({toolchain.decompiler.value}): {badge}",
+        title=f"Toolchain: {badge}",
         title_justify="left",
         show_header=True,
         header_style="bold cyan",
@@ -325,59 +300,30 @@ def parse_target_selection(
         return None
 
 
-def _prompt_decompiler(ctx: WorkspaceContext) -> WorkspaceContext:
-    chosen_raw = Prompt.ask(
-        "[bold]Decompiler[/]",
-        choices=[d.value for d in Decompiler],
-        default=ctx.decompiler.value,
-        console=_console,
-    )
-    decompiler = Decompiler(chosen_raw)
-    updated_ctx = replace(ctx, config=replace(ctx.config, decompiler=decompiler))
-    ida_ready = any(
-        t.name is ToolName.IDA and t.ready for t in resolve_toolchain(updated_ctx).tools
-    )
-    if decompiler is not Decompiler.IDA or ida_ready:
-        return updated_ctx
-    ida_raw = Prompt.ask(
-        "[yellow]IDA 9.5 directory not auto-detected. Enter path (Enter to skip)[/]",
-        default=str(updated_ctx.config.toolchain.ida_dir or ""),
-        console=_console,
-    ).strip()
-    if not ida_raw:
-        return updated_ctx
-    toolchain = replace(updated_ctx.config.toolchain, ida_dir=Path(ida_raw))
-    return replace(updated_ctx, config=replace(updated_ctx.config, toolchain=toolchain))
-
-
 def _default_wizard_targets(
     ctx: WorkspaceContext,
-    steamapps_dirs: Sequence[Path],
+    steam_binaries: dict[BinaryName, Path],
 ) -> tuple[BinaryName, ...]:
     if ctx.paths.config_file.is_file():
         return ctx.config.targets
-    found = tuple(
-        name
-        for name in SELECTABLE_TARGETS
-        if find_binary_in_steam(BINARY_SPECS[name], steamapps_dirs) is not None
-    )
+    found = tuple(name for name in SELECTABLE_TARGETS if name in steam_binaries)
     return found if found else SELECTABLE_TARGETS
 
 
 def _prompt_targets(
     ctx: WorkspaceContext,
-    steamapps_dirs: Sequence[Path],
+    steam_binaries: dict[BinaryName, Path],
 ) -> tuple[BinaryName, ...]:
     ref_names = ", ".join(name.value for name in REFERENCE_BINARIES)
     _console.print(f"[dim]Reference binary (always included):[/] [green]{ref_names}[/]")
     _console.print("[bold]Select 32-bit target(s) to reverse-engineer:[/]")
     for idx, name in enumerate(SELECTABLE_TARGETS, start=1):
         spec = BINARY_SPECS[name]
-        found = find_binary_in_steam(spec, steamapps_dirs) is not None
+        found = name in steam_binaries
         tag = "[green](found in Steam)[/]" if found else "[dim](not found in Steam)[/]"
         _console.print(f"  [cyan]{idx}[/]. {name.value} ({spec.default_install_dir}) {tag}")
 
-    defaults = _default_wizard_targets(ctx, steamapps_dirs)
+    defaults = _default_wizard_targets(ctx, steam_binaries)
     default_indices = ",".join(str(SELECTABLE_TARGETS.index(t) + 1) for t in defaults)
     while True:
         raw = Prompt.ask(
@@ -396,8 +342,7 @@ def _poll_stable_depot_binary(
     host_os: HostOS,
     prev_size: int | None,
 ) -> tuple[Path | None, int | None]:
-    steamapps_dirs = discover_steamapps_dirs(candidate_steam_roots(host_os), host_os=host_os)
-    found = find_binary_in_steam(spec, steamapps_dirs)
+    found = discover_steam_binaries(host_os).get(spec.name)
     if found is None:
         return None, None
     try:
@@ -418,8 +363,7 @@ def _handle_depot_user_input(
     if cleaned.lower() == "skip":
         return True, None
     if not cleaned:
-        steamapps_dirs = discover_steamapps_dirs(candidate_steam_roots(host_os), host_os=host_os)
-        if find_binary_in_steam(spec, steamapps_dirs) is not None:
+        if spec.name in discover_steam_binaries(host_os):
             return True, None
         _console.print("[yellow]Not found in Steam depot yet—still watching...[/]")
         return False, None
@@ -504,31 +448,17 @@ def _watch_steam_depot(
         return None
 
 
-def _find_missing_active_specs(
-    ctx: WorkspaceContext,
-    binaries: dict[BinaryName, Path | None],
-    steamapps_dirs: Sequence[Path],
-) -> list[BinarySpec]:
-    missing: list[BinarySpec] = []
-    for name in active_binaries(ctx.config):
-        spec = BINARY_SPECS[name]
-        current = resolve_binary(
-            spec,
-            binaries.get(name),
-            ctx.paths.staged_binary_path(name),
-            steamapps_dirs,
-        )
-        if not current.staged and current.discovered_path is None:
-            missing.append(spec)
-    return missing
+def _find_missing_active_specs(ctx: WorkspaceContext) -> list[BinarySpec]:
+    return [
+        BINARY_SPECS[item.name]
+        for item in status(ctx).binaries
+        if not item.staged and item.discovered_path is None
+    ]
 
 
-def _resolve_missing_binaries(
-    ctx: WorkspaceContext,
-    steamapps_dirs: Sequence[Path],
-) -> dict[BinaryName, Path | None]:
+def _resolve_missing_binaries(ctx: WorkspaceContext) -> dict[BinaryName, Path | None]:
     updated = dict(ctx.config.binaries)
-    missing = _find_missing_active_specs(ctx, updated, steamapps_dirs)
+    missing = _find_missing_active_specs(ctx)
     input_queue: queue.Queue[str] | None = None
     for spec in missing:
         if spec.depot_command is None:
@@ -552,16 +482,12 @@ def _resolve_missing_binaries(
 
 def _run_init_wizard(ctx: WorkspaceContext, *, skip_binaries: bool) -> WorkspaceContext:
     _console.print(Panel.fit("[bold cyan]twdll init[/] — Workspace Setup", border_style="cyan"))
-    steamapps_dirs = discover_steamapps_dirs(
-        candidate_steam_roots(ctx.host_os),
-        host_os=ctx.host_os,
-    )
-    updated_ctx = _prompt_decompiler(ctx)
-    targets = _prompt_targets(updated_ctx, steamapps_dirs)
-    updated_ctx = replace(updated_ctx, config=replace(updated_ctx.config, targets=targets))
+    steam_binaries = discover_steam_binaries(ctx.host_os)
+    targets = _prompt_targets(ctx, steam_binaries)
+    updated_ctx = replace(ctx, config=replace(ctx.config, targets=targets))
     if skip_binaries:
         return updated_ctx
-    binaries = _resolve_missing_binaries(updated_ctx, steamapps_dirs)
+    binaries = _resolve_missing_binaries(updated_ctx)
     return replace(updated_ctx, config=replace(updated_ctx.config, binaries=binaries))
 
 
@@ -600,10 +526,7 @@ def init_command(
         return
 
     action = "Created" if result.config_created else "Updated"
-    _console.print(
-        f"[bold green]{action} config:[/] {result.config_file} "
-        f"[dim](decompiler={result.decompiler.value})[/]"
-    )
+    _console.print(f"[bold green]{action} config:[/] {result.config_file}")
     _print_binaries(result.binaries)
     _print_toolchain(result.toolchain)
 
@@ -627,8 +550,7 @@ def status_command(
         Panel(
             f"[bold]Workspace:[/] {result.root}\n"
             f"[bold]Config:[/]    {result.config_file} ({cfg_state})\n"
-            f"[bold]Host OS:[/]   {result.host_os.value}  |  "
-            f"[bold]Decompiler:[/] {result.decompiler.value}",
+            f"[bold]Host OS:[/]   {result.host_os.value}",
             title="[bold cyan]twdll status[/]",
             border_style="cyan",
         )

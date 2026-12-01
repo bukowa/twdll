@@ -27,7 +27,6 @@ from twdll.domain import (
     BinaryName,
     BinarySource,
     CleanTarget,
-    Decompiler,
     HostOS,
     ProgressCallback,
     ProgressEvent,
@@ -44,19 +43,7 @@ from twdll.domain import (
     resolve_toolchain,
     verify_binary_header,
 )
-from twdll.init import (
-    candidate_steam_roots,
-    clean,
-    copy_to_clipboard,
-    discover_steamapps_dirs,
-    ensure_dwarf_exporter_built,
-    init,
-    open_steam_console,
-    provision_toolchain,
-    resolve_all_binaries,
-    save_config,
-    status,
-)
+from twdll.init import clean, init, status
 
 runner = CliRunner()
 
@@ -135,12 +122,12 @@ def test_steam_discovery_and_staging_across_os(tmp_path: Path, host_os: HostOS) 
     _populate_fake_steam_libraries(steam_root, tmp_path / "steam_lib_2")
 
     extra = (steam_root,) if host_os is HostOS.WINDOWS else None
-    roots = candidate_steam_roots(host_os, home_dir=home_dir, extra_roots=extra)
-    steamapps_dirs = discover_steamapps_dirs(roots)
+    roots = init_mod.candidate_steam_roots(host_os, home_dir=home_dir, extra_roots=extra)
+    steamapps_dirs = init_mod.discover_steamapps_dirs(roots)
 
     ctx = replace(WorkspaceContext.from_root(workspace_root), host_os=host_os)
     paths = ctx.paths
-    binaries = resolve_all_binaries(ctx, steamapps_dirs, stage=True)
+    binaries = init_mod.resolve_all_binaries(ctx, steamapps_dirs, stage=True)
     by_name = {b.name: b for b in binaries}
 
     for found in (
@@ -249,7 +236,7 @@ def test_toolchain_provisioning_and_resolution_without_path(
 ) -> None:
     ghidra_ctx = replace(
         WorkspaceContext.from_root(tmp_path / "workspace"),
-        config=WorkspaceConfig(decompiler=Decompiler.GHIDRA),
+        config=WorkspaceConfig(),
         host_os=host_os,
     )
     events: list[ProgressEvent] = []
@@ -266,7 +253,7 @@ def test_toolchain_provisioning_and_resolution_without_path(
         )
         _write_fake_tool_archive(url, destination, host_os, tmp_path)
 
-    ghidra_status = provision_toolchain(
+    ghidra_status = init_mod.provision_toolchain(
         ctx=ghidra_ctx,
         downloader=downloader,
         on_progress=events.append,
@@ -286,35 +273,14 @@ def test_toolchain_provisioning_and_resolution_without_path(
         assert (rust_root / "bin" / "gcc.exe").is_file()
     _assert_provisioned_c_toolchain(ghidra_ctx.paths.tools_dir, host_os)
 
-    ida_default_dir = tmp_path / "ida95"
-    ida_default_dir.mkdir()
-    ida_bin = "idat64.exe" if host_os is HostOS.WINDOWS else "idat64"
-    (ida_default_dir / ida_bin).write_text("fake ida", encoding="utf-8")
-
-    ida_ctx = replace(
-        ghidra_ctx,
-        config=WorkspaceConfig(decompiler=Decompiler.IDA, toolchain=ToolchainConfig()),
-    )
-    ida_status = resolve_toolchain(
-        ctx=ida_ctx,
-        ida_dirs=(ida_default_dir,),
-    )
-    assert ida_status.ready is True
-    assert ida_status.tools[0].source is ToolSource.DEFAULT_DIR
-    assert ida_status.tools[0].path == ida_default_dir
-
-    ws_status = status(
-        ghidra_ctx,
-        steam_roots=(),
-        ida_dirs=(ida_default_dir,),
-    )
+    ws_status = status(ghidra_ctx, steam_roots=())
     assert ws_status.host_os is host_os
 
 
 def test_step_directory_clean_mapping(tmp_path: Path) -> None:
     ctx = WorkspaceContext.from_root(tmp_path)
     paths = ctx.paths
-    save_config(ctx)
+    init_mod.save_config(ctx)
 
     (paths.uv_dir / "bin").mkdir(parents=True)
     for step in StepName:
@@ -346,19 +312,19 @@ def test_workspace_context_from_root_and_cli_overrides(
     monkeypatch.setattr(init_mod, "candidate_steam_roots", fake_steam_roots)
     ctx = WorkspaceContext.from_root(tmp_path)
     assert ctx.root == tmp_path
-    assert ctx.decompiler is Decompiler.GHIDRA
 
-    ida_ctx = replace(ctx, config=replace(ctx.config, decompiler=Decompiler.IDA))
-    assert ida_ctx.decompiler is Decompiler.IDA
-
+    custom_ghidra = tmp_path / "custom_ghidra"
     monkeypatch.chdir(tmp_path)
     override_out = runner.invoke(
         app,
-        ["--decompiler", Decompiler.IDA.value, "status", "--json"],
+        ["--ghidra-dir", str(custom_ghidra), "status", "--json"],
     )
     assert override_out.exit_code == 0
     payload = cast("dict[str, object]", json.loads(override_out.stdout))
-    assert payload["decompiler"] == Decompiler.IDA.value
+    toolchain = cast("dict[str, object]", payload["toolchain"])
+    tools = cast("list[dict[str, object]]", toolchain["tools"])
+    assert tools[0]["path"] == str(custom_ghidra)
+    assert tools[0]["source"] == ToolSource.TOML.value
 
 
 def test_cli_init_status_clean_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -379,8 +345,7 @@ def test_cli_init_status_clean_json(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert init_out.exit_code == 0
     init_payload = cast("dict[str, object]", json.loads(init_out.stdout))
     assert init_payload["config_created"] is True
-    assert init_payload["decompiler"] == Decompiler.GHIDRA.value
-    assert WorkspaceContext.from_root(tmp_path).decompiler is Decompiler.GHIDRA
+    assert "decompiler" not in init_payload
 
     status_out = runner.invoke(
         app,
@@ -389,6 +354,7 @@ def test_cli_init_status_clean_json(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert status_out.exit_code == 0
     status_payload = cast("dict[str, object]", json.loads(status_out.stdout))
     assert status_payload["config_exists"] is True
+    assert "decompiler" not in status_payload
 
     clean_out = runner.invoke(
         app,
@@ -400,7 +366,6 @@ def test_cli_init_status_clean_json(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     removed = cast("list[str]", clean_payload["removed_directories"])
     assert len(removed) == 1
     nonexistent_db = WorkspaceContext.from_root(tmp_path).paths.extract_db_path(
-        Decompiler.GHIDRA,
         BinaryName.ATTILA_LINUX_64,
     )
     assert list_sqlite_tables(nonexistent_db) == ()
@@ -483,7 +448,7 @@ def test_open_steam_console_linux_uses_systemd_run(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(shutil, "which", fake_which)
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    assert open_steam_console(HostOS.LINUX) is True
+    assert init_mod.open_steam_console(HostOS.LINUX) is True
     assert ran == [
         (
             "/usr/bin/systemd-run",
@@ -506,7 +471,7 @@ def test_open_steam_console_windows_uses_startfile(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(os, "startfile", fake_startfile, raising=False)
 
-    assert open_steam_console(HostOS.WINDOWS) is True
+    assert init_mod.open_steam_console(HostOS.WINDOWS) is True
     assert started == [STEAM_CONSOLE_URL]
 
 
@@ -541,7 +506,10 @@ def test_copy_to_clipboard_across_os(
     monkeypatch.setattr(shutil, "which", fake_which)
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    assert copy_to_clipboard("download_depot 325610 325624 3804137149572368482", host_os) is True
+    assert (
+        init_mod.copy_to_clipboard("download_depot 325610 325624 3804137149572368482", host_os)
+        is True
+    )
     assert calls == [
         (
             expected_cmd,
@@ -557,7 +525,7 @@ def test_targets_config_roundtrip_and_active_binaries(tmp_path: Path) -> None:
         WorkspaceContext.from_root(tmp_path),
         config=WorkspaceConfig(targets=(BinaryName.ROME2_WINDOWS_32,)),
     )
-    save_config(ctx)
+    init_mod.save_config(ctx)
 
     reloaded = WorkspaceContext.from_root(tmp_path)
     assert reloaded.config.targets == (BinaryName.ROME2_WINDOWS_32,)
@@ -565,7 +533,7 @@ def test_targets_config_roundtrip_and_active_binaries(tmp_path: Path) -> None:
         BinaryName.ATTILA_LINUX_64,
         BinaryName.ROME2_WINDOWS_32,
     )
-    resolved = resolve_all_binaries(reloaded, (), stage=False)
+    resolved = init_mod.resolve_all_binaries(reloaded, (), stage=False)
     assert tuple(b.name for b in resolved) == (
         BinaryName.ATTILA_LINUX_64,
         BinaryName.ROME2_WINDOWS_32,
@@ -588,14 +556,14 @@ def test_linux_steamrt64_depot_auto_discovery(tmp_path: Path) -> None:
     )
     make_fake_elf64(depot_bin)
 
-    steamapps_dirs = discover_steamapps_dirs((steam_root,), host_os=HostOS.LINUX)
+    steamapps_dirs = init_mod.discover_steamapps_dirs((steam_root,), host_os=HostOS.LINUX)
     ctx = replace(
         WorkspaceContext.from_root(tmp_path / "ws"),
         config=WorkspaceConfig(targets=(BinaryName.ROME2_WINDOWS_32,)),
         host_os=HostOS.LINUX,
     )
     ctx.root.mkdir()
-    resolved = resolve_all_binaries(ctx, steamapps_dirs, stage=True)
+    resolved = init_mod.resolve_all_binaries(ctx, steamapps_dirs, stage=True)
     by_name = {b.name: b for b in resolved}
     assert by_name[BinaryName.ATTILA_LINUX_64].staged is True
     assert by_name[BinaryName.ATTILA_LINUX_64].source is BinarySource.STEAM
@@ -701,14 +669,14 @@ def test_rust_dir_toml_roundtrip_and_skip_paths(tmp_path: Path, host_os: HostOS)
         config=WorkspaceConfig(toolchain=ToolchainConfig(rust_dir=rust_dir)),
         host_os=host_os,
     )
-    save_config(ctx)
+    init_mod.save_config(ctx)
     reloaded = replace(WorkspaceContext.from_root(ws_root), host_os=host_os)
     assert reloaded.config.toolchain.rust_dir == rust_dir
     tc = resolve_toolchain(reloaded)
     rust_loc = next(t for t in tc.tools if t.name is ToolName.RUST)
     assert rust_loc.ready is True
     assert rust_loc.source is ToolSource.TOML
-    assert ensure_dwarf_exporter_built(reloaded, tc) is None
+    assert init_mod.ensure_dwarf_exporter_built(reloaded, tc) is None
 
     src_dir = ws_root / "tools" / "twdll-dwarf"
     src_dir.mkdir(parents=True)
@@ -717,7 +685,7 @@ def test_rust_dir_toml_roundtrip_and_skip_paths(tmp_path: Path, host_os: HostOS)
         reloaded,
         config=WorkspaceConfig(toolchain=ToolchainConfig(rust_dir=tmp_path / "missing_rust")),
     )
-    assert ensure_dwarf_exporter_built(bad_ctx, resolve_toolchain(bad_ctx)) is None
+    assert init_mod.ensure_dwarf_exporter_built(bad_ctx, resolve_toolchain(bad_ctx)) is None
 
 
 def _setup_fake_dwarf_source(root: Path) -> tuple[Path, Path]:
@@ -798,7 +766,7 @@ def test_dwarf_exporter_build_and_stale_rebuild(
 
     monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "external_target"))
     monkeypatch.setattr(subprocess, "run", fake_run)
-    staged = ensure_dwarf_exporter_built(ctx, tc)
+    staged = init_mod.ensure_dwarf_exporter_built(ctx, tc)
     assert staged is not None
     assert staged.is_file()
     assert len(calls) == 1
@@ -806,12 +774,12 @@ def test_dwarf_exporter_build_and_stale_rebuild(
     assert cmd[0] == str(rust_dir / "bin" / cargo_exe)
     _assert_cargo_env(env, rust_dir, ctx.paths.tools_dir, host_os)
 
-    assert ensure_dwarf_exporter_built(ctx, tc) == staged
+    assert init_mod.ensure_dwarf_exporter_built(ctx, tc) == staged
     assert len(calls) == 1
 
     newer_ns = staged.stat().st_mtime_ns + 5_000_000_000
     os.utime(main_rs, ns=(newer_ns, newer_ns))
-    assert ensure_dwarf_exporter_built(ctx, tc) == staged
+    assert init_mod.ensure_dwarf_exporter_built(ctx, tc) == staged
     assert len(calls) == 2
 
 
@@ -839,43 +807,33 @@ def test_dwarf_exporter_build_error_and_timeout(
 
     monkeypatch.setattr(subprocess, "run", fail_run)
     with pytest.raises(RuntimeError, match="exit 101"):
-        ensure_dwarf_exporter_built(ctx, tc)
+        init_mod.ensure_dwarf_exporter_built(ctx, tc)
 
     def timeout_run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(cmd=["cargo"], timeout=600)
 
     monkeypatch.setattr(subprocess, "run", timeout_run)
     with pytest.raises(RuntimeError, match="timed out"):
-        ensure_dwarf_exporter_built(ctx, tc)
+        init_mod.ensure_dwarf_exporter_built(ctx, tc)
 
 
-def test_provision_toolchain_ida_provisions_rust_only_when_unconfigured(tmp_path: Path) -> None:
+def test_provision_toolchain_respects_toml_overrides(tmp_path: Path) -> None:
     downloaded: list[str] = []
 
     def downloader(url: str, destination: Path, _on_progress: ProgressCallback) -> None:
         downloaded.append(url)
         _write_fake_tool_archive(url, destination, HostOS.LINUX, tmp_path)
 
-    ida_ctx = replace(
-        WorkspaceContext.from_root(tmp_path / "ws_ida"),
-        config=WorkspaceConfig(decompiler=Decompiler.IDA),
-        host_os=HostOS.LINUX,
-    )
-    res = provision_toolchain(ida_ctx, downloader=downloader)
-    assert len(downloaded) == 2
-    assert any("rust" in url.lower() for url in downloaded)
-    assert any("zig" in url.lower() for url in downloaded)
-    rust_loc = next(t for t in res.tools if t.name is ToolName.RUST)
-    assert rust_loc.ready is True
-
-    downloaded.clear()
     override_ctx = replace(
         WorkspaceContext.from_root(tmp_path / "ws_override"),
         config=WorkspaceConfig(
-            decompiler=Decompiler.IDA,
-            toolchain=ToolchainConfig(rust_dir=tmp_path / "nonexistent_rust"),
+            toolchain=ToolchainConfig(
+                ghidra_dir=tmp_path / "nonexistent_ghidra",
+                java_home=tmp_path / "nonexistent_jdk",
+                rust_dir=tmp_path / "nonexistent_rust",
+            ),
         ),
         host_os=HostOS.LINUX,
     )
-    provision_toolchain(override_ctx, downloader=downloader)
+    init_mod.provision_toolchain(override_ctx, downloader=downloader)
     assert downloaded == []

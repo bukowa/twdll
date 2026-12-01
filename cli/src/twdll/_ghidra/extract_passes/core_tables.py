@@ -1,26 +1,50 @@
-"""Streaming Ghidra structural fact extractors (sections, functions, symbols, strings, xrefs)."""
+"""Extract pass slot: structural tables (sections, functions, symbols, strings, xrefs)."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any
 
+from twdll._ghidra import runtime
+from twdll.database import ExtractStagingWriter
 from twdll.domain import (
     Address,
+    ExtractPassName,
     FunctionRow,
+    PassStats,
+    ProgressCallback,
+    ProgressEvent,
+    ProgressKind,
     SectionRow,
     StringEncoding,
     StringRow,
     SymbolKind,
     SymbolRow,
+    WorkspaceContext,
     XrefKind,
     XrefRow,
+    noop_progress,
 )
+
+_BATCH_SIZE = 500
 
 _SYMBOL_KIND_MAP: dict[str, SymbolKind] = {
     "FUNCTION": SymbolKind.FUNCTION,
     "LABEL": SymbolKind.LABEL,
 }
+
+
+def _emit_detail(on_progress: ProgressCallback, label: str) -> None:
+    on_progress(
+        ProgressEvent(
+            kind=ProgressKind.STEP,
+            task_key="extract_detail",
+            label=label,
+            completed=0,
+            total=None,
+        )
+    )
 
 
 def _format_namespace(ns: Any) -> str:
@@ -217,3 +241,74 @@ def iter_xrefs(program: Any) -> Iterator[XrefRow]:
                 ref_type=_classify_ref_type(ref_type),
                 from_function_address=from_fn_addr,
             )
+
+
+def _write_batches[T](
+    rows: Iterable[T],
+    insert_fn: Callable[[Sequence[T]], None],
+    *,
+    label_prefix: str | None = None,
+    on_progress: ProgressCallback | None = None,
+) -> int:
+    batch: list[T] = []
+    total = 0
+    last_emit = 0.0
+    for row in rows:
+        batch.append(row)
+        if len(batch) >= _BATCH_SIZE:
+            insert_fn(batch)
+            total += len(batch)
+            batch.clear()
+            now = time.monotonic()
+            if label_prefix and on_progress is not None and (now - last_emit) >= 0.25:
+                last_emit = now
+                _emit_detail(on_progress, f"{label_prefix} ({total:,})")
+    if batch:
+        insert_fn(batch)
+        total += len(batch)
+    return total
+
+
+def run_core_tables(
+    program: Any,
+    writer: ExtractStagingWriter,
+    ctx: WorkspaceContext,
+    *,
+    prefix: str = "",
+    on_progress: ProgressCallback = noop_progress,
+) -> PassStats:
+    """Extract sections, functions, symbols, strings, and xrefs from `program` into `writer`."""
+    _ = ctx
+    stats = runtime.StatsCollector(ExtractPassName.CORE_TABLES)
+    tag = f"{prefix}: " if prefix else ""
+    _emit_detail(on_progress, f"{tag}extracting sections & functions...")
+    stats.inc("sections", _write_batches(iter_sections(program), writer.insert_sections_batch))
+    stats.inc("functions", _write_batches(iter_functions(program), writer.insert_functions_batch))
+    stats.inc(
+        "symbols",
+        _write_batches(
+            iter_symbols(program),
+            writer.insert_symbols_batch,
+            label_prefix=f"{tag}extracting symbols",
+            on_progress=on_progress,
+        ),
+    )
+    stats.inc(
+        "strings",
+        _write_batches(
+            iter_strings(program),
+            writer.insert_strings_batch,
+            label_prefix=f"{tag}extracting strings",
+            on_progress=on_progress,
+        ),
+    )
+    stats.inc(
+        "xrefs",
+        _write_batches(
+            iter_xrefs(program),
+            writer.insert_xrefs_batch,
+            label_prefix=f"{tag}extracting xrefs",
+            on_progress=on_progress,
+        ),
+    )
+    return stats.freeze()

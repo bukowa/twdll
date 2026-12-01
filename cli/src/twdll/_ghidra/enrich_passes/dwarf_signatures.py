@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from twdll._ghidra import lifecycle
-from twdll._ghidra.dwarf_types import unwrap_type_row
+from twdll import database
+from twdll._ghidra import runtime
 from twdll.domain import (
     DwarfFunctionRow,
     DwarfParameterRow,
     DwarfPassName,
-    DwarfPassStats,
     DwarfTypeRow,
+    PassStats,
 )
 
 INT_FALLBACK_REGS = ("RDI", "RSI", "RDX", "RCX", "R8", "R9")
@@ -113,7 +114,7 @@ def _is_noreturn_name(name: str) -> bool:
 
 
 def _strip_library_prefix(gf: Any) -> str:
-    symbol_type_lib = lifecycle.jclass("ghidra.program.model.symbol.SymbolType").LIBRARY
+    symbol_type_lib = runtime.jclass("ghidra.program.model.symbol.SymbolType").LIBRARY
     parts: list[str] = []
     ns = gf.getParentNamespace()
     while ns is not None:
@@ -146,14 +147,14 @@ def _matches_noreturn_func(gf: Any) -> bool:
     return any(_is_noreturn_name(cand) for cand in candidates)
 
 
-def _apply_external_noreturn(fm: Any, stats: lifecycle.StatsCollector) -> None:
+def _apply_external_noreturn(fm: Any, stats: runtime.StatsCollector) -> None:
     for ef in fm.getExternalFunctions():
         if _matches_noreturn_func(ef) and not ef.hasNoReturn():
             ef.setNoReturn(True)
             stats.inc("static_noreturn_ext_set")
 
 
-def _apply_thunk_noreturn(gf: Any, stats: lifecycle.StatsCollector) -> None:
+def _apply_thunk_noreturn(gf: Any, stats: runtime.StatsCollector) -> None:
     target = gf.getThunkedFunction(True)
     if target is None or not (_matches_noreturn_func(target) or target.hasNoReturn()):
         return
@@ -165,7 +166,7 @@ def _apply_thunk_noreturn(gf: Any, stats: lifecycle.StatsCollector) -> None:
         stats.inc("static_noreturn_thunk_set")
 
 
-def _apply_static_noreturn(program: Any, stats: lifecycle.StatsCollector) -> None:
+def _apply_static_noreturn(program: Any, stats: runtime.StatsCollector) -> None:
     fm = program.getFunctionManager()
     listing = program.getListing()
     _apply_external_noreturn(fm, stats)
@@ -184,11 +185,11 @@ def _apply_static_noreturn(program: Any, stats: lifecycle.StatsCollector) -> Non
 
 
 def _build_one_reg_storage(program: Any, reg_name: str, total_len: int) -> Any:
-    varnode_cls = lifecycle.jclass("ghidra.program.model.pcode.Varnode")
-    var_storage_cls = lifecycle.jclass("ghidra.program.model.listing.VariableStorage")
+    varnode_cls = runtime.jclass("ghidra.program.model.pcode.Varnode")
+    var_storage_cls = runtime.jclass("ghidra.program.model.listing.VariableStorage")
     reg = program.getRegister(reg_name)
     vn = varnode_cls(reg.getAddress(), total_len)
-    return var_storage_cls(program, lifecycle.jarray("ghidra.program.model.pcode.Varnode", [vn]))
+    return var_storage_cls(program, runtime.jarray("ghidra.program.model.pcode.Varnode", [vn]))
 
 
 def _build_two_reg_storage(
@@ -197,20 +198,20 @@ def _build_two_reg_storage(
     hi_reg_name: str,
     total_len: int,
 ) -> Any:
-    varnode_cls = lifecycle.jclass("ghidra.program.model.pcode.Varnode")
-    var_storage_cls = lifecycle.jclass("ghidra.program.model.listing.VariableStorage")
+    varnode_cls = runtime.jclass("ghidra.program.model.pcode.Varnode")
+    var_storage_cls = runtime.jclass("ghidra.program.model.listing.VariableStorage")
     lo_reg = program.getRegister(lo_reg_name)
     hi_reg = program.getRegister(hi_reg_name)
     hi_vn = varnode_cls(hi_reg.getAddress(), total_len - 8)
     lo_vn = varnode_cls(lo_reg.getAddress(), 8)
-    arr = lifecycle.jarray("ghidra.program.model.pcode.Varnode", [hi_vn, lo_vn])
+    arr = runtime.jarray("ghidra.program.model.pcode.Varnode", [hi_vn, lo_vn])
     return var_storage_cls(program, arr)
 
 
 @dataclass
 class _ParamAllocState:
     program: Any
-    stats: lifecycle.StatsCollector
+    stats: runtime.StatsCollector
     is_sret: bool
     used_reg_roots: set[str] = field(default_factory=set)
     used_stack_ranges: list[tuple[int, int]] = field(default_factory=list)
@@ -241,7 +242,7 @@ class _ParamAllocState:
             self.flt_fb_idx += 1
 
     def alloc_stack(self, byte_len: int) -> Any:
-        var_storage_cls = lifecycle.jclass("ghidra.program.model.listing.VariableStorage")
+        var_storage_cls = runtime.jclass("ghidra.program.model.listing.VariableStorage")
         while any(
             self.next_fb_stack < ue and us < self.next_fb_stack + byte_len
             for us, ue in self.used_stack_ranges
@@ -260,10 +261,10 @@ def _build_return_param(
     type_rows: dict[int, DwarfTypeRow],
     state: _ParamAllocState,
 ) -> tuple[Any, Any | None]:
-    void_dt = lifecycle.jclass("ghidra.program.model.data.VoidDataType").dataType
-    param_impl_cls = lifecycle.jclass("ghidra.program.model.listing.ParameterImpl")
-    ret_param_cls = lifecycle.jclass("ghidra.program.model.listing.ReturnParameterImpl")
-    var_storage_cls = lifecycle.jclass("ghidra.program.model.listing.VariableStorage")
+    void_dt = runtime.jclass("ghidra.program.model.data.VoidDataType").dataType
+    param_impl_cls = runtime.jclass("ghidra.program.model.listing.ParameterImpl")
+    ret_param_cls = runtime.jclass("ghidra.program.model.listing.ReturnParameterImpl")
+    var_storage_cls = runtime.jclass("ghidra.program.model.listing.VariableStorage")
     dtm = program.getDataTypeManager()
 
     ret_dt = (
@@ -283,7 +284,7 @@ def _build_return_param(
     if ret_dt == void_dt:
         return ret_param_cls(void_dt, var_storage_cls.VOID_STORAGE, program), None
 
-    ret_row = unwrap_type_row(chosen.return_type_id, type_rows)
+    ret_row = runtime.unwrap_type_row(chosen.return_type_id, type_rows)
     abi_class = ret_row.abi_class if ret_row is not None else None
     ret_len = max(int(ret_dt.getLength()), 1)
     storage = _return_storage_for_abi(program, abi_class, ret_len)
@@ -312,7 +313,7 @@ def _try_explicit_storage(
     abi_class: str | None,
     pdt_len: int,
 ) -> Any | None:
-    var_storage_cls = lifecycle.jclass("ghidra.program.model.listing.VariableStorage")
+    var_storage_cls = runtime.jclass("ghidra.program.model.listing.VariableStorage")
     if pr.storage_kind == "register" and pr.reg_name and abi_class in ("int", "sse"):
         rname = (
             "RSI" if (state.is_sret and pr.ordinal == 0 and pr.reg_name == "RDI") else pr.reg_name
@@ -397,7 +398,7 @@ def _resolve_param_type_and_abi(
     pr: DwarfParameterRow,
     inputs: DwarfSignatureInputs,
 ) -> tuple[Any, str | None]:
-    void_dt = lifecycle.jclass("ghidra.program.model.data.VoidDataType").dataType
+    void_dt = runtime.jclass("ghidra.program.model.data.VoidDataType").dataType
     dtm = state.program.getDataTypeManager()
     default_ptr = dtm.getPointer(void_dt, 8)
     if _is_adjusting_thunk(chosen) and (pr.is_object_pointer or pr.ordinal == 0):
@@ -405,7 +406,7 @@ def _resolve_param_type_and_abi(
     pdt = inputs.type_map.get(pr.type_id, default_ptr)
     if pdt == void_dt:
         pdt = default_ptr
-    ut = unwrap_type_row(pr.type_id, inputs.type_rows)
+    ut = runtime.unwrap_type_row(pr.type_id, inputs.type_rows)
     abi_class = ut.abi_class if ut is not None else "int"
     if ut is not None and ut.kind in ("struct", "class", "union") and ut.is_non_trivial_for_calls:
         return dtm.getPointer(pdt, 8), "int"
@@ -417,7 +418,7 @@ def _is_phantom_param(pr: DwarfParameterRow, inputs: DwarfSignatureInputs) -> bo
         return True
     if pr.storage_kind != "none":
         return False
-    ut = unwrap_type_row(pr.type_id, inputs.type_rows)
+    ut = runtime.unwrap_type_row(pr.type_id, inputs.type_rows)
     if ut is None:
         return False
     if ut.kind == "primitive" and ut.qualified_name == "void":
@@ -432,10 +433,10 @@ def _apply_single_function_sig(
     params: list[DwarfParameterRow],
     inputs: DwarfSignatureInputs,
 ) -> None:
-    param_impl_cls = lifecycle.jclass("ghidra.program.model.listing.ParameterImpl")
-    func_cls = lifecycle.jclass("ghidra.program.model.listing.Function")
-    source_imported = lifecycle.jclass("ghidra.program.model.symbol.SourceType").IMPORTED
-    array_list_cls = lifecycle.jclass("java.util.ArrayList")
+    param_impl_cls = runtime.jclass("ghidra.program.model.listing.ParameterImpl")
+    func_cls = runtime.jclass("ghidra.program.model.listing.Function")
+    source_imported = runtime.jclass("ghidra.program.model.symbol.SourceType").IMPORTED
+    array_list_cls = runtime.jclass("java.util.ArrayList")
 
     ret_param, hidden_sret = _build_return_param(
         state.program, chosen, inputs.type_map, inputs.type_rows, state
@@ -471,7 +472,7 @@ def _process_addr_candidates(
     program: Any,
     addr_int: int,
     cands: list[DwarfFunctionRow],
-    stats: lifecycle.StatsCollector,
+    stats: runtime.StatsCollector,
 ) -> tuple[Any, DwarfFunctionRow] | None:
     addr = program.getAddressFactory().getDefaultAddressSpace().getAddress(addr_int)
     gh_func = program.getFunctionManager().getFunctionAt(addr)
@@ -491,9 +492,9 @@ def _process_addr_candidates(
     return gh_func, chosen
 
 
-def pass3_signatures(program: Any, inputs: DwarfSignatureInputs) -> DwarfPassStats:
+def pass3_signatures(program: Any, inputs: DwarfSignatureInputs) -> PassStats:
     """Apply static noreturn flags, un-thunking, and `CUSTOM_STORAGE` signatures."""
-    stats = lifecycle.StatsCollector(DwarfPassName.PASS3_SIGNATURES)
+    stats = runtime.StatsCollector(DwarfPassName.PASS3_SIGNATURES)
     funcs_by_addr: dict[int, list[DwarfFunctionRow]] = defaultdict(list)
     for f in inputs.functions:
         if f.address is not None:
@@ -523,3 +524,20 @@ def pass3_signatures(program: Any, inputs: DwarfSignatureInputs) -> DwarfPassSta
         program.endTransaction(tx, True)
     program.clearUndo()
     return stats.freeze()
+
+
+def run_dwarf_signatures(program: Any, db_path: Path) -> PassStats:
+    """Enrich pass slot: load DWARF function signatures and apply onto `program`."""
+    type_map, type_rows = runtime.get_program_dwarf_types(program)
+    funcs, params = database.load_dwarf_function_signatures(db_path)
+    empty_struct_ids = database.load_empty_struct_type_ids(db_path)
+    return pass3_signatures(
+        program,
+        DwarfSignatureInputs(
+            type_map=type_map,
+            type_rows=type_rows,
+            functions=funcs,
+            parameters=params,
+            empty_struct_type_ids=empty_struct_ids,
+        ),
+    )

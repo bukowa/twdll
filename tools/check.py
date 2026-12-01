@@ -22,7 +22,7 @@ def _run(
 
 def _rust_env() -> tuple[Path, dict[str, str]]:
     from twdll.domain import HostOS, WorkspaceContext
-    from twdll.init import _build_cargo_env
+    from twdll.init import build_cargo_env
 
     ctx = WorkspaceContext.from_root(REPO_ROOT)
     host = HostOS.WINDOWS if os.name == "nt" else HostOS.LINUX
@@ -32,7 +32,7 @@ def _rust_env() -> tuple[Path, dict[str, str]]:
             f"Portable Rust toolchain not found under {ctx.paths.tools_dir}"
         )
     rust_dir = rust_dirs[-1]
-    return rust_dir, _build_cargo_env(rust_dir, ctx.paths.tools_dir, host)
+    return rust_dir, build_cargo_env(rust_dir, ctx.paths.tools_dir, host)
 
 
 def run_python() -> None:

@@ -28,7 +28,6 @@ from twdll.domain import (
     Address,
     BinaryArch,
     BinaryName,
-    Decompiler,
     DecompileStatus,
     ExtractMeta,
     FunctionRow,
@@ -215,8 +214,8 @@ def test_staging_db_lifecycle_and_wal_cleanup(tmp_path: Path, host_os: HostOS) -
     # Include space and '#' in root directory to verify as_uri() read-only URI encoding.
     ws_root = tmp_path / "ws #1"
     paths = WorkspaceContext.from_root(ws_root).paths
-    staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
-    final = paths.extract_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
+    staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
+    final = paths.extract_db_path(BinaryName.ATTILA_LINUX_64)
 
     init_extract_staging_db(staging, include_dwarf=True)
     assert staging.is_file()
@@ -253,7 +252,6 @@ def test_staging_db_lifecycle_and_wal_cleanup(tmp_path: Path, host_os: HostOS) -
         staging,
         final,
         meta=ExtractMeta(
-            decompiler=Decompiler.GHIDRA,
             binary=BinaryName.ATTILA_LINUX_64,
             arch=BinaryArch.ELF64,
             pointer_size=8,
@@ -286,7 +284,7 @@ def test_staging_db_lifecycle_and_wal_cleanup(tmp_path: Path, host_os: HostOS) -
             "idx_xrefs_from_function",
         }.issubset(indexes)
         meta_map = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-        assert meta_map["decompiler"] == "ghidra"
+        assert "decompiler" not in meta_map
         assert meta_map["binary"] == "attila_linux_64"
         assert meta_map["pointer_size"] == "8"
         assert meta_map["dwarf_injection_report"] == '{"total_errors": 0}'
@@ -294,7 +292,7 @@ def test_staging_db_lifecycle_and_wal_cleanup(tmp_path: Path, host_os: HostOS) -
 
 def test_core_only_ddl_and_staging_writer_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
-    staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_WINDOWS_32)
+    staging = paths.extract_staging_db_path(BinaryName.ATTILA_WINDOWS_32)
     init_extract_staging_db(staging, include_dwarf=False)
     assert list_sqlite_tables(staging) == (
         "functions",
@@ -382,6 +380,7 @@ def test_core_only_ddl_and_staging_writer_roundtrip(tmp_path: Path) -> None:
             from_function_address=Address(0x401000),
         )
         writer.insert_xrefs_batch([dup_xref, dup_xref])
+        assert writer.load_function_addresses() == (Address(0x401000),)
 
     with closing(sqlite3.connect(staging)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0] == 1
@@ -397,7 +396,7 @@ def test_core_only_ddl_and_staging_writer_roundtrip(tmp_path: Path) -> None:
 
 def test_pass_scoped_dwarf_loaders_filter_and_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
-    staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
+    staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
     init_extract_staging_db(staging, include_dwarf=True)
     _seed_sample_dwarf_rows(staging)
 
@@ -433,7 +432,7 @@ def test_pass_scoped_dwarf_loaders_filter_and_roundtrip(tmp_path: Path) -> None:
 
 def test_dwarf_globals_and_vtable_function_signatures_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
-    staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
+    staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
     init_extract_staging_db(staging, include_dwarf=True)
     _seed_sample_dwarf_rows(staging)
 
@@ -451,7 +450,7 @@ def test_dwarf_globals_and_vtable_function_signatures_roundtrip(tmp_path: Path) 
 
 def test_dwarf_globals_unique_address_constraint(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
-    staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
+    staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
     init_extract_staging_db(staging, include_dwarf=True)
     _seed_sample_dwarf_rows(staging)
 
@@ -466,7 +465,7 @@ def test_dwarf_globals_unique_address_constraint(tmp_path: Path) -> None:
 
 def test_dwarf_secondary_vtables_loader_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
-    staging = paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
+    staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
     init_extract_staging_db(staging, include_dwarf=True)
     _seed_sample_dwarf_rows(staging)
 

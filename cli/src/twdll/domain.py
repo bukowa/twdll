@@ -1,7 +1,7 @@
 """Single source of truth for all twdll domain types, enums, specs, and dataclasses.
 
 This module uses only Python standard library modules so it can be imported
-directly by the CLI, PyGhidra, IDAPython, and derivation scripts.
+directly by the CLI and PyGhidra passes.
 """
 
 from __future__ import annotations
@@ -19,11 +19,6 @@ from typing import Final, NewType, cast
 
 Address = NewType("Address", int)
 SteamAppId = NewType("SteamAppId", str)
-
-
-class Decompiler(StrEnum):
-    GHIDRA = "ghidra"
-    IDA = "ida"
 
 
 class BinaryName(StrEnum):
@@ -69,7 +64,6 @@ class FileSuffix(StrEnum):
     SQLITE_STAGING = ".sqlite.staging"
     GHIDRA_GPR = ".gpr"
     GHIDRA_REP = ".rep"
-    IDA_I64 = ".i64"
     META_JSON = ".meta.json"
 
 
@@ -98,14 +92,12 @@ class CleanTarget(StrEnum):
 class ToolName(StrEnum):
     GHIDRA = "ghidra"
     JAVA = "java"
-    IDA = "ida"
     RUST = "rust"
 
 
 class ToolSource(StrEnum):
     TOML = "twdll.toml"
     PORTABLE = ".twdll/init/tools"
-    DEFAULT_DIR = "default_install_dir"
     MISSING = "missing"
 
 
@@ -271,22 +263,6 @@ C_TOOLCHAIN_PORTABLE_SPECS: dict[HostOS, PortableArchiveSpec] = {
 }
 
 
-def default_ida_dirs(host_os: HostOS, home_dir: Path) -> tuple[Path, ...]:
-    match host_os:
-        case HostOS.WINDOWS:
-            return (
-                Path("C:/Program Files/IDA Professional 9.5"),
-                Path("C:/Program Files/IDA Pro 9.5"),
-            )
-        case HostOS.LINUX:
-            return (
-                Path("/opt/idapro-9.5"),
-                Path("/opt/ida-9.5"),
-                home_dir / "idapro-9.5",
-                home_dir / "ida-9.5",
-            )
-
-
 def default_steam_roots(host_os: HostOS, home_dir: Path) -> tuple[Path, ...]:
     match host_os:
         case HostOS.LINUX:
@@ -362,43 +338,24 @@ class WorkspacePaths:
     def analyze_dir(self) -> Path:
         return self.step_dir(StepName.ANALYZE)
 
-    def analyze_stem(self, decompiler: Decompiler, binary: BinaryName) -> str:
-        return f"{decompiler.value}_{binary.value}"
-
     def ghidra_gpr_path(self, binary: BinaryName) -> Path:
-        stem = self.analyze_stem(Decompiler.GHIDRA, binary)
-        return self.analyze_dir / f"{stem}{FileSuffix.GHIDRA_GPR.value}"
+        return self.analyze_dir / f"{binary.value}{FileSuffix.GHIDRA_GPR.value}"
 
     def ghidra_rep_dir(self, binary: BinaryName) -> Path:
-        stem = self.analyze_stem(Decompiler.GHIDRA, binary)
-        return self.analyze_dir / f"{stem}{FileSuffix.GHIDRA_REP.value}"
+        return self.analyze_dir / f"{binary.value}{FileSuffix.GHIDRA_REP.value}"
 
-    def ida_db_path(self, binary: BinaryName) -> Path:
-        stem = self.analyze_stem(Decompiler.IDA, binary)
-        return self.analyze_dir / f"{stem}{FileSuffix.IDA_I64.value}"
-
-    def analyze_artifact_path(self, decompiler: Decompiler, binary: BinaryName) -> Path:
-        match decompiler:
-            case Decompiler.GHIDRA:
-                return self.ghidra_gpr_path(binary)
-            case Decompiler.IDA:
-                return self.ida_db_path(binary)
-
-    def analyze_meta_path(self, decompiler: Decompiler, binary: BinaryName) -> Path:
-        stem = self.analyze_stem(decompiler, binary)
-        return self.analyze_dir / f"{stem}{FileSuffix.META_JSON.value}"
+    def analyze_meta_path(self, binary: BinaryName) -> Path:
+        return self.analyze_dir / f"{binary.value}{FileSuffix.META_JSON.value}"
 
     @property
     def extract_dir(self) -> Path:
         return self.step_dir(StepName.EXTRACT)
 
-    def extract_db_path(self, decompiler: Decompiler, binary: BinaryName) -> Path:
-        stem = self.analyze_stem(decompiler, binary)
-        return self.extract_dir / f"{stem}{FileSuffix.SQLITE.value}"
+    def extract_db_path(self, binary: BinaryName) -> Path:
+        return self.extract_dir / f"{binary.value}{FileSuffix.SQLITE.value}"
 
-    def extract_staging_db_path(self, decompiler: Decompiler, binary: BinaryName) -> Path:
-        stem = self.analyze_stem(decompiler, binary)
-        return self.extract_dir / f"{stem}{FileSuffix.SQLITE_STAGING.value}"
+    def extract_staging_db_path(self, binary: BinaryName) -> Path:
+        return self.extract_dir / f"{binary.value}{FileSuffix.SQLITE_STAGING.value}"
 
 
 def serialize_value(value: object) -> object:
@@ -434,7 +391,6 @@ def to_dict(instance: object) -> dict[str, object]:
 class ToolchainConfig:
     ghidra_dir: Path | None = None
     java_home: Path | None = None
-    ida_dir: Path | None = None
     rust_dir: Path | None = None
 
 
@@ -444,7 +400,6 @@ def _default_binary_paths() -> dict[BinaryName, Path | None]:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceConfig:
-    decompiler: Decompiler = Decompiler.GHIDRA
     targets: tuple[BinaryName, ...] = SELECTABLE_TARGETS
     binaries: dict[BinaryName, Path | None] = field(default_factory=_default_binary_paths)
     toolchain: ToolchainConfig = field(default_factory=ToolchainConfig)
@@ -475,7 +430,6 @@ class ToolLocation:
 
 @dataclass(frozen=True)
 class ToolchainStatus:
-    decompiler: Decompiler
     ready: bool
     tools: tuple[ToolLocation, ...]
 
@@ -489,10 +443,6 @@ class WorkspaceContext:
     @property
     def root(self) -> Path:
         return self.paths.root
-
-    @property
-    def decompiler(self) -> Decompiler:
-        return self.config.decompiler
 
     @classmethod
     def from_root(cls, root: Path) -> WorkspaceContext:
@@ -532,7 +482,6 @@ class WorkspaceStatus:
     config_file: Path
     config_exists: bool
     host_os: HostOS
-    decompiler: Decompiler
     toolchain: ToolchainStatus
     binaries: tuple[BinaryStatus, ...]
     steps: tuple[StepSummary, ...]
@@ -545,7 +494,6 @@ class WorkspaceStatus:
 class InitResult:
     config_file: Path
     config_created: bool
-    decompiler: Decompiler
     toolchain: ToolchainStatus
     binaries: tuple[BinaryStatus, ...]
 
@@ -563,9 +511,26 @@ class CleanResult:
 
 
 @dataclass(frozen=True)
+class PassStats:
+    pass_name: str
+    counts: tuple[tuple[str, int], ...] = ()
+    error_counts: tuple[tuple[str, int], ...] = ()
+    sample_errors: tuple[str, ...] = ()
+    duration_seconds: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "pass_name": str(self.pass_name),
+            "counts": dict(self.counts),
+            "error_counts": dict(self.error_counts),
+            "sample_errors": list(self.sample_errors),
+            "duration_seconds": self.duration_seconds,
+        }
+
+
+@dataclass(frozen=True)
 class AnalyzeTargetResult:
     binary: BinaryName
-    decompiler: Decompiler
     project_path: Path
     analyzed: bool
     skipped: bool
@@ -574,7 +539,6 @@ class AnalyzeTargetResult:
 
 @dataclass(frozen=True)
 class AnalyzeResult:
-    decompiler: Decompiler
     targets: tuple[AnalyzeTargetResult, ...]
 
     def to_dict(self) -> dict[str, object]:
@@ -680,7 +644,6 @@ class XrefRow:
 
 @dataclass(frozen=True, slots=True)
 class ExtractMeta:
-    decompiler: Decompiler
     binary: BinaryName
     arch: BinaryArch
     pointer_size: int
@@ -693,7 +656,6 @@ class ExtractMeta:
 @dataclass(frozen=True)
 class ExtractTargetResult:
     binary: BinaryName
-    decompiler: Decompiler
     db_path: Path
     skipped: bool = False
     duration_seconds: float = 0.0
@@ -708,9 +670,8 @@ def is_analyze_meta_valid(
     meta_path: Path,
     binary: BinaryName,
     expected_sha256: str,
-    decompiler: Decompiler,
 ) -> bool:
-    """Return True if an analyze `.meta.json` exists and matches binary, sha256, and decompiler."""
+    """Return True if an analyze `.meta.json` exists and matches binary and sha256."""
     if not meta_path.is_file():
         return False
     try:
@@ -720,16 +681,11 @@ def is_analyze_meta_valid(
     if not isinstance(raw, dict):
         return False
     data = cast("dict[str, object]", raw)
-    return (
-        data.get("decompiler") == decompiler.value
-        and data.get("binary") == binary.value
-        and data.get("binary_sha256") == expected_sha256
-    )
+    return data.get("binary") == binary.value and data.get("binary_sha256") == expected_sha256
 
 
 @dataclass(frozen=True)
 class ExtractResult:
-    decompiler: Decompiler
     targets: tuple[ExtractTargetResult, ...]
 
     def to_dict(self) -> dict[str, object]:
@@ -953,28 +909,17 @@ class DwarfPassName(StrEnum):
     PASS4_LOCALS = "pass4_locals"
 
 
-@dataclass(frozen=True)
-class DwarfPassStats:
-    pass_name: DwarfPassName
-    counts: tuple[tuple[str, int], ...] = ()
-    error_counts: tuple[tuple[str, int], ...] = ()
-    sample_errors: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "pass_name": self.pass_name.value,
-            "counts": dict(self.counts),
-            "error_counts": dict(self.error_counts),
-            "sample_errors": list(self.sample_errors),
-        }
+class ExtractPassName(StrEnum):
+    CORE_TABLES = "core_tables"
+    PSEUDOCODE = "pseudocode"
 
 
 @dataclass(frozen=True)
 class DwarfInjectionReport:
-    pass1: DwarfPassStats
-    pass2: DwarfPassStats
-    pass3: DwarfPassStats
-    pass4: DwarfPassStats
+    pass1: PassStats
+    pass2: PassStats
+    pass3: PassStats
+    pass4: PassStats
     total_errors: int
 
     def to_dict(self) -> dict[str, object]:
@@ -1001,16 +946,6 @@ def optional_path(raw_value: object) -> Path | None:
     return Path(stripped) if stripped else None
 
 
-def _parse_decompiler(raw: dict[str, object], config_file: Path) -> Decompiler:
-    decompiler_raw = str(raw.get("decompiler", Decompiler.GHIDRA.value))
-    try:
-        return Decompiler(decompiler_raw)
-    except ValueError as exc:
-        valid = ", ".join(d.value for d in Decompiler)
-        msg = f"Invalid decompiler {decompiler_raw!r} in {config_file}; expected one of: {valid}"
-        raise ValueError(msg) from exc
-
-
 def _parse_binaries_section(raw: dict[str, object]) -> dict[BinaryName, Path | None]:
     sec_obj = raw.get("binaries")
     sec = cast("dict[str, object]", sec_obj) if isinstance(sec_obj, dict) else {}
@@ -1025,7 +960,6 @@ def _parse_toolchain_section(raw: dict[str, object]) -> ToolchainConfig:
     return ToolchainConfig(
         ghidra_dir=optional_path(sec.get("ghidra_dir")),
         java_home=optional_path(sec.get("java_home")),
-        ida_dir=optional_path(sec.get("ida_dir")),
         rust_dir=optional_path(sec.get("rust_dir")),
     )
 
@@ -1056,7 +990,6 @@ def _load_config(root: Path) -> WorkspaceConfig:
         return WorkspaceConfig()
     raw = tomllib.loads(paths.config_file.read_text(encoding="utf-8"))
     return WorkspaceConfig(
-        decompiler=_parse_decompiler(raw, paths.config_file),
         targets=_parse_targets(raw, paths.config_file),
         binaries=_parse_binaries_section(raw),
         toolchain=_parse_toolchain_section(raw),
@@ -1122,19 +1055,6 @@ def compute_file_sha256(path: Path) -> str | None:
         return None
 
 
-def _ida_executable(ida_dir: Path, host_os: HostOS) -> Path:
-    match host_os:
-        case HostOS.WINDOWS:
-            candidates = ("idat64.exe", "ida64.exe", "ida.exe")
-        case HostOS.LINUX:
-            candidates = ("idat64", "ida64", "ida")
-    for name in candidates:
-        candidate = ida_dir / name
-        if candidate.is_file():
-            return candidate
-    return ida_dir / candidates[0]
-
-
 def _tool_executable(tool: ToolName, tool_dir: Path, host_os: HostOS) -> Path:
     match tool:
         case ToolName.GHIDRA:
@@ -1143,8 +1063,6 @@ def _tool_executable(tool: ToolName, tool_dir: Path, host_os: HostOS) -> Path:
         case ToolName.JAVA:
             exe = "java.exe" if host_os is HostOS.WINDOWS else "java"
             return tool_dir / "bin" / exe
-        case ToolName.IDA:
-            return _ida_executable(tool_dir, host_os)
         case ToolName.RUST:
             exe = "cargo.exe" if host_os is HostOS.WINDOWS else "cargo"
             return tool_dir / "bin" / exe
@@ -1181,11 +1099,22 @@ def resolve_tool(
     return ToolLocation(name=tool, ready=False, path=None, source=ToolSource.MISSING)
 
 
-def resolve_toolchain(
-    ctx: WorkspaceContext,
-    ida_dirs: Sequence[Path] | None = None,
-) -> ToolchainStatus:
-    """Resolve active decompiler toolchain without inspecting user PATH."""
+def resolve_toolchain(ctx: WorkspaceContext) -> ToolchainStatus:
+    """Resolve Ghidra, JDK, and Rust toolchain without inspecting user PATH."""
+    ghidra_loc = resolve_tool(
+        tool=ToolName.GHIDRA,
+        configured_dir=ctx.config.toolchain.ghidra_dir,
+        candidate_dirs=_find_prefixed_subdirs(ctx.paths.tools_dir, "ghidra_"),
+        fallback_source=ToolSource.PORTABLE,
+        host_os=ctx.host_os,
+    )
+    java_loc = resolve_tool(
+        tool=ToolName.JAVA,
+        configured_dir=ctx.config.toolchain.java_home,
+        candidate_dirs=_find_prefixed_subdirs(ctx.paths.tools_dir, "jdk-"),
+        fallback_source=ToolSource.PORTABLE,
+        host_os=ctx.host_os,
+    )
     rust_loc = resolve_tool(
         tool=ToolName.RUST,
         configured_dir=ctx.config.toolchain.rust_dir,
@@ -1193,44 +1122,8 @@ def resolve_toolchain(
         fallback_source=ToolSource.PORTABLE,
         host_os=ctx.host_os,
     )
-    match ctx.decompiler:
-        case Decompiler.GHIDRA:
-            ghidra_loc = resolve_tool(
-                tool=ToolName.GHIDRA,
-                configured_dir=ctx.config.toolchain.ghidra_dir,
-                candidate_dirs=_find_prefixed_subdirs(ctx.paths.tools_dir, "ghidra_"),
-                fallback_source=ToolSource.PORTABLE,
-                host_os=ctx.host_os,
-            )
-            java_loc = resolve_tool(
-                tool=ToolName.JAVA,
-                configured_dir=ctx.config.toolchain.java_home,
-                candidate_dirs=_find_prefixed_subdirs(ctx.paths.tools_dir, "jdk-"),
-                fallback_source=ToolSource.PORTABLE,
-                host_os=ctx.host_os,
-            )
-            tools = (ghidra_loc, java_loc, rust_loc)
-            return ToolchainStatus(
-                decompiler=Decompiler.GHIDRA,
-                ready=all(t.ready for t in tools),
-                tools=tools,
-            )
-        case Decompiler.IDA:
-            search_dirs = (
-                tuple(ida_dirs)
-                if ida_dirs is not None
-                else default_ida_dirs(ctx.host_os, Path.home())
-            )
-            ida_loc = resolve_tool(
-                tool=ToolName.IDA,
-                configured_dir=ctx.config.toolchain.ida_dir,
-                candidate_dirs=search_dirs,
-                fallback_source=ToolSource.DEFAULT_DIR,
-                host_os=ctx.host_os,
-            )
-            tools = (ida_loc, rust_loc)
-            return ToolchainStatus(
-                decompiler=Decompiler.IDA,
-                ready=all(t.ready for t in tools),
-                tools=tools,
-            )
+    tools = (ghidra_loc, java_loc, rust_loc)
+    return ToolchainStatus(
+        ready=all(t.ready for t in tools),
+        tools=tools,
+    )

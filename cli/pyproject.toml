@@ -94,8 +94,64 @@ layers = [
     "twdll.cli",
     "twdll.mcp",
     "twdll.init | twdll.analyze | twdll.extract",
-    "twdll._ghidra | twdll.database",
+    "twdll._ghidra",
+    "twdll.database",
     "twdll.domain",
+]
+
+[[tool.importlinter.contracts]]
+name = "Core steps import only top-level _ghidra facade"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "twdll.cli",
+    "twdll.mcp",
+    "twdll.init",
+    "twdll.analyze",
+    "twdll.extract",
+]
+forbidden_modules = [
+    "twdll._ghidra.runtime",
+    "twdll._ghidra.profiles",
+    "twdll._ghidra.analyze_passes",
+    "twdll._ghidra.enrich_passes",
+    "twdll._ghidra.extract_passes",
+]
+
+[[tool.importlinter.contracts]]
+name = "Ghidra runtime and profiles never import passes"
+type = "forbidden"
+source_modules = [
+    "twdll._ghidra.runtime",
+    "twdll._ghidra.profiles",
+]
+forbidden_modules = [
+    "twdll._ghidra.analyze_passes",
+    "twdll._ghidra.enrich_passes",
+    "twdll._ghidra.extract_passes",
+]
+
+[[tool.importlinter.contracts]]
+name = "Ghidra pass categories are independent"
+type = "independence"
+modules = [
+    "twdll._ghidra.analyze_passes",
+    "twdll._ghidra.enrich_passes",
+    "twdll._ghidra.extract_passes",
+]
+
+[[tool.importlinter.contracts]]
+name = "Enrich pass slots are independent"
+type = "independence"
+modules = [
+    "twdll._ghidra.enrich_passes.*",
+]
+
+[[tool.importlinter.contracts]]
+name = "Extract pass slots are independent"
+type = "independence"
+modules = [
+    "twdll._ghidra.extract_passes.*",
 ]
 
 [[tool.importlinter.contracts]]

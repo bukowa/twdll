@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from twdll._ghidra import lifecycle
+from twdll import database
+from twdll._ghidra import runtime
 from twdll.domain import (
     DwarfFunctionRow,
     DwarfInlineRow,
     DwarfPassName,
-    DwarfPassStats,
     DwarfVariableRow,
+    PassStats,
 )
 
 
@@ -33,7 +35,7 @@ class _LocalCtx:
     var_storage_cls: Any
     source_imported: Any
     type_map: dict[int, Any]
-    stats: lifecycle.StatsCollector
+    stats: runtime.StatsCollector
 
 
 def _local_var_name(vr: DwarfVariableRow) -> str:
@@ -92,11 +94,11 @@ def _populate_function_locals(
 def _apply_inline_comments(
     program: Any,
     inlines: tuple[DwarfInlineRow, ...],
-    stats: lifecycle.StatsCollector,
+    stats: runtime.StatsCollector,
 ) -> None:
     listing = program.getListing()
     addr_space = program.getAddressFactory().getDefaultAddressSpace()
-    comment_pre = lifecycle.jclass("ghidra.program.model.listing.CommentType").PRE
+    comment_pre = runtime.jclass("ghidra.program.model.listing.CommentType").PRE
     inlines_by_start: dict[int, list[str]] = defaultdict(list)
     for inl in inlines:
         loc = f" @ {inl.call_file}:{inl.call_line}" if inl.call_file and inl.call_line else ""
@@ -115,18 +117,18 @@ def _apply_inline_comments(
             stats.record_error("inline_comment_err", f"0x{saddr:x}", exc)
 
 
-def pass4_locals_and_inlines(program: Any, inputs: DwarfLocalInputs) -> DwarfPassStats:
+def pass4_locals_and_inlines(program: Any, inputs: DwarfLocalInputs) -> PassStats:
     """Apply DWARF local variable declarations and inline pre-comments to `program`."""
-    void_dt = lifecycle.jclass("ghidra.program.model.data.VoidDataType").dataType
+    void_dt = runtime.jclass("ghidra.program.model.data.VoidDataType").dataType
     dtm = program.getDataTypeManager()
-    stats = lifecycle.StatsCollector(DwarfPassName.PASS4_LOCALS)
+    stats = runtime.StatsCollector(DwarfPassName.PASS4_LOCALS)
     lctx = _LocalCtx(
         program=program,
         void_dt=void_dt,
         default_ptr_dt=dtm.getPointer(void_dt, 8),
-        local_var_cls=lifecycle.jclass("ghidra.program.model.listing.LocalVariableImpl"),
-        var_storage_cls=lifecycle.jclass("ghidra.program.model.listing.VariableStorage"),
-        source_imported=lifecycle.jclass("ghidra.program.model.symbol.SourceType").IMPORTED,
+        local_var_cls=runtime.jclass("ghidra.program.model.listing.LocalVariableImpl"),
+        var_storage_cls=runtime.jclass("ghidra.program.model.listing.VariableStorage"),
+        source_imported=runtime.jclass("ghidra.program.model.symbol.SourceType").IMPORTED,
         type_map=inputs.type_map,
         stats=stats,
     )
@@ -152,3 +154,20 @@ def pass4_locals_and_inlines(program: Any, inputs: DwarfLocalInputs) -> DwarfPas
         program.endTransaction(tx, True)
     program.clearUndo()
     return stats.freeze()
+
+
+def run_dwarf_locals(program: Any, db_path: Path) -> PassStats:
+    """Enrich pass slot: load DWARF stack locals and inline pre-comments onto `program`."""
+    type_map, _ = runtime.get_program_dwarf_types(program)
+    funcs = database.load_dwarf_concrete_functions(db_path)
+    variables, inlines = database.load_dwarf_locals_and_inlines(db_path)
+    runtime.clear_program_dwarf_types(program)
+    return pass4_locals_and_inlines(
+        program,
+        DwarfLocalInputs(
+            type_map=type_map,
+            functions=funcs,
+            variables=variables,
+            inlines=inlines,
+        ),
+    )

@@ -14,15 +14,14 @@ from twdll.domain import (
     DWARF_EXPORTER_DIR_NAME,
     DWARF_EXPORTER_EXECUTABLES,
     BinaryName,
-    Decompiler,
     DwarfGlobalRow,
     DwarfInjectionReport,
     DwarfPassName,
-    DwarfPassStats,
     DwarfUnitRow,
     ExtractTargetResult,
     FileSuffix,
     HostOS,
+    PassStats,
     WorkspaceContext,
     is_analyze_meta_valid,
     resolve_dwarf_exporter,
@@ -33,12 +32,12 @@ from twdll.domain import (
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
 def test_extract_staging_db_path(tmp_path: Path, host_os: HostOS) -> None:
     ctx = replace(WorkspaceContext.from_root(tmp_path), host_os=host_os)
-    staging = ctx.paths.extract_staging_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
-    final = ctx.paths.extract_db_path(Decompiler.GHIDRA, BinaryName.ATTILA_LINUX_64)
+    staging = ctx.paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
+    final = ctx.paths.extract_db_path(BinaryName.ATTILA_LINUX_64)
 
     assert staging.parent == ctx.paths.extract_dir
-    assert staging.name.endswith(FileSuffix.SQLITE_STAGING.value)
-    assert final.name.endswith(FileSuffix.SQLITE.value)
+    assert staging.name == f"attila_linux_64{FileSuffix.SQLITE_STAGING.value}"
+    assert final.name == f"attila_linux_64{FileSuffix.SQLITE.value}"
     assert staging != final
 
 
@@ -60,7 +59,6 @@ def test_resolve_dwarf_exporter_prefers_newer_build(
     tools_bin.parent.mkdir(parents=True, exist_ok=True)
     tools_bin.write_bytes(b"tools-bin")
 
-    # Equal mtime prefers repo build; newer tools build wins; newer repo build wins.
     os.utime(repo_bin, ns=(1_000_000_000, 1_000_000_000))
     os.utime(tools_bin, ns=(1_000_000_000, 1_000_000_000))
     assert resolve_dwarf_exporter(ctx) == repo_bin
@@ -118,15 +116,16 @@ def test_dwarf_row_and_report_serialization() -> None:
     )
     assert to_dict(global_row)["is_static_member"] is True
 
-    p1 = DwarfPassStats(
+    p1 = PassStats(
         pass_name=DwarfPassName.PASS1_TYPES,
         counts=(("created", 12),),
         error_counts=(("enum_failed", 1),),
         sample_errors=("enum X: ValueError: bad",),
+        duration_seconds=1.25,
     )
-    p2 = DwarfPassStats(pass_name=DwarfPassName.PASS2_LAYOUTS)
-    p3 = DwarfPassStats(pass_name=DwarfPassName.PASS3_SIGNATURES)
-    p4 = DwarfPassStats(pass_name=DwarfPassName.PASS4_LOCALS)
+    p2 = PassStats(pass_name=DwarfPassName.PASS2_LAYOUTS)
+    p3 = PassStats(pass_name=DwarfPassName.PASS3_SIGNATURES)
+    p4 = PassStats(pass_name=DwarfPassName.PASS4_LOCALS)
     report = DwarfInjectionReport(pass1=p1, pass2=p2, pass3=p3, pass4=p4, total_errors=1)
 
     assert p1.to_dict() == {
@@ -134,6 +133,7 @@ def test_dwarf_row_and_report_serialization() -> None:
         "counts": {"created": 12},
         "error_counts": {"enum_failed": 1},
         "sample_errors": ["enum X: ValueError: bad"],
+        "duration_seconds": 1.25,
     }
     assert report.to_dict()["total_errors"] == 1
     attr_name = "counts"
@@ -147,28 +147,23 @@ def test_has_dwarf_flag_and_analyze_meta_validation(tmp_path: Path) -> None:
     assert BINARY_SPECS[BinaryName.ROME2_WINDOWS_32].has_dwarf is False
     assert BINARY_SPECS[BinaryName.TOB_WINDOWS_32].has_dwarf is False
 
-    meta_path = tmp_path / "ghidra_attila_linux_64.meta.json"
-    assert not is_analyze_meta_valid(
-        meta_path, BinaryName.ATTILA_LINUX_64, "sha1", Decompiler.GHIDRA
-    )
+    meta_path = tmp_path / "attila_linux_64.meta.json"
+    assert not is_analyze_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha1")
     meta_path.write_text(
-        '{"decompiler": "ghidra", "binary": "attila_linux_64", "binary_sha256": "sha1"}\n',
+        '{"binary": "attila_linux_64", "binary_sha256": "sha1"}\n',
         encoding="utf-8",
     )
-    assert is_analyze_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha1", Decompiler.GHIDRA)
-    assert not is_analyze_meta_valid(
-        meta_path, BinaryName.ATTILA_LINUX_64, "sha2", Decompiler.GHIDRA
-    )
-    assert not is_analyze_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha1", Decompiler.IDA)
+    assert is_analyze_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha1")
+    assert not is_analyze_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha2")
+    assert not is_analyze_meta_valid(meta_path, BinaryName.ATTILA_WINDOWS_32, "sha1")
 
     res = ExtractTargetResult(
         binary=BinaryName.ATTILA_LINUX_64,
-        decompiler=Decompiler.GHIDRA,
-        db_path=tmp_path / "ghidra_attila_linux_64.sqlite",
+        db_path=tmp_path / "attila_linux_64.sqlite",
         functions_total=10,
         pseudocode_ok=9,
         pseudocode_error=1,
     )
     payload = to_dict(res)
-    assert payload["decompiler"] == "ghidra"
+    assert payload["binary"] == "attila_linux_64"
     assert payload["pseudocode_skipped"] == 0

@@ -1,19 +1,34 @@
-"""Bounded-window parallel Ghidra decompiler worker pool with periodic recycling."""
+"""Extract pass slot: bounded-window parallel Ghidra decompiler worker pool."""
 
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections import Counter
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any
 
-from twdll._ghidra import lifecycle
-from twdll.domain import Address, DecompileStatus, PseudocodeRow
+from twdll._ghidra import runtime
+from twdll.database import ExtractStagingWriter
+from twdll.domain import (
+    Address,
+    DecompileStatus,
+    ExtractPassName,
+    PassStats,
+    ProgressCallback,
+    ProgressEvent,
+    ProgressKind,
+    PseudocodeRow,
+    WorkspaceContext,
+    noop_progress,
+)
 
 _MIN_DECOMPILE_PAYLOAD_MB = 512
+_BATCH_SIZE = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,12 +44,10 @@ class _CachedDecompileBridge:
 
     def __init__(self, decomp: Any) -> None:
         cls = decomp.getClass()
-        address_cls = lifecycle.jclass("ghidra.program.model.address.Address")
-        self._address_xml = lifecycle.jclass("ghidra.program.model.pcode.AddressXML")
-        self._results_cls = lifecycle.jclass("ghidra.app.decompiler.DecompileResults")
-        self._dispose_state = lifecycle.jclass(
-            "ghidra.app.decompiler.DecompileProcess$DisposeState"
-        )
+        address_cls = runtime.jclass("ghidra.program.model.address.Address")
+        self._address_xml = runtime.jclass("ghidra.program.model.pcode.AddressXML")
+        self._results_cls = runtime.jclass("ghidra.app.decompiler.DecompileResults")
+        self._dispose_state = runtime.jclass("ghidra.app.decompiler.DecompileProcess$DisposeState")
         self._setup_enc = cls.getDeclaredMethod("setupEncodeDecode", [address_cls])
         self._setup_enc.setAccessible(True)
         self._verify_proc = cls.getDeclaredMethod("verifyProcess", [])
@@ -79,7 +92,7 @@ def _try_build_cached_bridge(decomp: Any) -> _CachedDecompileBridge | None:
 
 
 def _configure_decompiler_payload(decomp: Any, program: Any) -> None:
-    opts = lifecycle.jclass("ghidra.app.decompiler.DecompileOptions")()
+    opts = runtime.jclass("ghidra.app.decompiler.DecompileOptions")()
     opts.grabFromProgram(program)
     opts.setMaxPayloadMBytes(max(int(opts.getMaxPayloadMBytes()), _MIN_DECOMPILE_PAYLOAD_MB))
     decomp.setOptions(opts)
@@ -89,8 +102,8 @@ class _DecompileWorker:
     """Single-thread `DecompInterface` + `TaskMonitorAdapter` lifecycle wrapper."""
 
     def __init__(self, program: Any) -> None:
-        self.decomp = lifecycle.jclass("ghidra.app.decompiler.DecompInterface")()
-        self.monitor = lifecycle.jclass("ghidra.util.task.TaskMonitorAdapter")(True)
+        self.decomp = runtime.jclass("ghidra.app.decompiler.DecompInterface")()
+        self.monitor = runtime.jclass("ghidra.util.task.TaskMonitorAdapter")(True)
         _configure_decompiler_payload(self.decomp, program)
         self.decomp.openProgram(program)
         self._cached = _try_build_cached_bridge(self.decomp)
@@ -283,3 +296,92 @@ def iter_pseudocode(
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
         state.dispose_all()
+
+
+def _flush_pseudocode_batch(
+    batch: list[PseudocodeRow],
+    writer: ExtractStagingWriter,
+) -> None:
+    if not batch:
+        return
+    batch.sort(key=lambda r: int(r.function_address))
+    writer.insert_pseudocode_batch(batch)
+    batch.clear()
+
+
+def _write_pseudocode_stream(
+    rows: Iterable[PseudocodeRow],
+    writer: ExtractStagingWriter,
+    total: int,
+    prefix: str,
+    on_progress: ProgressCallback,
+) -> tuple[int, int, int, int]:
+    counts: Counter[DecompileStatus] = Counter()
+    batch: list[PseudocodeRow] = []
+    started = time.monotonic()
+    last_emit = 0.0
+    tag = f"{prefix}: " if prefix else ""
+    for done, row in enumerate(rows, start=1):
+        counts[row.status] += 1
+        batch.append(row)
+        if len(batch) >= _BATCH_SIZE:
+            _flush_pseudocode_batch(batch, writer)
+        now = time.monotonic()
+        if done == total or (now - last_emit) >= 0.25:
+            last_emit = now
+            rate = done / max(now - started, 0.001)
+            label = (
+                f"{tag}decompiling "
+                f"(ok={counts[DecompileStatus.OK]} "
+                f"err={counts[DecompileStatus.ERROR]} "
+                f"to={counts[DecompileStatus.TIMEOUT]} "
+                f"{rate:.1f}/s)"
+            )
+            on_progress(
+                ProgressEvent(
+                    kind=ProgressKind.STEP,
+                    task_key="extract_detail",
+                    label=label,
+                    completed=done,
+                    total=total,
+                )
+            )
+    _flush_pseudocode_batch(batch, writer)
+    return (
+        counts[DecompileStatus.OK],
+        counts[DecompileStatus.TIMEOUT],
+        counts[DecompileStatus.ERROR],
+        counts[DecompileStatus.SKIPPED],
+    )
+
+
+def run_pseudocode(
+    program: Any,
+    writer: ExtractStagingWriter,
+    ctx: WorkspaceContext,
+    *,
+    prefix: str = "",
+    on_progress: ProgressCallback = noop_progress,
+) -> PassStats:
+    """Extract decompiled pseudocode for all staged `functions` rows into `writer`."""
+    stats = runtime.StatsCollector(ExtractPassName.PSEUDOCODE)
+    func_addrs = writer.load_function_addresses()
+    workers = runtime.recommended_worker_count(
+        ctx.host_os,
+        os.cpu_count(),
+        runtime.detect_host_ram_bytes(ctx.host_os),
+    )
+    options = DecompileOptions(timeout_seconds=30, recycle_every=2000, max_workers=workers)
+    ok_cnt, timeout_cnt, err_cnt, skip_cnt = _write_pseudocode_stream(
+        iter_pseudocode(program, func_addrs, options),
+        writer,
+        len(func_addrs),
+        prefix,
+        on_progress,
+    )
+    stats.inc("functions_total", len(func_addrs))
+    stats.inc("ok", ok_cnt)
+    stats.inc("timeout", timeout_cnt)
+    stats.inc("error", err_cnt)
+    stats.inc("skipped", skip_cnt)
+    return stats.freeze()

@@ -631,7 +631,7 @@ def run_check_extract(repo_root: Path, args: Sequence[str]) -> int:
     targets: list[tuple[Path, BinarySpec | None]] = []
     if not args:
         for bname in active_binaries(ctx.config):
-            cand = ctx.paths.extract_db_path(ctx.decompiler, bname)
+            cand = ctx.paths.extract_db_path(bname)
             if cand.is_file():
                 targets.append((cand, BINARY_SPECS[bname]))
         if not targets:
@@ -643,7 +643,7 @@ def run_check_extract(repo_root: Path, args: Sequence[str]) -> int:
                 bname = BinaryName(raw)
                 targets.append(
                     (
-                        ctx.paths.extract_db_path(ctx.decompiler, bname),
+                        ctx.paths.extract_db_path(bname),
                         BINARY_SPECS[bname],
                     )
                 )

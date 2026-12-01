@@ -1,4 +1,4 @@
-"""Offline unit tests for `_ghidra.lifecycle`, `_ghidra.decompile`, and `_ghidra.extract_facts`."""
+"""Offline unit tests for `_ghidra.runtime` and `_ghidra.extract_passes`."""
 
 from __future__ import annotations
 
@@ -8,17 +8,19 @@ from typing import Any, ClassVar
 
 import pytest
 
-from twdll._ghidra import (
-    MAX_DECOMPILE_WORKERS,
+from twdll._ghidra import runtime
+from twdll._ghidra.extract_passes import (
     DecompileOptions,
-    detect_host_ram_bytes,
     iter_functions,
     iter_pseudocode,
     iter_sections,
     iter_strings,
     iter_symbols,
     iter_xrefs,
-    lifecycle,
+)
+from twdll._ghidra.runtime import (
+    MAX_DECOMPILE_WORKERS,
+    detect_host_ram_bytes,
     recommended_jvm_heap_gb,
     recommended_worker_count,
 )
@@ -559,7 +561,7 @@ def test_iter_pseudocode_handles_ok_timeout_error_skipped_and_recycle(
             return _FakeTaskMonitorAdapter
         raise AssertionError(f"Unexpected jclass: {name}")
 
-    monkeypatch.setattr(lifecycle, "jclass", _fake_jclass)
+    monkeypatch.setattr(runtime, "jclass", _fake_jclass)
 
     rows = {
         r.function_address: r
@@ -635,7 +637,7 @@ def test_iter_pseudocode_retry_paths_and_disabled(monkeypatch: pytest.MonkeyPatc
             return _FakeTaskMonitorAdapter
         raise AssertionError(f"Unexpected jclass: {name}")
 
-    monkeypatch.setattr(lifecycle, "jclass", _fake_jclass)
+    monkeypatch.setattr(runtime, "jclass", _fake_jclass)
 
     # 1. Retry enabled (90s > 30s): both TIMEOUT result and timeout exception succeed on 2nd try
     rows = {

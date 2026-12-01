@@ -38,7 +38,6 @@ from twdll.domain import (
     BinaryStatus,
     CleanResult,
     CleanTarget,
-    Decompiler,
     HostOS,
     InitResult,
     PortableArchiveSpec,
@@ -63,6 +62,15 @@ from twdll.domain import (
     verify_binary_header,
 )
 
+__all__ = [
+    "build_cargo_env",
+    "clean",
+    "discover_steam_binaries",
+    "init",
+    "open_depot_console",
+    "status",
+]
+
 Downloader = Callable[[str, Path, ProgressCallback], None]
 _VdfLoads = Callable[[str], dict[str, object]]
 
@@ -77,8 +85,6 @@ def format_config_toml(config: WorkspaceConfig) -> str:
     """Serialize `WorkspaceConfig` to deterministic TOML."""
     targets_toml = ", ".join(f'"{t.value}"' for t in config.targets)
     lines = [
-        '# Active decompiler: "ghidra" or "ida"',
-        f'decompiler = "{config.decompiler.value}"',
         "# Selected 32-bit target binaries (attila_linux_64 reference is always included)",
         f"targets = [{targets_toml}]",
         "",
@@ -94,7 +100,6 @@ def format_config_toml(config: WorkspaceConfig) -> str:
             "# Optional explicit tool directory overrides (never resolved from user PATH)",
             f"ghidra_dir = {_escape_toml_path(config.toolchain.ghidra_dir)}",
             f"java_home = {_escape_toml_path(config.toolchain.java_home)}",
-            f"ida_dir = {_escape_toml_path(config.toolchain.ida_dir)}",
             f"rust_dir = {_escape_toml_path(config.toolchain.rust_dir)}",
             "",
         ]
@@ -394,18 +399,15 @@ def provision_toolchain(
         return current
 
     by_name = {tool.name: tool for tool in current.tools}
-    if ctx.decompiler is Decompiler.GHIDRA:
-        if not by_name[ToolName.GHIDRA].ready and ctx.config.toolchain.ghidra_dir is None:
-            _download_and_extract(
-                GHIDRA_PORTABLE_SPEC, ctx.paths.tools_dir, downloader, on_progress
-            )
-        if not by_name[ToolName.JAVA].ready and ctx.config.toolchain.java_home is None:
-            _download_and_extract(
-                JDK_PORTABLE_SPECS[ctx.host_os],
-                ctx.paths.tools_dir,
-                downloader,
-                on_progress,
-            )
+    if not by_name[ToolName.GHIDRA].ready and ctx.config.toolchain.ghidra_dir is None:
+        _download_and_extract(GHIDRA_PORTABLE_SPEC, ctx.paths.tools_dir, downloader, on_progress)
+    if not by_name[ToolName.JAVA].ready and ctx.config.toolchain.java_home is None:
+        _download_and_extract(
+            JDK_PORTABLE_SPECS[ctx.host_os],
+            ctx.paths.tools_dir,
+            downloader,
+            on_progress,
+        )
     rust_tool = by_name.get(ToolName.RUST)
     if rust_tool is not None and not rust_tool.ready and ctx.config.toolchain.rust_dir is None:
         _download_and_extract(
@@ -454,7 +456,8 @@ def _apply_linux_cargo_env(env: dict[str, str], path_entries: list[str], tools_d
             env["AR"] = str(ar_exe)
 
 
-def _build_cargo_env(rust_dir: Path, tools_dir: Path, host_os: HostOS) -> dict[str, str]:
+def build_cargo_env(rust_dir: Path, tools_dir: Path, host_os: HostOS) -> dict[str, str]:
+    """Build an isolated Cargo environment using provisioned Rust and C toolchains."""
     env = os.environ.copy()
     bin_dir = rust_dir / "bin"
     rustc_exe = "rustc.exe" if host_os is HostOS.WINDOWS else "rustc"
@@ -499,7 +502,7 @@ def ensure_dwarf_exporter_built(
 
     on_progress(ProgressEvent(ProgressKind.STEP, "build:twdll-dwarf", "Building twdll-dwarf", 0, 1))
     cargo_exe = "cargo.exe" if ctx.host_os is HostOS.WINDOWS else "cargo"
-    env = _build_cargo_env(rust_dir, ctx.paths.tools_dir, ctx.host_os)
+    env = build_cargo_env(rust_dir, ctx.paths.tools_dir, ctx.host_os)
     try:
         proc = subprocess.run(
             [
@@ -680,6 +683,17 @@ def find_binary_in_steam(spec: BinarySpec, steamapps_dirs: Sequence[Path]) -> Pa
             if verify_binary_header(candidate, spec.arch):
                 return candidate
     return None
+
+
+def discover_steam_binaries(host_os: HostOS) -> dict[BinaryName, Path]:
+    """Return header-verified Steam binary paths keyed by `BinaryName` for `host_os`."""
+    steamapps_dirs = discover_steamapps_dirs(candidate_steam_roots(host_os), host_os=host_os)
+    found: dict[BinaryName, Path] = {}
+    for name, spec in BINARY_SPECS.items():
+        path = find_binary_in_steam(spec, steamapps_dirs)
+        if path is not None:
+            found[name] = path
+    return found
 
 
 def _missing_binary_instruction(
@@ -1012,7 +1026,6 @@ def resolve_all_binaries(
 def status(
     ctx: WorkspaceContext,
     steam_roots: Sequence[Path] | None = None,
-    ida_dirs: Sequence[Path] | None = None,
 ) -> WorkspaceStatus:
     """Read-only workspace status inspection (`twdll status`)."""
     roots = tuple(steam_roots) if steam_roots is not None else candidate_steam_roots(ctx.host_os)
@@ -1022,8 +1035,7 @@ def status(
         config_file=ctx.paths.config_file,
         config_exists=ctx.paths.config_file.is_file(),
         host_os=ctx.host_os,
-        decompiler=ctx.decompiler,
-        toolchain=resolve_toolchain(ctx, ida_dirs=ida_dirs),
+        toolchain=resolve_toolchain(ctx),
         binaries=resolve_all_binaries(ctx, steamapps_dirs, stage=False),
         steps=inspect_step_directories(ctx),
     )
@@ -1066,7 +1078,6 @@ def init(
     return InitResult(
         config_file=ctx.paths.config_file,
         config_created=not config_existed,
-        decompiler=ctx.decompiler,
         toolchain=toolchain,
         binaries=binaries,
     )

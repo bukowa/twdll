@@ -15,7 +15,7 @@ from mcp.types import CallToolResult
 
 import twdll.init as init_mod
 import twdll.mcp as mcp_mod
-from twdll.domain import BinaryName, CleanTarget, Decompiler, HostOS, WorkspaceContext
+from twdll.domain import BinaryName, CleanTarget, HostOS, WorkspaceContext
 from twdll.mcp import build_mcp_server
 
 
@@ -69,14 +69,13 @@ def test_mcp_calls_init_status_clean(tmp_path: Path, monkeypatch: pytest.MonkeyP
         server,
         "twdll_init",
         {
-            "decompiler": Decompiler.GHIDRA.value,
             "targets": [BinaryName.ROME2_WINDOWS_32.value],
             "skip_toolchain": True,
             "skip_binaries": True,
         },
     )
     assert init_payload["config_created"] is True
-    assert init_payload["decompiler"] == Decompiler.GHIDRA.value
+    assert "decompiler" not in init_payload
     init_bins = cast("list[dict[str, object]]", init_payload["binaries"])
     assert [b["name"] for b in init_bins] == [
         BinaryName.ATTILA_LINUX_64.value,
@@ -91,7 +90,6 @@ def test_mcp_calls_init_status_clean(tmp_path: Path, monkeypatch: pytest.MonkeyP
         BinaryName.ROME2_WINDOWS_32.value,
     ]
 
-    # External edits to twdll.toml should be reflected immediately on subsequent MCP calls.
     config_file = WorkspaceContext.from_root(tmp_path).paths.config_file
     config_file.write_text(
         config_file.read_text(encoding="utf-8").replace(
@@ -122,11 +120,9 @@ def test_mcp_analyze_runs_worker_subprocess_with_cwd_and_explicit_overrides(
         BinaryName.ATTILA_LINUX_64,
     )
     worker_payload = {
-        "decompiler": Decompiler.GHIDRA.value,
         "targets": [
             {
                 "binary": BinaryName.ATTILA_LINUX_64.value,
-                "decompiler": Decompiler.GHIDRA.value,
                 "project_path": str(expected_gpr),
                 "analyzed": True,
                 "skipped": True,
@@ -149,17 +145,17 @@ def test_mcp_analyze_runs_worker_subprocess_with_cwd_and_explicit_overrides(
     monkeypatch.setattr(mcp_mod.subprocess, "Popen", _FakePopen)
     server = build_mcp_server(
         WorkspaceContext.from_root(tmp_path),
-        cli_overrides=("--decompiler", "ghidra"),
+        cli_overrides=("--ghidra-dir", "/opt/ghidra"),
     )
 
     result = _call_tool(server, "twdll_analyze", {"binaries": [BinaryName.ATTILA_LINUX_64.value]})
-    assert result["decompiler"] == Decompiler.GHIDRA.value
+    assert "decompiler" not in result
     assert captured["cmd"] == [
         sys.executable,
         "-m",
         "twdll.cli",
-        "--decompiler",
-        "ghidra",
+        "--ghidra-dir",
+        "/opt/ghidra",
         "analyze",
         BinaryName.ATTILA_LINUX_64.value,
         "--json",
@@ -174,15 +170,12 @@ def test_mcp_extract_runs_worker_subprocess_with_force_and_7200s_timeout(
 ) -> None:
     captured: dict[str, Any] = {}
     expected_db = WorkspaceContext.from_root(tmp_path).paths.extract_db_path(
-        Decompiler.GHIDRA,
         BinaryName.ATTILA_LINUX_64,
     )
     worker_payload = {
-        "decompiler": Decompiler.GHIDRA.value,
         "targets": [
             {
                 "binary": BinaryName.ATTILA_LINUX_64.value,
-                "decompiler": Decompiler.GHIDRA.value,
                 "db_path": str(expected_db),
                 "skipped": False,
                 "duration_seconds": 12.5,
@@ -214,7 +207,7 @@ def test_mcp_extract_runs_worker_subprocess_with_force_and_7200s_timeout(
         "twdll_extract",
         {"binaries": [BinaryName.ATTILA_LINUX_64.value], "force": True},
     )
-    assert result["decompiler"] == Decompiler.GHIDRA.value
+    assert "decompiler" not in result
     assert captured["timeout"] == 7200.0
     assert captured["cmd"] == [
         sys.executable,

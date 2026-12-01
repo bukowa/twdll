@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from twdll._ghidra import lifecycle
-from twdll._ghidra.dwarf_types import make_category_path, split_cpp_namespace, unwrap_type_row
+from twdll import database
+from twdll._ghidra import runtime
 from twdll.domain import (
     DwarfFunctionRow,
     DwarfGlobalRow,
@@ -16,10 +17,10 @@ from twdll.domain import (
     DwarfMemberRow,
     DwarfParameterRow,
     DwarfPassName,
-    DwarfPassStats,
     DwarfSecondaryVtableRow,
     DwarfTypeRow,
     DwarfVtableEntryRow,
+    PassStats,
 )
 
 
@@ -47,7 +48,7 @@ class _LayoutCtx:
     vt_by_class: dict[int, list[DwarfVtableEntryRow]]
     direct_members: dict[int, list[DwarfMemberRow]]
     direct_inhs: dict[int, list[DwarfInheritanceRow]]
-    stats: lifecycle.StatsCollector
+    stats: runtime.StatsCollector
     void_dt: Any
     default_ptr_dt: Any
     category_path_cls: Any
@@ -69,7 +70,7 @@ def _valid_bitfield_base(mdt: Any, sz: int, bitfield_cls: Any) -> Any:
         2: "ghidra.program.model.data.UnsignedShortDataType",
         4: "ghidra.program.model.data.UnsignedIntegerDataType",
     }.get(sz, "ghidra.program.model.data.UnsignedLongLongDataType")
-    return lifecycle.jclass(fallback_cls).dataType
+    return runtime.jclass(fallback_cls).dataType
 
 
 def _populate_vtable_slot_fn(
@@ -98,7 +99,7 @@ def _populate_vtable_slot_fn(
             pdt = lctx.inputs.type_map.get(pr.type_id, lctx.default_ptr_dt)
             if pdt == lctx.void_dt:
                 pdt = lctx.default_ptr_dt
-            ut = unwrap_type_row(pr.type_id, lctx.inputs.type_rows)
+            ut = runtime.unwrap_type_row(pr.type_id, lctx.inputs.type_rows)
             if (
                 ut is not None
                 and ut.kind in ("struct", "class", "union")
@@ -153,8 +154,8 @@ def _populate_and_stamp_one_sec_vtbl(
 ) -> None:
     trow = target.type_row
     vtable_addr = target.vtable_address
-    ns, leaf = split_cpp_namespace(trow.qualified_name)
-    cat = make_category_path(lctx.category_path_cls, ns)
+    ns, leaf = runtime.split_cpp_namespace(trow.qualified_name)
+    cat = runtime.make_category_path(lctx.category_path_cls, ns)
     max_slot = max(e.slot_index for e in target.entries)
     vt_len = (max_slot + 1) * 8
     if vt_len <= 0:
@@ -221,13 +222,13 @@ def _build_vtable_structs(lctx: _LayoutCtx) -> tuple[dict[int, Any], list[tuple[
         trow = lctx.inputs.type_rows.get(ctid)
         if trow is None:
             continue
-        ns, leaf = split_cpp_namespace(trow.qualified_name)
-        cat = make_category_path(lctx.category_path_cls, ns)
+        ns, leaf = runtime.split_cpp_namespace(trow.qualified_name)
+        cat = runtime.make_category_path(lctx.category_path_cls, ns)
         max_slot = max(e.slot_index for e in entries)
         vt_struct = lctx.struct_cls(cat, f"{leaf}_vtbl", (max_slot + 1) * 8)
         used_names: set[str] = set()
         for e in entries:
-            _, mleaf = split_cpp_namespace(e.method_name)
+            _, mleaf = runtime.split_cpp_namespace(e.method_name)
             fdef = lctx.func_def_cls(cat, f"{leaf}::{mleaf}_{e.slot_index}")
             _populate_vtable_slot_fn(lctx, fdef, ctid, e)
             slot_ptr = lctx.dtm.getPointer(fdef, 8)
@@ -274,7 +275,7 @@ def _topo_sort_unions(lctx: _LayoutCtx) -> list[int]:
             return
         visiting.add(utid)
         for m in lctx.direct_members.get(utid, ()):
-            mt = unwrap_type_row(m.member_type_id, lctx.inputs.type_rows)
+            mt = runtime.unwrap_type_row(m.member_type_id, lctx.inputs.type_rows)
             if mt is not None and mt.type_id in union_set:
                 visit(mt.type_id)
         visiting.remove(utid)
@@ -523,7 +524,7 @@ def _populate_structs(lctx: _LayoutCtx, vtbl_ptr_map: dict[int, Any]) -> None:
 
 def _ensure_namespace(program: Any, ns_parts: tuple[str, ...]) -> Any:
     sym_table = program.getSymbolTable()
-    source_imported = lifecycle.jclass("ghidra.program.model.symbol.SourceType").IMPORTED
+    source_imported = runtime.jclass("ghidra.program.model.symbol.SourceType").IMPORTED
     parent = program.getGlobalNamespace()
     for part in ns_parts:
         parent = sym_table.getOrCreateNameSpace(parent, part, source_imported)
@@ -545,7 +546,7 @@ class _GlobalStampCtx:
     source_type_cls: Any
     ztv_ranges: Sequence[tuple[int, int]]
     stamped_ranges: list[tuple[int, int]]
-    stats: lifecycle.StatsCollector
+    stats: runtime.StatsCollector
 
 
 def _stamp_single_global(gctx: _GlobalStampCtx, g: DwarfGlobalRow, dt: Any) -> None:
@@ -574,7 +575,7 @@ def _stamp_single_global(gctx: _GlobalStampCtx, g: DwarfGlobalRow, dt: Any) -> N
         gctx.stats.inc("globals_stamped")
         primary = gctx.sym_table.getPrimarySymbol(addr)
         if primary is None or primary.getSource() == gctx.source_type_cls.DEFAULT:
-            ns_parts, leaf = split_cpp_namespace(g.qualified_name)
+            ns_parts, leaf = runtime.split_cpp_namespace(g.qualified_name)
             ns = _ensure_namespace(gctx.program, ns_parts)
             gctx.sym_table.createLabel(addr, leaf, ns, gctx.source_type_cls.IMPORTED)
             gctx.stats.inc("globals_labeled")
@@ -586,18 +587,18 @@ def stamp_dwarf_globals(
     program: Any,
     inputs: DwarfLayoutInputs,
     ztv_ranges: Sequence[tuple[int, int]],
-    stats: lifecycle.StatsCollector,
+    stats: runtime.StatsCollector,
 ) -> None:
     """Stamp non-executable `.data`/`.bss` DWARF globals and labels onto `program`."""
-    void_dt = lifecycle.jclass("ghidra.program.model.data.VoidDataType").dataType
+    void_dt = runtime.jclass("ghidra.program.model.data.VoidDataType").dataType
     gctx = _GlobalStampCtx(
         program=program,
         listing=program.getListing(),
         mem=program.getMemory(),
         addr_space=program.getAddressFactory().getDefaultAddressSpace(),
         sym_table=program.getSymbolTable(),
-        addr_set_cls=lifecycle.jclass("ghidra.program.model.address.AddressSet"),
-        source_type_cls=lifecycle.jclass("ghidra.program.model.symbol.SourceType"),
+        addr_set_cls=runtime.jclass("ghidra.program.model.address.AddressSet"),
+        source_type_cls=runtime.jclass("ghidra.program.model.symbol.SourceType"),
         ztv_ranges=ztv_ranges,
         stamped_ranges=[],
         stats=stats,
@@ -610,9 +611,9 @@ def stamp_dwarf_globals(
         _stamp_single_global(gctx, g, dt)
 
 
-def pass2_vtables_and_structs(program: Any, inputs: DwarfLayoutInputs) -> DwarfPassStats:
+def pass2_vtables_and_structs(program: Any, inputs: DwarfLayoutInputs) -> PassStats:
     """Materialize vtables, unions, flattened structs, and globals in `program`."""
-    void_dt = lifecycle.jclass("ghidra.program.model.data.VoidDataType").dataType
+    void_dt = runtime.jclass("ghidra.program.model.data.VoidDataType").dataType
     dtm = program.getDataTypeManager()
     vt_by_class: dict[int, list[DwarfVtableEntryRow]] = defaultdict(list)
     for v in inputs.vtables:
@@ -634,19 +635,19 @@ def pass2_vtables_and_structs(program: Any, inputs: DwarfLayoutInputs) -> DwarfP
         vt_by_class=vt_by_class,
         direct_members=direct_members,
         direct_inhs=direct_inhs,
-        stats=lifecycle.StatsCollector(DwarfPassName.PASS2_LAYOUTS),
+        stats=runtime.StatsCollector(DwarfPassName.PASS2_LAYOUTS),
         void_dt=void_dt,
         default_ptr_dt=dtm.getPointer(void_dt, 8),
-        category_path_cls=lifecycle.jclass("ghidra.program.model.data.CategoryPath"),
-        struct_cls=lifecycle.jclass("ghidra.program.model.data.StructureDataType"),
-        func_def_cls=lifecycle.jclass("ghidra.program.model.data.FunctionDefinitionDataType"),
-        param_def_cls=lifecycle.jclass("ghidra.program.model.data.ParameterDefinitionImpl"),
-        bitfield_cls=lifecycle.jclass("ghidra.program.model.data.BitFieldDataType"),
-        conflict_replace=lifecycle.jclass(
+        category_path_cls=runtime.jclass("ghidra.program.model.data.CategoryPath"),
+        struct_cls=runtime.jclass("ghidra.program.model.data.StructureDataType"),
+        func_def_cls=runtime.jclass("ghidra.program.model.data.FunctionDefinitionDataType"),
+        param_def_cls=runtime.jclass("ghidra.program.model.data.ParameterDefinitionImpl"),
+        bitfield_cls=runtime.jclass("ghidra.program.model.data.BitFieldDataType"),
+        conflict_replace=runtime.jclass(
             "ghidra.program.model.data.DataTypeConflictHandler"
         ).REPLACE_HANDLER,
-        undef1_dt=lifecycle.jclass("ghidra.program.model.data.Undefined1DataType").dataType,
-        array_cls=lifecycle.jclass("ghidra.program.model.data.ArrayDataType"),
+        undef1_dt=runtime.jclass("ghidra.program.model.data.Undefined1DataType").dataType,
+        array_cls=runtime.jclass("ghidra.program.model.data.ArrayDataType"),
         vtbl_ptr_map={},
     )
 
@@ -661,3 +662,26 @@ def pass2_vtables_and_structs(program: Any, inputs: DwarfLayoutInputs) -> DwarfP
         program.endTransaction(tx, True)
     program.clearUndo()
     return lctx.stats.freeze()
+
+
+def run_dwarf_layouts(program: Any, db_path: Path) -> PassStats:
+    """Enrich pass slot: load DWARF vtable/struct/global layouts and stamp onto `program`."""
+    type_map, type_rows = runtime.get_program_dwarf_types(program)
+    vtables, members, inheritances = database.load_dwarf_struct_layouts(db_path)
+    sec_vtables = database.load_dwarf_secondary_vtables(db_path)
+    vt_funcs, vt_params = database.load_dwarf_vtable_function_signatures(db_path)
+    globals_ = database.load_dwarf_globals(db_path)
+    return pass2_vtables_and_structs(
+        program,
+        DwarfLayoutInputs(
+            type_map=type_map,
+            type_rows=type_rows,
+            members=members,
+            inheritances=inheritances,
+            vtables=vtables,
+            secondary_vtables=sec_vtables,
+            vtable_funcs=vt_funcs,
+            vtable_params=vt_params,
+            globals_=globals_,
+        ),
+    )
