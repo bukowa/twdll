@@ -358,6 +358,24 @@ def _rule_elf_vtable_physics(rctx: ExtractCheckContext) -> list[str]:
             f"{len(bad_primary)} primary vtables have word[-2] (offset_to_top) != 0: {bad_primary[:5]}"
         )
 
+    dup_vt = rctx.conn.execute(
+        "SELECT hex(vtable_address), COUNT(*) FROM dwarf_types "
+        "WHERE vtable_address IS NOT NULL GROUP BY vtable_address HAVING COUNT(*) > 1"
+    ).fetchall()
+    if dup_vt:
+        failures.append(
+            f"{len(dup_vt)} duplicate vtable_address values in dwarf_types: {dup_vt[:5]}"
+        )
+
+    non_cls_vt = rctx.conn.execute(
+        "SELECT kind, qualified_name, hex(vtable_address) FROM dwarf_types "
+        "WHERE vtable_address IS NOT NULL AND kind NOT IN ('struct', 'class')"
+    ).fetchall()
+    if non_cls_vt:
+        failures.append(
+            f"{len(non_cls_vt)} non-struct/class rows have vtable_address: {non_cls_vt[:5]}"
+        )
+
     sec_rows = rctx.conn.execute(
         "SELECT DISTINCT class_type_id, vtable_address, offset_to_top FROM dwarf_secondary_vtables"
     ).fetchall()

@@ -19,7 +19,9 @@ pub struct ZtvSymbolInfo {
 }
 
 pub struct ElfVtableIndex {
-    pub ztv_by_class: HashMap<String, ZtvSymbolInfo>,
+    pub ztvs: Vec<ZtvSymbolInfo>,
+    pub ztv_by_class: HashMap<String, usize>,
+    pub ztv_by_mangled_key: HashMap<String, usize>,
     pub pure_virtual_addrs: HashSet<u64>,
     pub func_sym_by_addr: HashMap<u64, String>,
     pub data_sym_by_name: HashMap<String, u64>,
@@ -88,6 +90,22 @@ pub fn parse_itanium_ztv_name(sym: &str) -> Option<String> {
     }
 }
 
+pub fn parse_itanium_ztv_mangled_key(sym: &str) -> Option<String> {
+    let base = sym.split('@').next().unwrap_or(sym);
+    let rest = base.strip_prefix("_ZTV")?;
+    if rest.is_empty() || rest.starts_with('Z') {
+        return None;
+    }
+    if let Some(inner) = rest.strip_prefix('N') {
+        let key = inner.strip_suffix('E')?;
+        (!key.is_empty()).then(|| key.to_string())
+    } else if rest.starts_with(|c: char| c.is_ascii_digit() || c == 'S') {
+        Some(rest.to_string())
+    } else {
+        None
+    }
+}
+
 fn is_valid_vtable_slot_target(
     val: u64,
     exec_ranges: &[(u64, u64)],
@@ -103,7 +121,8 @@ fn is_valid_vtable_slot_target(
 }
 
 pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
-    let mut ztv_raw: Vec<(String, String, u64, u64)> = Vec::new();
+    let mut ztv_raw: Vec<(String, u64, u64)> = Vec::new();
+    let mut seen_ztv_addrs: HashSet<u64> = HashSet::new();
     let mut rtti_addrs: HashSet<u64> = HashSet::new();
     let mut pure_virtual_addrs: HashSet<u64> = HashSet::new();
     let mut func_sym_by_addr: HashMap<u64, String> = HashMap::new();
@@ -113,10 +132,13 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
     for sym in obj.symbols() {
         let Ok(name) = sym.name() else { continue };
         let addr = sym.address();
-        if name.starts_with("_ZTV") && addr != 0 && sym.size() >= 24 {
-            if let Some(qn) = parse_itanium_ztv_name(name) {
-                ztv_raw.push((qn, name.to_string(), addr, sym.size()));
-            }
+        if !sym.is_undefined()
+            && name.starts_with("_ZTV")
+            && addr != 0
+            && sym.size() >= 24
+            && seen_ztv_addrs.insert(addr)
+        {
+            ztv_raw.push((name.to_string(), addr, sym.size()));
         } else if name.starts_with("_ZTI") && addr != 0 {
             rtti_addrs.insert(addr);
         } else if name.starts_with("__cxa_pure_virtual") && addr != 0 {
@@ -163,10 +185,13 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
         .filter_map(|sec| {
             let addr = sec.address();
             let size = sec.size();
-            if addr == 0 || size < 8 {
+            if addr == 0 || size < 8 || sec.kind() == SectionKind::UninitializedData {
                 return None;
             }
             let data = sec.data().ok()?;
+            if data.len() < 8 {
+                return None;
+            }
             Some((addr, size, data))
         })
         .collect();
@@ -175,15 +200,17 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
         for &(saddr, ssize, data) in &sections {
             if va >= saddr && va + 8 <= saddr + ssize {
                 let off = (va - saddr) as usize;
-                let bytes: [u8; 8] = data[off..off + 8].try_into().ok()?;
+                let bytes: [u8; 8] = data.get(off..off + 8)?.try_into().ok()?;
                 return Some(u64::from_le_bytes(bytes));
             }
         }
         None
     };
 
+    let mut ztvs = Vec::with_capacity(ztv_raw.len());
     let mut ztv_by_class = HashMap::with_capacity(ztv_raw.len());
-    for (qn, sym_name, sym_addr, sym_size) in ztv_raw {
+    let mut ztv_by_mangled_key = HashMap::with_capacity(ztv_raw.len());
+    for (sym_name, sym_addr, sym_size) in ztv_raw {
         let total_words = (sym_size / 8) as usize;
         let Some((vptr_addr, slot_targets, secondary_vtables)) = parse_ztv_symbol(
             sym_addr,
@@ -197,19 +224,25 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
             continue;
         };
 
-        ztv_by_class.insert(
-            qn,
-            ZtvSymbolInfo {
-                symbol_name: sym_name,
-                vtable_address: vptr_addr,
-                slot_targets,
-                secondary_vtables,
-            },
-        );
+        let idx = ztvs.len();
+        if let Some(qn) = parse_itanium_ztv_name(&sym_name) {
+            ztv_by_class.entry(qn).or_insert(idx);
+        }
+        if let Some(mkey) = parse_itanium_ztv_mangled_key(&sym_name) {
+            ztv_by_mangled_key.entry(mkey).or_insert(idx);
+        }
+        ztvs.push(ZtvSymbolInfo {
+            symbol_name: sym_name,
+            vtable_address: vptr_addr,
+            slot_targets,
+            secondary_vtables,
+        });
     }
 
     ElfVtableIndex {
+        ztvs,
         ztv_by_class,
+        ztv_by_mangled_key,
         pure_virtual_addrs,
         func_sym_by_addr,
         data_sym_by_name,
@@ -380,7 +413,7 @@ fn parse_ztv_symbol(
 mod tests {
     use super::{
         is_indexable_data_symbol, is_itanium_ctor_symbol, is_valid_vtable_slot_target,
-        parse_itanium_ztv_name, parse_ztv_symbol,
+        parse_itanium_ztv_mangled_key, parse_itanium_ztv_name, parse_ztv_symbol,
     };
     use object::SymbolKind;
     use std::collections::{HashMap, HashSet};
@@ -396,6 +429,39 @@ mod tests {
             parse_itanium_ztv_name("_ZTVNSt6locale5facetE").as_deref(),
             Some("std::locale::facet")
         );
+    }
+
+    #[test]
+    fn test_parse_itanium_ztv_mangled_key() {
+        assert_eq!(
+            parse_itanium_ztv_mangled_key("_ZTV4UNIT").as_deref(),
+            Some("4UNIT")
+        );
+        assert_eq!(
+            parse_itanium_ztv_mangled_key("_ZTVN12EMPIREBATTLE17VICTORY_CONDITIONE").as_deref(),
+            Some("12EMPIREBATTLE17VICTORY_CONDITION")
+        );
+        assert_eq!(
+            parse_itanium_ztv_mangled_key("_ZTV14SAFER_LISTENERI10UNIT_EVENTE").as_deref(),
+            Some("14SAFER_LISTENERI10UNIT_EVENTE")
+        );
+        assert_eq!(
+            parse_itanium_ztv_mangled_key(
+                "_ZTVN12EMPIREBATTLE15BASE_SCENE_NODEIN3FOO3BAREEE"
+            )
+            .as_deref(),
+            Some("12EMPIREBATTLE15BASE_SCENE_NODEIN3FOO3BAREE")
+        );
+        assert_eq!(
+            parse_itanium_ztv_mangled_key("_ZTVSt9basic_iosIcSt11char_traitsIcEE@@GLIBCXX_3.4")
+                .as_deref(),
+            Some("St9basic_iosIcSt11char_traitsIcEE")
+        );
+        assert_eq!(
+            parse_itanium_ztv_mangled_key("_ZTVSi").as_deref(),
+            Some("Si")
+        );
+        assert_eq!(parse_itanium_ztv_mangled_key("_ZTVZ4funcvE5Local"), None);
     }
 
     #[test]

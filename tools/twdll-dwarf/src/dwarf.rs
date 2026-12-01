@@ -9,7 +9,7 @@ use crate::db::{
     TypeRow, UnitRow, VariableRow, VtableEntryRow,
 };
 use crate::layout::{RawInheritSpec, RawMemberSpec, is_stl_stub_name, resolve_struct_layout};
-use crate::vtable::build_elf_vtable_index;
+use crate::vtable::{ElfVtableIndex, ZtvSymbolInfo, build_elf_vtable_index};
 
 #[derive(Clone, Debug)]
 struct CuMember {
@@ -133,6 +133,7 @@ struct CuType {
     inherits: Vec<CuInherit>,
     enumerators: Vec<(String, i64)>,
     virtual_methods: Vec<CuVirtualMethod>,
+    static_member_linkages: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -889,6 +890,7 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
             let mut inherits = Vec::new();
             let mut enumerators = Vec::new();
             let mut virtual_methods = Vec::new();
+            let mut static_member_linkages = Vec::new();
             let mut has_virtual_method = false;
             let mut has_destructor = false;
             let mut child_subprogs = Vec::new();
@@ -971,7 +973,8 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
                                     is_static_member: true,
                                 },
                             );
-                            if m_linkage_name.is_some() {
+                            if let Some(ref mln) = m_linkage_name {
+                                static_member_linkages.push((m.name.clone(), mln.clone()));
                                 cu_globals.push(CuGlobalVar {
                                     name: Some(m.name.clone()),
                                     qual_name: qname,
@@ -1127,6 +1130,7 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
                     inherits,
                     enumerators,
                     virtual_methods,
+                    static_member_linkages,
                 },
             );
         }
@@ -1218,6 +1222,7 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
                     inherits: Vec::new(),
                     enumerators: Vec::new(),
                     virtual_methods: Vec::new(),
+                    static_member_linkages: Vec::new(),
                 },
             );
         }
@@ -2452,6 +2457,7 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
     let mut all_copy_ctor_candidates: Vec<CandidateCopyCtor> = Vec::new();
     let mut func_param0_info: FnvHashMap<i64, (i64, i64)> = FnvHashMap::default();
     let mut pending_globals_by_addr: HashMap<u64, PendingGlobal> = HashMap::new();
+    let mut type_ztv_candidates: FnvHashMap<i64, usize> = FnvHashMap::default();
 
     let mut unit_headers = dwarf.units();
     while let Some(header) = unit_headers
@@ -2548,7 +2554,6 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
             named_ids: &'a mut HashMap<&'static str, HashMap<String, i64>>,
             structural_ids: &'a mut StructuralTypeIdMap,
             types_out: &'a mut Vec<TypeRow>,
-            ztv_by_class: &'a HashMap<String, crate::vtable::ZtvSymbolInfo>,
         }
 
         fn intern_cu_type(ctx: &mut InternCuTypeCtx<'_>, off: usize, depth: usize) -> i64 {
@@ -2607,12 +2612,6 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                     .insert(ct.qual_name.clone(), tid);
                 ctx.cu_to_global.insert(off, tid);
 
-                let (vtable_symbol, vtable_address) = ctx
-                    .ztv_by_class
-                    .get(&ct.qual_name)
-                    .map(|z| (Some(z.symbol_name.clone()), Some(z.vtable_address as i64)))
-                    .unwrap_or((None, None));
-
                 let direct_non_trivial = ct.has_virtual_method || ct.has_destructor;
                 let stl_stub = is_stl_stub_name(&ct.qual_name);
 
@@ -2624,8 +2623,8 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                     target_type_id: None,
                     array_count: None,
                     containing_type_id: None,
-                    vtable_symbol,
-                    vtable_address,
+                    vtable_symbol: None,
+                    vtable_address: None,
                     is_declaration: ct.is_decl,
                     is_non_trivial_for_calls: direct_non_trivial,
                     is_stl_stub: stl_stub,
@@ -2699,10 +2698,70 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                 named_ids: &mut named_type_ids,
                 structural_ids: &mut structural_type_ids,
                 types_out: &mut batch.types,
-                ztv_by_class: &vtable_index.ztv_by_class,
             };
             for off in &cu_type_offs {
                 intern_cu_type(&mut intern_ctx, *off, 0);
+            }
+        }
+
+        // Exact Itanium mangled-key matching from direct member subprograms and static members
+        if !vtable_index.ztv_by_mangled_key.is_empty() {
+            for sp in cu_subprogs.values() {
+                let Some(ln) = sp.linkage_name.as_deref() else {
+                    continue;
+                };
+                let Some(cls_off) = sp.enclosing_type_off.or(sp.containing_type_off) else {
+                    continue;
+                };
+                let Some(&tid) = cu_to_global_type.get(&cls_off) else {
+                    continue;
+                };
+                if type_ztv_candidates.contains_key(&tid) {
+                    continue;
+                }
+                let Some(ct) = cu_types.get(&cls_off) else {
+                    continue;
+                };
+                if !matches!(ct.kind, "struct" | "class") {
+                    continue;
+                }
+                let is_dtor = sp.name.as_deref().is_some_and(|n| n.starts_with('~'));
+                let is_ctor = match (sp.name.as_deref(), ct.name.as_deref()) {
+                    (Some(sn), Some(cn)) => strip_template_args(sn) == strip_template_args(cn),
+                    _ => false,
+                };
+                if let Some(zidx) = match_member_linkage_to_ztv_idx(
+                    ln,
+                    sp.name.as_deref(),
+                    is_dtor || is_ctor,
+                    false,
+                    &vtable_index.ztv_by_mangled_key,
+                ) {
+                    type_ztv_candidates.insert(tid, zidx);
+                }
+            }
+            for (&off, ct) in &cu_types {
+                if ct.static_member_linkages.is_empty() || !matches!(ct.kind, "struct" | "class") {
+                    continue;
+                }
+                let Some(&tid) = cu_to_global_type.get(&off) else {
+                    continue;
+                };
+                if type_ztv_candidates.contains_key(&tid) {
+                    continue;
+                }
+                for (mname, mln) in &ct.static_member_linkages {
+                    if let Some(zidx) = match_member_linkage_to_ztv_idx(
+                        mln,
+                        Some(mname.as_str()),
+                        false,
+                        true,
+                        &vtable_index.ztv_by_mangled_key,
+                    ) {
+                        type_ztv_candidates.insert(tid, zidx);
+                        break;
+                    }
+                }
             }
         }
 
@@ -3431,6 +3490,18 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         out
     };
 
+    let ztv_by_tid = assign_canonical_vtables(
+        &mut batch.types,
+        &batch.functions,
+        &raw_vtable_decls,
+        &raw_direct_members,
+        &raw_direct_inherits,
+        &func_id_by_address,
+        &func_id_by_linkage,
+        &vtable_index,
+        type_ztv_candidates,
+    );
+
     let mut poly_tids: Vec<i64> = (1..=(batch.types.len() as i64))
         .filter(|&tid| {
             raw_vtable_decls.contains_key(&tid)
@@ -3441,8 +3512,7 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
 
     let mut decl_func_id_by_slot: FnvHashMap<(i64, i64), i64> = FnvHashMap::default();
     for tid in poly_tids {
-        let qn = &batch.types[(tid - 1) as usize].qualified_name;
-        let ztv_info = vtable_index.ztv_by_class.get(qn);
+        let ztv_info = ztv_by_tid.get(&tid).copied();
         let decl_slots =
             resolve_class_vtable_slots(tid, &raw_vtable_decls, &raw_direct_inherits, &batch.types);
 
@@ -3922,6 +3992,302 @@ fn is_recursively_empty_base(
     })();
     visiting.remove(&u);
     result
+}
+
+fn cpp_qualified_leaf(qname: &str) -> &str {
+    let bytes = qname.as_bytes();
+    let mut angle: usize = 0;
+    let mut paren: usize = 0;
+    let mut last_sep_end: usize = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b':' if angle == 0
+                && paren == 0
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b':' =>
+            {
+                i += 2;
+                last_sep_end = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    &qname[last_sep_end..]
+}
+
+fn match_member_linkage_to_ztv_idx(
+    linkage_name: &str,
+    member_name: Option<&str>,
+    is_ctor_or_dtor: bool,
+    is_static_var: bool,
+    ztv_by_mangled_key: &HashMap<String, usize>,
+) -> Option<usize> {
+    let base = linkage_name.split('@').next().unwrap_or(linkage_name);
+    let unwrapped_owned;
+    let sym = if base.starts_with("_ZTh") || base.starts_with("_ZTv") {
+        unwrapped_owned = strip_adjusting_thunk_prefix(base)?;
+        unwrapped_owned.as_str()
+    } else {
+        base
+    };
+
+    if is_static_var {
+        let mname = member_name?;
+        let rest = sym.strip_prefix("_ZN")?;
+        let suffix = format!("{}{mname}E", mname.len());
+        let prefix = rest.strip_suffix(&suffix)?;
+        return ztv_by_mangled_key.get(prefix).copied();
+    }
+
+    let rest = sym
+        .strip_prefix("_ZNKV")
+        .or_else(|| sym.strip_prefix("_ZNK"))
+        .or_else(|| sym.strip_prefix("_ZNV"))
+        .or_else(|| sym.strip_prefix("_ZN"))?;
+
+    if is_ctor_or_dtor {
+        for marker in ["D1E", "D0E", "D2E", "C1E", "C2E", "C3E"] {
+            for (pos, _) in rest.rmatch_indices(marker) {
+                if let Some(&zidx) = ztv_by_mangled_key.get(&rest[..pos]) {
+                    return Some(zidx);
+                }
+            }
+        }
+        return None;
+    }
+
+    let raw_name = member_name?;
+    let ident = strip_template_args(raw_name);
+    if ident.is_empty()
+        || ident.starts_with("operator")
+        || ident.starts_with('~')
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    for term in ['E', 'I'] {
+        let needle = format!("{}{ident}{term}", ident.len());
+        for (pos, _) in rest.rmatch_indices(&needle) {
+            if let Some(&zidx) = ztv_by_mangled_key.get(&rest[..pos]) {
+                return Some(zidx);
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assign_canonical_vtables<'a>(
+    types: &mut [TypeRow],
+    functions: &[FunctionRow],
+    raw_vtable_decls: &FnvHashMap<i64, Vec<RawVtableDecl>>,
+    raw_direct_members: &FnvHashMap<i64, Vec<RawMemberSpec>>,
+    raw_direct_inherits: &RawDirectInheritsMap,
+    func_id_by_address: &FnvHashMap<i64, i64>,
+    func_id_by_linkage: &HashMap<String, i64>,
+    vtable_index: &'a ElfVtableIndex,
+    mut type_ztv_candidates: FnvHashMap<i64, usize>,
+) -> FnvHashMap<i64, &'a ZtvSymbolInfo> {
+    if !vtable_index.ztv_by_mangled_key.is_empty() {
+        for f in functions {
+            let (Some(raw_ctid), Some(ln)) = (f.containing_type_id, f.linkage_name.as_deref())
+            else {
+                continue;
+            };
+            let tid = resolve_global_underlying(types, raw_ctid);
+            if type_ztv_candidates.contains_key(&tid) {
+                continue;
+            }
+            let Some(t) = types.get((tid - 1) as usize) else {
+                continue;
+            };
+            if !matches!(t.kind, "struct" | "class") {
+                continue;
+            }
+            let fn_leaf = cpp_qualified_leaf(&f.qualified_name);
+            let cls_leaf = cpp_qualified_leaf(&t.qualified_name);
+            let is_ctor_or_dtor = fn_leaf.starts_with('~')
+                || strip_template_args(fn_leaf) == strip_template_args(cls_leaf);
+            if let Some(zidx) = match_member_linkage_to_ztv_idx(
+                ln,
+                Some(fn_leaf),
+                is_ctor_or_dtor,
+                false,
+                &vtable_index.ztv_by_mangled_key,
+            ) {
+                type_ztv_candidates.insert(tid, zidx);
+            }
+        }
+
+        for (&raw_tid, decls) in raw_vtable_decls {
+            let tid = resolve_global_underlying(types, raw_tid);
+            if type_ztv_candidates.contains_key(&tid) {
+                continue;
+            }
+            let Some(t) = types.get((tid - 1) as usize) else {
+                continue;
+            };
+            if !matches!(t.kind, "struct" | "class") {
+                continue;
+            }
+            for decl in decls {
+                let Some(ln) = decl.linkage_name.as_deref() else {
+                    continue;
+                };
+                let is_dtor = decl.method_name.starts_with('~');
+                if let Some(zidx) = match_member_linkage_to_ztv_idx(
+                    ln,
+                    Some(decl.method_name.as_str()),
+                    is_dtor,
+                    false,
+                    &vtable_index.ztv_by_mangled_key,
+                ) {
+                    type_ztv_candidates.insert(tid, zidx);
+                    break;
+                }
+            }
+        }
+    }
+
+    for t in types.iter() {
+        if !matches!(t.kind, "struct" | "class") || type_ztv_candidates.contains_key(&t.type_id) {
+            continue;
+        }
+        if let Some(&zidx) = vtable_index.ztv_by_class.get(&t.qualified_name) {
+            type_ztv_candidates.insert(t.type_id, zidx);
+        }
+    }
+
+    // Fallback for unclaimed `_ZTV*` symbols (such as function-local `_ZTVZ...` classes or
+    // classes lacking `DW_AT_linkage_name` on member DIEs): match via unique (`ztv_freq == 1`)
+    // concrete virtual destructor slots.
+    let mut claimed_ztv = vec![false; vtable_index.ztvs.len()];
+    for &zidx in type_ztv_candidates.values() {
+        if let Some(slot) = claimed_ztv.get_mut(zidx) {
+            *slot = true;
+        }
+    }
+    if claimed_ztv.iter().any(|&c| !c) {
+        let mut ztv_freq: FnvHashMap<u64, u32> = FnvHashMap::default();
+        for z in &vtable_index.ztvs {
+            let mut seen_va: FnvHashSet<u64> = FnvHashSet::default();
+            for &va in &z.slot_targets {
+                if va != 0 && !vtable_index.pure_virtual_addrs.contains(&va) && seen_va.insert(va) {
+                    *ztv_freq.entry(va).or_insert(0) += 1;
+                }
+            }
+            for sec in &z.secondary_vtables {
+                for &va in &sec.slot_targets {
+                    if va != 0
+                        && !vtable_index.pure_virtual_addrs.contains(&va)
+                        && seen_va.insert(va)
+                    {
+                        *ztv_freq.entry(va).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let mut fallback_by_tid: FnvHashMap<i64, Vec<usize>> = FnvHashMap::default();
+        for (zidx, z) in vtable_index.ztvs.iter().enumerate() {
+            if claimed_ztv[zidx] {
+                continue;
+            }
+            let mut dtor_tids: FnvHashSet<i64> = FnvHashSet::default();
+            let all_slots = z.slot_targets.iter().copied().chain(
+                z.secondary_vtables
+                    .iter()
+                    .flat_map(|s| s.slot_targets.iter().copied()),
+            );
+            for va in all_slots {
+                if ztv_freq.get(&va).copied() != Some(1) {
+                    continue;
+                }
+                let fid = func_id_by_address.get(&(va as i64)).copied().or_else(|| {
+                    vtable_index
+                        .func_sym_by_addr
+                        .get(&va)
+                        .and_then(|s| strip_adjusting_thunk_prefix(s))
+                        .and_then(|base| func_id_by_linkage.get(&base).copied())
+                });
+                let Some(f) = fid.and_then(|id| functions.get((id - 1) as usize)) else {
+                    continue;
+                };
+                if !cpp_qualified_leaf(&f.qualified_name).starts_with('~') {
+                    continue;
+                }
+                let Some(raw_ctid) = f.containing_type_id else {
+                    continue;
+                };
+                let tid = resolve_global_underlying(types, raw_ctid);
+                if type_ztv_candidates.contains_key(&tid) {
+                    continue;
+                }
+                if types
+                    .get((tid - 1) as usize)
+                    .is_some_and(|t| matches!(t.kind, "struct" | "class"))
+                {
+                    dtor_tids.insert(tid);
+                }
+            }
+            if dtor_tids.len() == 1
+                && let Some(&tid) = dtor_tids.iter().next()
+            {
+                fallback_by_tid.entry(tid).or_default().push(zidx);
+            }
+        }
+        for (tid, zidxs) in fallback_by_tid {
+            if zidxs.len() == 1 {
+                type_ztv_candidates.insert(tid, zidxs[0]);
+            }
+        }
+    }
+
+    // Strict 1:1 canonical binding: each `ztv_idx` (`vtable_address`) binds to at most one
+    // canonical `TypeRow`, preventing cross-CU template spelling duplicates (`> >` vs `>>`).
+    let mut tids_by_ztv: FnvHashMap<usize, Vec<i64>> = FnvHashMap::default();
+    for (tid, zidx) in type_ztv_candidates {
+        if types
+            .get((tid - 1) as usize)
+            .is_some_and(|t| matches!(t.kind, "struct" | "class"))
+        {
+            tids_by_ztv.entry(zidx).or_default().push(tid);
+        }
+    }
+
+    let mut ztv_by_tid: FnvHashMap<i64, &'a ZtvSymbolInfo> =
+        FnvHashMap::with_capacity_and_hasher(tids_by_ztv.len(), Default::default());
+    for (zidx, tids) in tids_by_ztv {
+        let Some(z) = vtable_index.ztvs.get(zidx) else {
+            continue;
+        };
+        let Some(winner_tid) = tids.into_iter().max_by_key(|&tid| {
+            let t = &types[(tid - 1) as usize];
+            (
+                !t.is_declaration,
+                raw_vtable_decls.contains_key(&tid),
+                raw_direct_members.contains_key(&tid) || raw_direct_inherits.contains_key(&tid),
+                std::cmp::Reverse(tid),
+            )
+        }) else {
+            continue;
+        };
+        let t = &mut types[(winner_tid - 1) as usize];
+        t.vtable_symbol = Some(z.symbol_name.clone());
+        t.vtable_address = Some(z.vtable_address as i64);
+        ztv_by_tid.insert(winner_tid, z);
+    }
+
+    ztv_by_tid
 }
 
 #[cfg(test)]
@@ -4404,6 +4770,7 @@ mod tests {
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
                 virtual_methods: Vec::new(),
+                static_member_linkages: Vec::new(),
             },
         );
         cu_types.insert(
@@ -4423,6 +4790,7 @@ mod tests {
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
                 virtual_methods: Vec::new(),
+                static_member_linkages: Vec::new(),
             },
         );
         cu_types.insert(
@@ -4442,6 +4810,7 @@ mod tests {
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
                 virtual_methods: Vec::new(),
+                static_member_linkages: Vec::new(),
             },
         );
         cu_types.insert(
@@ -4461,6 +4830,7 @@ mod tests {
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
                 virtual_methods: Vec::new(),
+                static_member_linkages: Vec::new(),
             },
         );
 
@@ -4626,6 +4996,7 @@ mod tests {
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
                 virtual_methods: Vec::new(),
+                static_member_linkages: Vec::new(),
             },
         );
         cu_types.insert(
@@ -4645,6 +5016,7 @@ mod tests {
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
                 virtual_methods: Vec::new(),
+                static_member_linkages: Vec::new(),
             },
         );
         let mut cu_subprogs = FnvHashMap::default();
@@ -5703,5 +6075,157 @@ mod tests {
                 .as_deref(),
             Some("int,sse"),
         );
+    }
+
+    #[test]
+    fn test_cpp_qualified_leaf_and_itanium_member_linkage_matching() {
+        assert_eq!(
+            cpp_qualified_leaf("EMPIREBATTLE::BASE_SCENE_NODE<FOO::BAR>::~BASE_SCENE_NODE"),
+            "~BASE_SCENE_NODE"
+        );
+        assert_eq!(
+            cpp_qualified_leaf("NS::FOO<A::B>::~FOO<A::B>"),
+            "~FOO<A::B>"
+        );
+        assert_eq!(cpp_qualified_leaf("FOO::getID1"), "getID1");
+
+        let mut ztv_by_key = HashMap::new();
+        ztv_by_key.insert("14SAFER_LISTENERI10UNIT_EVENTE".to_string(), 0usize);
+        ztv_by_key.insert("5OUTERIiE".to_string(), 1usize);
+        ztv_by_key.insert("5OUTERIiE5INNER".to_string(), 2usize);
+        ztv_by_key.insert("3Foo".to_string(), 3usize);
+        ztv_by_key.insert("Si".to_string(), 4usize);
+
+        // Template destructor (including virtual-inheritance D2EPKv)
+        assert_eq!(
+            match_member_linkage_to_ztv_idx(
+                "_ZN14SAFER_LISTENERI10UNIT_EVENTED2EPKv",
+                Some("~SAFER_LISTENER"),
+                true,
+                false,
+                &ztv_by_key,
+            ),
+            Some(0)
+        );
+        // Nested class vs outer template class
+        assert_eq!(
+            match_member_linkage_to_ztv_idx(
+                "_ZN5OUTERIiE3fooEv",
+                Some("foo"),
+                false,
+                false,
+                &ztv_by_key,
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            match_member_linkage_to_ztv_idx(
+                "_ZN5OUTERIiE5INNER3fooEv",
+                Some("foo"),
+                false,
+                false,
+                &ztv_by_key,
+            ),
+            Some(2)
+        );
+        // Repeated parameter identifier matching method name (`bar`)
+        assert_eq!(
+            match_member_linkage_to_ztv_idx(
+                "_ZN3Foo3barEN2NS3barE",
+                Some("bar"),
+                false,
+                false,
+                &ztv_by_key,
+            ),
+            Some(3)
+        );
+        // Standard Itanium `std::basic_istream` compression (`Si`)
+        assert_eq!(
+            match_member_linkage_to_ztv_idx("_ZNSiD1Ev", Some("~basic_istream"), true, false, &ztv_by_key),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn test_assign_canonical_vtables_enforces_1_to_1_and_skips_typedefs() {
+        let mut types = vec![
+            make_type(1, "class", "FOO<BAR<int> >", Some(16), None, true),
+            make_type(2, "class", "FOO<BAR<int>>", Some(16), None, false),
+            make_type(3, "typedef", "UNIT", None, Some(2), false),
+            make_type(4, "class", "local::1::0x10::LocalCls", Some(8), None, false),
+        ];
+        let ztv_tmpl = ZtvSymbolInfo {
+            symbol_name: "_ZTV3FOOI3BARIiEE".to_string(),
+            vtable_address: 0x380_0018,
+            slot_targets: vec![0x40_1000],
+            secondary_vtables: Vec::new(),
+        };
+        let ztv_local = ZtvSymbolInfo {
+            symbol_name: "_ZTVZ4funcvE8LocalCls".to_string(),
+            vtable_address: 0x380_0110,
+            slot_targets: vec![0x40_2000],
+            secondary_vtables: Vec::new(),
+        };
+        let mut ztv_by_class = HashMap::new();
+        ztv_by_class.insert("UNIT".to_string(), 0usize);
+        let mut ztv_by_mangled_key = HashMap::new();
+        ztv_by_mangled_key.insert("3FOOI3BARIiEE".to_string(), 0usize);
+
+        let vtable_index = ElfVtableIndex {
+            ztvs: vec![ztv_tmpl, ztv_local],
+            ztv_by_class,
+            ztv_by_mangled_key,
+            pure_virtual_addrs: HashSet::new(),
+            func_sym_by_addr: HashMap::new(),
+            data_sym_by_name: HashMap::new(),
+            ctor_sym_names: HashSet::new(),
+        };
+
+        let functions = vec![FunctionRow {
+            function_id: 1,
+            unit_id: 1,
+            address: Some(0x40_2000),
+            byte_size: Some(16),
+            linkage_name: Some("_ZZ4funcvEN8LocalClsD1Ev".to_string()),
+            qualified_name: "local::1::0x10::LocalCls::~LocalCls".to_string(),
+            containing_type_id: Some(4),
+            return_type_id: None,
+            vtable_slot_index: Some(0),
+            virtuality: 1,
+            is_inline: false,
+            is_declaration: false,
+            is_variadic: false,
+            has_object_pointer: true,
+            is_sret: false,
+            decl_file: None,
+            decl_line: None,
+        }];
+        let mut func_id_by_address = FnvHashMap::default();
+        func_id_by_address.insert(0x40_2000, 1);
+
+        let mut candidates = FnvHashMap::default();
+        candidates.insert(1, 0usize);
+        candidates.insert(2, 0usize);
+
+        let ztv_by_tid = assign_canonical_vtables(
+            &mut types,
+            &functions,
+            &FnvHashMap::default(),
+            &FnvHashMap::default(),
+            &FnvHashMap::default(),
+            &func_id_by_address,
+            &HashMap::new(),
+            &vtable_index,
+            candidates,
+        );
+
+        // Canonical non-declaration `tid = 2` wins over forward-decl `tid = 1` (1:1 vtable_address)
+        assert_eq!(types[0].vtable_address, None);
+        assert_eq!(types[1].vtable_address, Some(0x380_0018));
+        // `typedef` (`tid = 3`) never receives a vtable_address even when name is in `ztv_by_class`
+        assert_eq!(types[2].vtable_address, None);
+        // Local class `_ZTVZ...` (`tid = 4`) recovered via unique concrete destructor slot fallback
+        assert_eq!(types[3].vtable_address, Some(0x380_0110));
+        assert_eq!(ztv_by_tid.len(), 2);
     }
 }
