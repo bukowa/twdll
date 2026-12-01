@@ -42,6 +42,7 @@ __pycache__/
 twdll.toml
 .pytest_cache/
 .ruff_cache/
+.import_linter_cache/
 tools/twdll-dwarf/target/
-tools/ghidra-audit/runs/
 .agents/rules/bukdevice.md
+.agents/handoffs/*
