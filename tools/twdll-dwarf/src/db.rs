@@ -64,6 +64,7 @@ unsafe extern "C" {
         destructor: *const c_void,
     ) -> c_int;
     fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, i_col: c_int) -> i64;
+    fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, i_col: c_int) -> *const c_char;
 }
 
 #[derive(Clone, Debug)]
@@ -363,6 +364,34 @@ impl DbConn {
         }
         Ok(())
     }
+
+    fn verify_foreign_keys(&self) -> Result<(), String> {
+        let stmt = self.prepare("PRAGMA foreign_key_check;")?;
+        let rc = unsafe { sqlite3_step(stmt.ptr) };
+        if rc == SQLITE_DONE {
+            return Ok(());
+        }
+        if rc == SQLITE_ROW {
+            let col_text = |col: c_int| -> String {
+                let ptr = unsafe { sqlite3_column_text(stmt.ptr, col) };
+                if ptr.is_null() {
+                    "<null>".to_string()
+                } else {
+                    unsafe { CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            };
+            let table = col_text(0);
+            let rowid = unsafe { sqlite3_column_int64(stmt.ptr, 1) };
+            let parent = col_text(2);
+            let fkid = unsafe { sqlite3_column_int64(stmt.ptr, 3) };
+            return Err(format!(
+                "FOREIGN KEY constraint failed: table={table} rowid={rowid} parent={parent} fkid={fkid}"
+            ));
+        }
+        Err(db_err(self.ptr, "PRAGMA foreign_key_check"))
+    }
 }
 
 impl Stmt {
@@ -437,7 +466,11 @@ impl Stmt {
 pub fn write_batch_to_staging_db(staging_path: &Path, batch: &DwarfBatch) -> Result<(), String> {
     let conn = DbConn::open_existing(staging_path)?;
     conn.verify_required_tables()?;
-    conn.exec("PRAGMA foreign_keys = ON;")?;
+    // Bulk-load with per-row FK tracking disabled to avoid SQLite's O(N^2) deferred-FK child scans
+    // on unindexed self-referencing FKs (dwarf_types) and forward refs, then verify all FKs
+    // atomically via `PRAGMA foreign_key_check` inside the same transaction before COMMIT.
+    // Safe because this connection is dedicated to this call and the DDL defines no ON DELETE/UPDATE actions.
+    conn.exec("PRAGMA foreign_keys = OFF;")?;
     conn.exec("PRAGMA synchronous = NORMAL;")?;
     conn.exec("BEGIN IMMEDIATE TRANSACTION;")?;
 
@@ -651,7 +684,10 @@ pub fn write_batch_to_staging_db(staging_path: &Path, batch: &DwarfBatch) -> Res
         Ok(())
     })();
 
-    if let Err(err) = res.and_then(|()| conn.exec("COMMIT;")) {
+    if let Err(err) = res
+        .and_then(|()| conn.verify_foreign_keys())
+        .and_then(|()| conn.exec("COMMIT;"))
+    {
         let _ = conn.exec("ROLLBACK;");
         return Err(err);
     }
@@ -665,10 +701,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
-
-    unsafe extern "C" {
-        fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, i_col: c_int) -> *const c_char;
-    }
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1131,6 +1163,43 @@ mod tests {
             .unwrap();
         assert_eq!(unsafe { sqlite3_step(stmt.ptr) }, SQLITE_ROW);
         assert_eq!(unsafe { sqlite3_column_int64(stmt.ptr, 0) }, 0);
+    }
+
+    #[test]
+    fn test_forward_referenced_dwarf_types_and_vtables_commit() {
+        let tmp = TempDb::new("forward_refs");
+        let conn = tmp.open_with_ddl(DDL_12_TABLES);
+        drop(conn);
+
+        let mut batch = sample_batch();
+        let chain_len: i64 = 32;
+        batch.types.clear();
+        for id in 1..=chain_len {
+            batch.types.push(TypeRow {
+                type_id: id,
+                kind: if id == chain_len { "class" } else { "pointer" },
+                qualified_name: format!("ChainType{id}"),
+                byte_size: Some(8),
+                target_type_id: (id < chain_len).then_some(id + 1),
+                array_count: None,
+                containing_type_id: (id < chain_len).then_some(chain_len),
+                vtable_symbol: None,
+                vtable_address: None,
+                is_declaration: false,
+                is_non_trivial_for_calls: false,
+                is_stl_stub: false,
+                is_referenced: true,
+                abi_class: None,
+            });
+        }
+        write_batch_to_staging_db(&tmp.path, &batch).unwrap();
+
+        let verify_conn = DbConn::open_existing(&tmp.path).unwrap();
+        let stmt = verify_conn
+            .prepare("SELECT COUNT(*) FROM dwarf_types")
+            .unwrap();
+        assert_eq!(unsafe { sqlite3_step(stmt.ptr) }, SQLITE_ROW);
+        assert_eq!(unsafe { sqlite3_column_int64(stmt.ptr, 0) }, chain_len);
     }
 
     #[test]

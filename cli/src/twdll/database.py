@@ -407,20 +407,38 @@ class ExtractStagingWriter:
 
     @contextmanager
     def transaction(self) -> Generator[None]:
-        """Group multiple batch inserts into a single SQLite transaction for deferred FKs."""
+        """Group coarse bulk inserts in one transaction, verifying FKs before commit.
+
+        Disables per-row FK tracking (`PRAGMA foreign_keys = OFF`) for the duration of
+        the outermost transaction to avoid SQLite's O(N^2) deferred-FK full-table scans
+        on unindexed self-referencing FKs (e.g. `functions.thunk_target_address`), then
+        enforces all foreign keys atomically via `PRAGMA foreign_key_check` before
+        `COMMIT` and restores `PRAGMA foreign_keys = ON` on exit. Safe because the DDL
+        defines no `ON DELETE`/`ON UPDATE` actions; intended for coarse bulk loads, not
+        per-row loops.
+        """
         conn = self._require_conn()
         if self._in_transaction:
             yield
             return
+        if conn.in_transaction:
+            msg = "ExtractStagingWriter.transaction() entered with an active SQLite transaction"
+            raise RuntimeError(msg)
+        conn.execute("PRAGMA foreign_keys = OFF")
         self._in_transaction = True
         try:
             yield
+            sample = conn.execute("PRAGMA foreign_key_check").fetchmany(5)
+            if sample:
+                msg = f"FOREIGN KEY constraint failed: {sample!r}"
+                raise sqlite3.IntegrityError(msg)
             conn.commit()
         except BaseException:
             conn.rollback()
             raise
         finally:
             self._in_transaction = False
+            conn.execute("PRAGMA foreign_keys = ON")
 
     def insert_sections_batch(self, rows: Sequence[SectionRow]) -> None:
         if not rows:

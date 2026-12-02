@@ -701,6 +701,35 @@ def test_writer_transaction_allows_forward_thunk_and_rejects_orphans(tmp_path: P
             )
 
 
+def test_writer_transaction_rollback_leaves_zero_rows_and_restores_fk_pragma(
+    tmp_path: Path,
+) -> None:
+    staging = WorkspaceContext.from_root(tmp_path).paths.extract_staging_db_path(
+        BinaryName.ATTILA_WINDOWS_32
+    )
+    init_extract_staging_db(staging, include_dwarf=False)
+
+    with ExtractStagingWriter(staging) as writer:
+        with pytest.raises(sqlite3.IntegrityError), writer.transaction():
+            writer.insert_functions_batch(
+                [
+                    _make_function_row(0x401000, name="valid_fn"),
+                    _make_function_row(
+                        0x402000, name="dangling", is_thunk=True, thunk_target_address=0x999999
+                    ),
+                ]
+            )
+
+        # PRAGMA foreign_keys must be restored to ON after rollback.
+        with pytest.raises(sqlite3.IntegrityError):
+            writer.insert_pseudocode_batch(
+                [PseudocodeRow(Address(0x401000), DecompileStatus.OK, "void f(){}", None, 1, 1)]
+            )
+
+    with closing(sqlite3.connect(staging)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM functions").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize(
     ("include_dwarf", "orphan_sql"),
     [
