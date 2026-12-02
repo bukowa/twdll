@@ -7,14 +7,15 @@
 `twdll` enables Total War modders (`rome2`, `attila`, `tob`) and AI agents to reverse-engineer Warscape game internals locally into verified SQLite databases and build a shared C++ SDK, Lua script extender (`twdll.dll`), and coexisting DLL plugins without manual RE boilerplate.
 
 - **Stage 1–2 (Frozen Baseline):** Existing C++/Lua extender (`src/`, `CMakeLists.txt`, root `tests/`, LDoc under `docs/{attila,rome2,lua}/`, `docs/CMakeLists.txt`, `docs/engine_tweakers_inventory.md`). Frozen until Stage 2.5 extraction is complete.
-- **Stage 2.5 (Active — Local RE Pipeline):** Cross-platform Ghidra-only Python 3.12+ CLI (`cli/`), Rust ELF64 DWARF exporter (`tools/twdll-dwarf/`), and zero-token deterministic verification gates (`./tools/check`). See [SPEC.md](SPEC.md) and [docs/plans/pipeline.md](docs/plans/pipeline.md).
+- **Stage 2.5 (Active — Local RE Pipeline):** Cross-platform Ghidra-only Python 3.12+ CLI (`cli/`), Rust ELF64 DWARF exporter (`tools/twdll-dwarf/`), and deterministic verification gates (`./tools/check`). See [docs/plans/pipeline.md](docs/plans/pipeline.md).
 - **Stage 3 (Shelved Until Post-Extract):** Universal early loader (`winmm.dll`), pure-C 3-game Plugin SDK, and Campaign AI telemetry hooks.
 
 ## 2. Workstream Plans (`docs/plans/`)
 
 | Plan | Status | Scope |
 | :--- | :--- | :--- |
-| [docs/plans/pipeline.md](docs/plans/pipeline.md) | **Active** | Queue A (`attila_linux_64` 1-by-1 pass re-audit + full re-extract), Queue B (empirical 32-bit PE32 baseline & passes), and deferred post-extract `sql`/`derive` options |
+| [docs/plans/pipeline.md](docs/plans/pipeline.md) | **Active** | Queue A (`attila_linux_64` conservation gate + 1-by-1 pass audit), Queue B (patch-resilient 32-bit PE32 full `.reloc` + `CALL` + `.text` byte-accounting pipeline), and next step: read-only `twdll sql` (CLI + MCP) |
+| [docs/plans/derive.md](docs/plans/derive.md) | **Shelved (post-extract)** | Framework seed for Structural Fingerprinting & Symbol Porting (`DeriveContext(source_db, target_db)` + 1-file `derive_passes/` across `ELF64 -> PE32` and game updates like Rome II *Pantheon Update*) |
 | [docs/plans/plugin_sdk.md](docs/plans/plugin_sdk.md) | **Shelved (post-extract)** | Loose brainstorm seed for 3-game early loader, pure-C Plugin SDK, 32-bit lifecycle test host, and `MESSAGE_REPORTER` hook candidates |
 | [docs/plans/cai_telemetry.md](docs/plans/cai_telemetry.md) | **Shelved (post-extract)** | 5-stage Campaign AI decision telemetry grammar, occupation action enum, and SEH/zero-alloc C++ hook rules |
 
@@ -28,13 +29,12 @@
 | [docs/re/attila_linux_64/battle_message_reporter.md](docs/re/attila_linux_64/battle_message_reporter.md) | DWARF-anchored `EMPIREBATTLE::MESSAGE_REPORTER` & `ENTITY_HIT_MESSAGE` layout and dispatch facts |
 | `docs/re/{attila_windows_32,rome2_windows_32,tob_windows_32}/` | Per-binary 32-bit RE fact sheets (each links `Reference: ../attila_linux_64/<topic>.md` when anchored) |
 
-## 4. Architectural Decisions Still Holding
+## 4. Decisions That Still Hold
 
-1. **Ghidra-Only + Native Binary Physics:** Removed dead `Decompiler.IDA` code, `--decompiler`, `--ida-dir`, `.i64`, and `ghidra_` artifact prefixes. `twdll init` provisions portable Ghidra 12.2, Temurin JDK 25, and Rust 1.95 automatically.
-2. **Thin Closed Core + Modular Pass Slots:** `analyze.py`, `extract.py`, `_ghidra/runtime.py`, and `tools/check.py` stay closed; per-arch profiles (`_ghidra/profiles.py`) and isolated 1-file pass slots (`_ghidra/{analyze,enrich,extract}_passes/`) are enforced by 10 `import-linter` contracts in `cli/pyproject.toml`.
-3. **19-Table `STRICT` + `DEFERRABLE FK` SQLite Contract:** All 7 core + 12 `dwarf_*` tables enforce `STRICT`, boolean/domain `CHECK`s, and 24 `DEFERRABLE INITIALLY DEFERRED` foreign keys (`PRAGMA foreign_key_check` before promotion). Zero speculative new tables until empirically driven by Queue A/B.
-4. **Zero-Token Deterministic Verification:** `./tools/check [all|py|rust|binaries|analyze|extract]` is the sole definition of done for code, binary baseline, analysis coverage, and extraction invariants.
-5. **Flat WCE Documentation Model:** Root `AGENTS.md` + `PLAN.md` + `SPEC.md` paired with `docs/plans/*.md` and `docs/re/`. No `CLAUDE.md`, `docs/designs/`, `proposals/`, `.agents/handoffs/`, or `.agents/prompts/`.
+1. **Ghidra-Only Toolchain:** No IDA support (`--decompiler`, `.i64`); `twdll init` provisions portable Ghidra 12.2, Temurin JDK 25, and Rust 1.95 automatically.
+2. **19-Table `STRICT` SQLite Schema:** 7 core + 12 `dwarf_*` tables enforce `STRICT`, domain `CHECK`s, and `PRAGMA foreign_key_check` before promotion. No speculative tables until empirically driven by Queue A/B.
+3. **Zero-Token Verification:** `./tools/check [all|py|rust|binaries|analyze|extract]` is the sole definition of done.
+4. **Flat 4-Surface Documentation Model:** `AGENTS.md`, `PLAN.md`, `docs/plans/*.md`, and `docs/re/`. No `SPEC.md`, `CLAUDE.md`, `proposals/`, `.agents/handoffs/`, or `.agents/prompts/`.
 
 ## 5. Rejected Paths (Do Not Revisit Without New Evidence)
 

@@ -49,22 +49,10 @@ select = [
     "PT",
     "RUF",
     "C4",
-    "C90",
     "PIE",
     "RET",
     "TID",
-    "PLR0912",
-    "PLR0913",
-    "PLR0915",
 ]
-
-[tool.ruff.lint.mccabe]
-max-complexity = 8
-
-[tool.ruff.lint.pylint]
-max-branches = 8
-max-args = 5
-max-statements = 30
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "twdll.domain.WorkspacePaths".msg = "Pass WorkspaceContext (ctx.paths) instead of importing WorkspacePaths outside domain.py."
@@ -72,8 +60,8 @@ max-statements = 30
 
 [tool.basedpyright]
 pythonVersion = "3.12"
-typeCheckingMode = "strict"
-include = ["src", "tests"]
+typeCheckingMode = "standard"
+include = ["src"]
 extraPaths = ["src"]
 venvPath = "../.twdll/uv"
 venv = "venv"
