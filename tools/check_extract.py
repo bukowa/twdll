@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import struct
 import time
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
+from elftools.elf.constants import SH_FLAGS
+from elftools.elf.elffile import ELFFile
 from twdll.domain import (
     BINARY_SPECS,
     BinaryArch,
@@ -53,7 +55,7 @@ class ElfSectionSlice:
     size: int
     file_offset: int
     flags: int
-    sh_type: int
+    sh_type: str
 
 
 @dataclass(frozen=True)
@@ -112,55 +114,58 @@ def extract_rule(
     return _register
 
 
-def parse_elf64_sections(elf_bytes: memoryview) -> tuple[ElfSectionSlice, ...]:
-    if len(elf_bytes) < 64 or bytes(elf_bytes[:4]) != b"\x7fELF" or elf_bytes[4] != 2:
+def parse_elf64_sections(stream: BinaryIO) -> tuple[ElfSectionSlice, ...]:
+    elf = ELFFile(stream)
+    if elf.elfclass != 64:
         raise ValueError("Not a valid 64-bit ELF binary")
-    e_shoff = struct.unpack_from("<Q", elf_bytes, 40)[0]
-    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", elf_bytes, 58)
-    if e_shoff == 0 or e_shnum == 0:
-        return ()
-
-    str_hdr_off = e_shoff + e_shstrndx * e_shentsize
-    shstr_off, shstr_sz = struct.unpack_from("<QQ", elf_bytes, str_hdr_off + 24)
-    shstrtab = bytes(elf_bytes[shstr_off : shstr_off + shstr_sz])
-
-    sections: list[ElfSectionSlice] = []
-    for idx in range(e_shnum):
-        off = e_shoff + idx * e_shentsize
-        sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(
-            "<IIQQQQ", elf_bytes, off
+    return tuple(
+        ElfSectionSlice(
+            name=sec.name,
+            vaddr=int(sec["sh_addr"]),
+            size=int(sec["sh_size"]),
+            file_offset=int(sec["sh_offset"]),
+            flags=int(sec["sh_flags"]),
+            sh_type=str(sec["sh_type"]),
         )
-        end_nul = shstrtab.find(b"\x00", sh_name)
-        name = (
-            shstrtab[sh_name:end_nul].decode("utf-8", errors="replace")
-            if end_nul != -1
-            else ""
-        )
-        sections.append(
-            ElfSectionSlice(
-                name=name,
-                vaddr=sh_addr,
-                size=sh_size,
-                file_offset=sh_offset,
-                flags=sh_flags,
-                sh_type=sh_type,
-            )
-        )
-    return tuple(sections)
+        for sec in elf.iter_sections()
+    )
 
 
 def _read_elf_i64_at_va(
-    elf_bytes: memoryview, sections: Sequence[ElfSectionSlice], va: int
+    stream: BinaryIO, sections: Sequence[ElfSectionSlice], va: int
 ) -> int | None:
-    SHT_NOBITS = 8
-    SHF_ALLOC = 0x2
     for sec in sections:
-        if not (sec.flags & SHF_ALLOC) or sec.sh_type == SHT_NOBITS:
+        if not (sec.flags & SH_FLAGS.SHF_ALLOC) or sec.sh_type == "SHT_NOBITS":
             continue
         if sec.vaddr <= va and va + 8 <= sec.vaddr + sec.size:
-            foff = sec.file_offset + (va - sec.vaddr)
-            return int(struct.unpack_from("<q", elf_bytes, foff)[0])
+            stream.seek(sec.file_offset + (va - sec.vaddr))
+            data = stream.read(8)
+            if len(data) == 8:
+                return int.from_bytes(data, "little", signed=True)
+            return None
     return None
+
+
+@extract_rule("schema_strict_and_foreign_keys")
+def _rule_schema_strict_and_foreign_keys(rctx: ExtractCheckContext) -> list[str]:
+    failures: list[str] = []
+    fk_rows = rctx.conn.execute("PRAGMA foreign_key_check").fetchmany(10)
+    if fk_rows:
+        sample = [tuple(r) for r in fk_rows[:5]]
+        failures.append(
+            f"PRAGMA foreign_key_check found violations (first 5): {sample}"
+        )
+
+    non_strict = [
+        str(row[1])
+        for row in rctx.conn.execute("PRAGMA table_list").fetchall()
+        if str(row[2]) == "table"
+        and not str(row[1]).startswith("sqlite_")
+        and int(row[5]) != 1
+    ]
+    if non_strict:
+        failures.append(f"non-STRICT tables found: {non_strict}")
+    return failures
 
 
 @extract_rule("extract_health", requires_extract=True)
@@ -333,76 +338,76 @@ def _rule_dwarf_completeness_and_injection(rctx: ExtractCheckContext) -> list[st
 def _rule_elf_vtable_physics(rctx: ExtractCheckContext) -> list[str]:
     assert rctx.binary_path is not None
     failures: list[str] = []
-    raw = rctx.binary_path.read_bytes()
-    mv = memoryview(raw)
-    sections = parse_elf64_sections(mv)
-    SHF_EXECINSTR = 0x4
-    exec_ranges = [
-        (s.vaddr, s.vaddr + s.size) for s in sections if s.flags & SHF_EXECINSTR
-    ]
+    with rctx.binary_path.open("rb") as stream:
+        sections = parse_elf64_sections(stream)
+        exec_ranges = [
+            (s.vaddr, s.vaddr + s.size)
+            for s in sections
+            if s.flags & SH_FLAGS.SHF_EXECINSTR
+        ]
 
-    def _in_exec(addr: int) -> bool:
-        return addr >= 0x1000 and any(lo <= addr < hi for lo, hi in exec_ranges)
+        def _in_exec(addr: int) -> bool:
+            return addr >= 0x1000 and any(lo <= addr < hi for lo, hi in exec_ranges)
 
-    primary_rows = rctx.conn.execute(
-        "SELECT qualified_name, vtable_address FROM dwarf_types WHERE vtable_address IS NOT NULL"
-    ).fetchall()
-    bad_primary = []
-    for qname, vt_addr in primary_rows:
-        va = int(vt_addr)
-        off_to_top = _read_elf_i64_at_va(mv, sections, va - 16)
-        if off_to_top != 0:
-            bad_primary.append((qname, hex(va), off_to_top))
-    if bad_primary:
-        failures.append(
-            f"{len(bad_primary)} primary vtables have word[-2] (offset_to_top) != 0: {bad_primary[:5]}"
-        )
+        primary_rows = rctx.conn.execute(
+            "SELECT qualified_name, vtable_address FROM dwarf_types WHERE vtable_address IS NOT NULL"
+        ).fetchall()
+        bad_primary = []
+        for qname, vt_addr in primary_rows:
+            va = int(vt_addr)
+            off_to_top = _read_elf_i64_at_va(stream, sections, va - 16)
+            if off_to_top != 0:
+                bad_primary.append((qname, hex(va), off_to_top))
+        if bad_primary:
+            failures.append(
+                f"{len(bad_primary)} primary vtables have word[-2] (offset_to_top) != 0: {bad_primary[:5]}"
+            )
 
-    dup_vt = rctx.conn.execute(
-        "SELECT hex(vtable_address), COUNT(*) FROM dwarf_types "
-        "WHERE vtable_address IS NOT NULL GROUP BY vtable_address HAVING COUNT(*) > 1"
-    ).fetchall()
-    if dup_vt:
-        failures.append(
-            f"{len(dup_vt)} duplicate vtable_address values in dwarf_types: {dup_vt[:5]}"
-        )
+        dup_vt = rctx.conn.execute(
+            "SELECT hex(vtable_address), COUNT(*) FROM dwarf_types "
+            "WHERE vtable_address IS NOT NULL GROUP BY vtable_address HAVING COUNT(*) > 1"
+        ).fetchall()
+        if dup_vt:
+            failures.append(
+                f"{len(dup_vt)} duplicate vtable_address values in dwarf_types: {dup_vt[:5]}"
+            )
 
-    non_cls_vt = rctx.conn.execute(
-        "SELECT kind, qualified_name, hex(vtable_address) FROM dwarf_types "
-        "WHERE vtable_address IS NOT NULL AND kind NOT IN ('struct', 'class')"
-    ).fetchall()
-    if non_cls_vt:
-        failures.append(
-            f"{len(non_cls_vt)} non-struct/class rows have vtable_address: {non_cls_vt[:5]}"
-        )
+        non_cls_vt = rctx.conn.execute(
+            "SELECT kind, qualified_name, hex(vtable_address) FROM dwarf_types "
+            "WHERE vtable_address IS NOT NULL AND kind NOT IN ('struct', 'class')"
+        ).fetchall()
+        if non_cls_vt:
+            failures.append(
+                f"{len(non_cls_vt)} non-struct/class rows have vtable_address: {non_cls_vt[:5]}"
+            )
 
-    sec_rows = rctx.conn.execute(
-        "SELECT DISTINCT class_type_id, vtable_address, offset_to_top FROM dwarf_secondary_vtables"
-    ).fetchall()
-    bad_sec = []
-    for ctid, vt_addr, sub_off in sec_rows:
-        va = int(vt_addr)
-        off_to_top = _read_elf_i64_at_va(mv, sections, va - 16)
-        if off_to_top != int(sub_off):
-            bad_sec.append((ctid, hex(va), off_to_top, int(sub_off)))
-    if bad_sec:
-        failures.append(
-            f"{len(bad_sec)} secondary vtables mismatch offset_to_top at word[-2]: {bad_sec[:5]}"
-        )
+        sec_rows = rctx.conn.execute(
+            "SELECT DISTINCT class_type_id, vtable_address, offset_to_top FROM dwarf_secondary_vtables"
+        ).fetchall()
+        bad_sec = []
+        for ctid, vt_addr, sub_off in sec_rows:
+            va = int(vt_addr)
+            off_to_top = _read_elf_i64_at_va(stream, sections, va - 16)
+            if off_to_top != int(sub_off):
+                bad_sec.append((ctid, hex(va), off_to_top, int(sub_off)))
+        if bad_sec:
+            failures.append(
+                f"{len(bad_sec)} secondary vtables mismatch offset_to_top at word[-2]: {bad_sec[:5]}"
+            )
 
-    slot_rows = rctx.conn.execute(
-        "SELECT class_type_id, slot_index, method_name, target_address "
-        "FROM dwarf_vtable_entries WHERE target_address IS NOT NULL"
-    ).fetchall()
-    bad_slots = [
-        (ctid, slot, mname, hex(int(taddr)))
-        for ctid, slot, mname, taddr in slot_rows
-        if not _in_exec(int(taddr))
-    ]
-    if bad_slots:
-        failures.append(
-            f"{len(bad_slots)} vtable slot targets point outside executable sections: {bad_slots[:5]}"
-        )
+        slot_rows = rctx.conn.execute(
+            "SELECT class_type_id, slot_index, method_name, target_address "
+            "FROM dwarf_vtable_entries WHERE target_address IS NOT NULL"
+        ).fetchall()
+        bad_slots = [
+            (ctid, slot, mname, hex(int(taddr)))
+            for ctid, slot, mname, taddr in slot_rows
+            if not _in_exec(int(taddr))
+        ]
+        if bad_slots:
+            failures.append(
+                f"{len(bad_slots)} vtable slot targets point outside executable sections: {bad_slots[:5]}"
+            )
     return failures
 
 

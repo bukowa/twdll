@@ -1,4 +1,4 @@
-"""Developer check runner for twdll (`py`, `rust`, `analyze`, `extract`)."""
+"""Developer check runner for twdll (`all`, `py`, `rust`, `binaries`, `analyze`, `extract`)."""
 
 from __future__ import annotations
 
@@ -85,6 +85,10 @@ def main(argv: list[str]) -> int:
         run_python()
         run_rust()
         return 0
+    if target == "binaries":
+        import check_binaries
+
+        return check_binaries.run_check_binaries(REPO_ROOT, rest)
     if target == "analyze":
         import check_analyze
 
@@ -95,7 +99,7 @@ def main(argv: list[str]) -> int:
         return check_extract.run_check_extract(REPO_ROOT, rest)
 
     print(
-        f"Usage: {argv[0]} [all|py|rust|analyze [binary...]|extract [binary_or_db...]]",
+        f"Usage: {argv[0]} [all|py|rust|binaries [--report] [binary...]|analyze [binary...]|extract [binary_or_db...]]",
         file=sys.stderr,
     )
     return 2

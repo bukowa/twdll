@@ -9,6 +9,8 @@ description = "Cross-platform reverse-engineering CLI for Warscape Total War"
 requires-python = ">=3.12"
 dependencies = [
     "mcp>=2.0.0",
+    "pefile>=2024.8.26",
+    "pyelftools>=0.31",
     "pyghidra>=2.0.0",
     "rich>=14.0.0",
     "typer>=0.15.0",

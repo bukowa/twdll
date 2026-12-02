@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
-import struct
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pefile
+from elftools.elf.constants import SH_FLAGS
+from elftools.elf.elffile import ELFFile
+from elftools.elf.sections import SymbolTableSection
 from twdll._ghidra import open_ghidra_program_copy, start_ghidra
 from twdll.domain import (
     BINARY_SPECS,
@@ -63,111 +66,85 @@ def analyze_rule(
     return _register
 
 
-def _parse_elf64_defined_func_addrs(elf_bytes: memoryview) -> set[int]:
+def _parse_elf64_defined_func_addrs(binary_path: Path) -> set[int]:
     """Return defined `.text` `STT_FUNC` (`st_size > 0`) virtual addresses from ELF64 `.symtab`."""
-    e_shoff = struct.unpack_from("<Q", elf_bytes, 40)[0]
-    e_shentsize, e_shnum, _ = struct.unpack_from("<HHH", elf_bytes, 58)
-    SHT_SYMTAB = 2
-    SHF_EXECINSTR = 0x4
-    STT_FUNC = 2
-
-    exec_sh_indices: set[int] = set()
-    symtab_sections: list[tuple[int, int, int]] = []
-    for idx in range(e_shnum):
-        off = e_shoff + idx * e_shentsize
-        _, sh_type, sh_flags, _, sh_offset, sh_size = struct.unpack_from(
-            "<IIQQQQ", elf_bytes, off
-        )
-        sh_entsize = struct.unpack_from("<Q", elf_bytes, off + 56)[0]
-        if sh_flags & SHF_EXECINSTR:
-            exec_sh_indices.add(idx)
-        if sh_type == SHT_SYMTAB and sh_entsize >= 24:
-            symtab_sections.append((sh_offset, sh_size, sh_entsize))
-
     func_addrs: set[int] = set()
-    for sh_offset, sh_size, sh_entsize in symtab_sections:
-        for pos in range(sh_offset, sh_offset + sh_size, sh_entsize):
-            _, st_info, _, st_shndx, st_value, st_size = struct.unpack_from(
-                "<IBBHQQ", elf_bytes, pos
-            )
-            st_type = st_info & 0xF
+    with binary_path.open("rb") as stream:
+        elf = ELFFile(stream)
+        exec_sh_indices = {
+            idx
+            for idx, sec in enumerate(elf.iter_sections())
+            if int(sec["sh_flags"]) & SH_FLAGS.SHF_EXECINSTR
+        }
+        for sec in elf.iter_sections():
             if (
-                st_type == STT_FUNC
-                and st_shndx in exec_sh_indices
-                and st_size > 0
-                and st_value > 0
+                not isinstance(sec, SymbolTableSection)
+                or sec["sh_type"] != "SHT_SYMTAB"
             ):
-                func_addrs.add(int(st_value))
+                continue
+            for sym in sec.iter_symbols():
+                entry = sym.entry
+                shndx = entry["st_shndx"]
+                if (
+                    entry["st_info"]["type"] == "STT_FUNC"
+                    and isinstance(shndx, int)
+                    and shndx in exec_sh_indices
+                    and int(entry["st_size"]) > 0
+                    and int(entry["st_value"]) > 0
+                ):
+                    func_addrs.add(int(entry["st_value"]))
     return func_addrs
 
 
-def _parse_pe32_reloc_code_targets(pe_bytes: memoryview) -> set[int]:
+def _parse_pe32_reloc_code_targets(binary_path: Path) -> set[int]:
     """Return `.text` target VAs pointed to by `.reloc` (`HIGHLOW`) slots inside data sections."""
-    e_lfanew = struct.unpack_from("<I", pe_bytes, 0x3C)[0]
-    num_sections = struct.unpack_from("<H", pe_bytes, e_lfanew + 6)[0]
-    opt_hdr_size = struct.unpack_from("<H", pe_bytes, e_lfanew + 20)[0]
-    opt_off = e_lfanew + 24
-    image_base = struct.unpack_from("<I", pe_bytes, opt_off + 28)[0]
-    reloc_rva, reloc_size = struct.unpack_from("<II", pe_bytes, opt_off + 96 + 5 * 8)
-
-    IMAGE_SCN_MEM_EXECUTE = 0x20000000
-    sec_off = opt_off + opt_hdr_size
-    sections: list[tuple[str, int, int, int, int, int]] = []
-    for idx in range(num_sections):
-        pos = sec_off + idx * 40
-        raw_name = (
-            bytes(pe_bytes[pos : pos + 8])
-            .rstrip(b"\x00")
-            .decode("ascii", errors="replace")
+    pe = pefile.PE(str(binary_path), fast_load=True)
+    try:
+        pe.parse_data_directories(
+            directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]]
         )
-        vsize, vrva, raw_sz, raw_ptr = struct.unpack_from("<IIII", pe_bytes, pos + 8)
-        chars = struct.unpack_from("<I", pe_bytes, pos + 36)[0]
-        sections.append((raw_name, vrva, max(vsize, raw_sz), raw_ptr, raw_sz, chars))
+        image_base = int(pe.OPTIONAL_HEADER.ImageBase)
+        image_scn_mem_execute = 0x20000000
+        sections: list[tuple[int, int, int, int, int]] = []
+        for sec in pe.sections:
+            vrva = int(sec.VirtualAddress)
+            vsize = int(sec.Misc_VirtualSize)
+            raw_sz = int(sec.SizeOfRawData)
+            raw_ptr = int(sec.PointerToRawData)
+            chars = int(sec.Characteristics)
+            sections.append((vrva, max(vsize, raw_sz), raw_ptr, raw_sz, chars))
 
-    def _rva_to_foff(rva: int) -> tuple[int, int] | None:
-        for _, vrva, vlen, raw_ptr, raw_sz, chars in sections:
-            if vrva <= rva < vrva + min(vlen, raw_sz):
-                return raw_ptr + (rva - vrva), chars
-        return None
+        def _rva_to_foff(rva: int) -> tuple[int, int] | None:
+            for vrva, vlen, raw_ptr, raw_sz, chars in sections:
+                if vrva <= rva < vrva + min(vlen, raw_sz):
+                    return raw_ptr + (rva - vrva), chars
+            return None
 
-    exec_va_ranges = [
-        (image_base + vrva, image_base + vrva + vlen)
-        for _, vrva, vlen, _, _, chars in sections
-        if chars & IMAGE_SCN_MEM_EXECUTE
-    ]
-    if reloc_rva == 0 or reloc_size == 0:
-        return set()
-
-    reloc_loc = _rva_to_foff(reloc_rva)
-    if reloc_loc is None:
-        return set()
-    pos = reloc_loc[0]
-    end = pos + reloc_size
-    code_targets: set[int] = set()
-    IMAGE_REL_BASED_HIGHLOW = 3
-
-    while pos + 8 <= end and pos + 8 <= len(pe_bytes):
-        page_rva, block_size = struct.unpack_from("<II", pe_bytes, pos)
-        if block_size < 8:
-            break
-        entry_cnt = (block_size - 8) // 2
-        for i in range(entry_cnt):
-            entry = struct.unpack_from("<H", pe_bytes, pos + 8 + i * 2)[0]
-            if (entry >> 12) != IMAGE_REL_BASED_HIGHLOW:
-                continue
-            slot_rva = page_rva + (entry & 0xFFF)
-            slot_info = _rva_to_foff(slot_rva)
-            if slot_info is None:
-                continue
-            slot_foff, slot_chars = slot_info
-            # Only data-section pointer tables (`.rdata` / `.data`), not `.text` instructions
-            if (slot_chars & IMAGE_SCN_MEM_EXECUTE) or slot_foff + 4 > len(pe_bytes):
-                continue
-            target_va = int(struct.unpack_from("<I", pe_bytes, slot_foff)[0])
-            if any(lo <= target_va < hi for lo, hi in exec_va_ranges):
-                code_targets.add(target_va)
-        pos += block_size
-    return code_targets
+        exec_va_ranges = [
+            (image_base + vrva, image_base + vrva + vlen)
+            for vrva, vlen, _, _, chars in sections
+            if chars & image_scn_mem_execute
+        ]
+        reloc_highlow = pefile.RELOCATION_TYPE["IMAGE_REL_BASED_HIGHLOW"]
+        code_targets: set[int] = set()
+        with memoryview(pe.__data__) as raw:
+            for block in getattr(pe, "DIRECTORY_ENTRY_BASERELOC", []) or []:
+                for entry in block.entries:
+                    if int(entry.type) != reloc_highlow:
+                        continue
+                    slot_info = _rva_to_foff(int(entry.rva))
+                    if slot_info is None:
+                        continue
+                    slot_foff, slot_chars = slot_info
+                    # Only data-section pointer tables (`.rdata` / `.data`), not `.text` instructions
+                    if (slot_chars & image_scn_mem_execute) or slot_foff + 4 > len(raw):
+                        continue
+                    target_va = int.from_bytes(raw[slot_foff : slot_foff + 4], "little")
+                    if any(lo <= target_va < hi for lo, hi in exec_va_ranges):
+                        code_targets.add(target_va)
+        return code_targets
+    finally:
+        pe.close()
 
 
 @analyze_rule("project_meta_and_hash")
@@ -214,10 +191,9 @@ def _rule_ghidra_analyzed_and_coverage(
     if not entry_addrs:
         return [*failures, "Ghidra FunctionManager contains 0 memory functions"]
 
-    mv = memoryview(actx.binary_path.read_bytes())
     match actx.spec.arch:
         case BinaryArch.ELF64:
-            sym_funcs = _parse_elf64_defined_func_addrs(mv)
+            sym_funcs = _parse_elf64_defined_func_addrs(actx.binary_path)
             missing = [
                 va
                 for va in sorted(sym_funcs)
@@ -230,7 +206,7 @@ def _rule_ghidra_analyzed_and_coverage(
                     f"{len(missing)}/{len(sym_funcs)} ELF .symtab STT_FUNC addresses missing in Ghidra: {sample}"
                 )
         case BinaryArch.PE32:
-            reloc_targets = _parse_pe32_reloc_code_targets(mv)
+            reloc_targets = _parse_pe32_reloc_code_targets(actx.binary_path)
             missing_entries = [
                 va
                 for va in sorted(reloc_targets)
