@@ -601,6 +601,22 @@ def extract_command(
         bool,
         typer.Option("--force", help="Re-extract even if a completed SQLite DB already exists."),
     ] = False,
+    max_payload_mb: Annotated[
+        int,
+        typer.Option(
+            "--max-payload-mb",
+            min=1,
+            help="Ghidra decompiler max payload size in MB per function.",
+        ),
+    ] = 512,
+    decompile_timeout: Annotated[
+        int,
+        typer.Option(
+            "--decompile-timeout",
+            min=1,
+            help="Ghidra decompiler timeout in seconds per function.",
+        ),
+    ] = 30,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit machine-readable JSON output."),
@@ -617,6 +633,8 @@ def extract_command(
                 force=force,
                 redirect_java_stdout=json_output,
                 on_progress=on_progress,
+                max_payload_mb=max_payload_mb,
+                decompile_timeout=decompile_timeout,
             )
     except (FileNotFoundError, RuntimeError, ValueError, NotImplementedError) as exc:
         typer.echo(f"Error: {exc}", err=True)

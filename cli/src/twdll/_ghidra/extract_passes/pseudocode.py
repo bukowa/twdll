@@ -37,6 +37,7 @@ class DecompileOptions:
     retry_timeout_seconds: int = 90
     recycle_every: int = 2000
     max_workers: int = 1
+    max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB
 
 
 class _CachedDecompileBridge:
@@ -91,20 +92,20 @@ def _try_build_cached_bridge(decomp: Any) -> _CachedDecompileBridge | None:
         return None
 
 
-def _configure_decompiler_payload(decomp: Any, program: Any) -> None:
+def _configure_decompiler_payload(decomp: Any, program: Any, max_payload_mb: int) -> None:
     opts = runtime.jclass("ghidra.app.decompiler.DecompileOptions")()
     opts.grabFromProgram(program)
-    opts.setMaxPayloadMBytes(max(int(opts.getMaxPayloadMBytes()), _MIN_DECOMPILE_PAYLOAD_MB))
+    opts.setMaxPayloadMBytes(max(int(opts.getMaxPayloadMBytes()), max_payload_mb))
     decomp.setOptions(opts)
 
 
 class _DecompileWorker:
     """Single-thread `DecompInterface` + `TaskMonitorAdapter` lifecycle wrapper."""
 
-    def __init__(self, program: Any) -> None:
+    def __init__(self, program: Any, max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB) -> None:
         self.decomp = runtime.jclass("ghidra.app.decompiler.DecompInterface")()
         self.monitor = runtime.jclass("ghidra.util.task.TaskMonitorAdapter")(True)
-        _configure_decompiler_payload(self.decomp, program)
+        _configure_decompiler_payload(self.decomp, program, max_payload_mb)
         self.decomp.openProgram(program)
         self._cached = _try_build_cached_bridge(self.decomp)
         self.count = 0
@@ -162,7 +163,7 @@ class _WorkerPoolState:
     def _get_worker(self) -> _DecompileWorker:
         worker: _DecompileWorker | None = getattr(self._local, "worker", None)
         if worker is None:
-            worker = _DecompileWorker(self._program)
+            worker = _DecompileWorker(self._program, self._options.max_payload_mb)
             self._local.worker = worker
             with self._lock:
                 self._workers.append(worker)
@@ -362,6 +363,8 @@ def run_pseudocode(
     *,
     prefix: str = "",
     on_progress: ProgressCallback = noop_progress,
+    max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB,
+    decompile_timeout: int = 30,
 ) -> PassStats:
     """Extract decompiled pseudocode for all staged `functions` rows into `writer`."""
     stats = runtime.StatsCollector(ExtractPassName.PSEUDOCODE)
@@ -371,7 +374,12 @@ def run_pseudocode(
         os.cpu_count(),
         runtime.detect_host_ram_bytes(ctx.host_os),
     )
-    options = DecompileOptions(timeout_seconds=30, recycle_every=2000, max_workers=workers)
+    options = DecompileOptions(
+        timeout_seconds=decompile_timeout,
+        recycle_every=2000,
+        max_workers=workers,
+        max_payload_mb=max_payload_mb,
+    )
     ok_cnt, timeout_cnt, err_cnt, skip_cnt = _write_pseudocode_stream(
         iter_pseudocode(program, func_addrs, options),
         writer,

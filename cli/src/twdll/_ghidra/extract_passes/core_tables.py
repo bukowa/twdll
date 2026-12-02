@@ -276,8 +276,11 @@ def run_core_tables(
     *,
     prefix: str = "",
     on_progress: ProgressCallback = noop_progress,
+    max_payload_mb: int = 512,
+    decompile_timeout: int = 30,
 ) -> PassStats:
     """Extract sections, functions, symbols, strings, and xrefs from `program` into `writer`."""
+    _ = (max_payload_mb, decompile_timeout)
     _ = ctx
     stats = runtime.StatsCollector(ExtractPassName.CORE_TABLES)
     tag = f"{prefix}: " if prefix else ""

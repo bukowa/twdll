@@ -30,6 +30,8 @@ class ExtractPass(Protocol):
         *,
         prefix: str = "",
         on_progress: ProgressCallback = noop_progress,
+        max_payload_mb: int = 512,
+        decompile_timeout: int = 30,
     ) -> PassStats: ...
 
 

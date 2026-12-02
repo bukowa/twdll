@@ -128,6 +128,8 @@ def _run_program_passes(
     staging_path: Path,
     prefix: str,
     on_progress: ProgressCallback,
+    max_payload_mb: int = 512,
+    decompile_timeout: int = 30,
 ) -> tuple[Address, int, str | None, tuple[int, int, int, int, int]]:
     spec = BINARY_SPECS[binary]
     staged_path = ctx.paths.staged_binary_path(binary)
@@ -157,7 +159,15 @@ def _run_program_passes(
         with database.ExtractStagingWriter(staging_path) as writer:
             for extract_fn in EXTRACT_PASSES[spec.arch]:
                 extract_stats.append(
-                    extract_fn(program, writer, ctx, prefix=prefix, on_progress=on_progress)
+                    extract_fn(
+                        program,
+                        writer,
+                        ctx,
+                        prefix=prefix,
+                        on_progress=on_progress,
+                        max_payload_mb=max_payload_mb,
+                        decompile_timeout=decompile_timeout,
+                    )
                 )
 
     dwarf_report = (
@@ -174,6 +184,8 @@ def _extract_single_binary(
     expected_sha256: str,
     progress_pos: tuple[int, int],
     on_progress: ProgressCallback,
+    max_payload_mb: int = 512,
+    decompile_timeout: int = 30,
 ) -> ExtractTargetResult:
     index, total = progress_pos
     prefix = f"[{index}/{total}] {binary.value}"
@@ -197,7 +209,13 @@ def _extract_single_binary(
         )
 
     image_base, pointer_size, dwarf_report_json, counts = _run_program_passes(
-        ctx, binary, staging_path, prefix, on_progress
+        ctx,
+        binary,
+        staging_path,
+        prefix,
+        on_progress,
+        max_payload_mb=max_payload_mb,
+        decompile_timeout=decompile_timeout,
     )
     funcs_total, ok_cnt, timeout_cnt, err_cnt, skip_cnt = counts
     if funcs_total > 0 and ok_cnt == 0:
@@ -252,8 +270,14 @@ def extract(
     force: bool = False,
     redirect_java_stdout: bool = False,
     on_progress: ProgressCallback = noop_progress,
+    max_payload_mb: int = 512,
+    decompile_timeout: int = 30,
 ) -> ExtractResult:
     """Extract structural facts and decompiled pseudocode into `.twdll/extract/*.sqlite`."""
+    if max_payload_mb < 1:
+        raise ValueError(f"max_payload_mb must be >= 1, got {max_payload_mb}")
+    if decompile_timeout < 1:
+        raise ValueError(f"decompile_timeout must be >= 1, got {decompile_timeout}")
     require_ghidra_toolchain(ctx)
     targets = _resolve_targets(ctx, binaries)
     hashes = {binary: _require_sha256(ctx.paths.staged_binary_path(binary)) for binary in targets}
@@ -288,6 +312,14 @@ def extract(
             results.append(_skipped_result(ctx, binary))
             continue
         results.append(
-            _extract_single_binary(ctx, binary, hashes[binary], (idx, total), on_progress)
+            _extract_single_binary(
+                ctx,
+                binary,
+                hashes[binary],
+                (idx, total),
+                on_progress,
+                max_payload_mb=max_payload_mb,
+                decompile_timeout=decompile_timeout,
+            )
         )
     return ExtractResult(targets=tuple(results))

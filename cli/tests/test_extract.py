@@ -114,6 +114,7 @@ def _fake_core_tables_pass(
     *,
     prefix: str = "",
     on_progress: ProgressCallback = noop_progress,
+    **_kwargs: Any,
 ) -> PassStats:
     _ = (prefix, on_progress)
     writer.insert_sections_batch(
@@ -159,6 +160,7 @@ def _make_fake_pseudocode_pass(status: DecompileStatus) -> Any:
         *,
         prefix: str = "",
         on_progress: ProgressCallback = noop_progress,
+        **_kwargs: Any,
     ) -> PassStats:
         _ = (prefix, on_progress)
         addrs = writer.load_function_addresses()
