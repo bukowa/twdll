@@ -95,7 +95,7 @@ def _try_build_cached_bridge(decomp: Any) -> _CachedDecompileBridge | None:
 def _configure_decompiler_payload(decomp: Any, program: Any, max_payload_mb: int) -> None:
     opts = runtime.jclass("ghidra.app.decompiler.DecompileOptions")()
     opts.grabFromProgram(program)
-    opts.setMaxPayloadMBytes(max(int(opts.getMaxPayloadMBytes()), max_payload_mb))
+    opts.setMaxPayloadMBytes(max_payload_mb)
     decomp.setOptions(opts)
 
 
@@ -376,6 +376,7 @@ def run_pseudocode(
     )
     options = DecompileOptions(
         timeout_seconds=decompile_timeout,
+        retry_timeout_seconds=decompile_timeout * 3,
         recycle_every=2000,
         max_workers=workers,
         max_payload_mb=max_payload_mb,

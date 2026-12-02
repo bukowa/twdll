@@ -669,3 +669,59 @@ def test_iter_pseudocode_retry_paths_and_disabled(monkeypatch: pytest.MonkeyPatc
     }
     assert rows_no_retry[Address(0x401040)].status == DecompileStatus.TIMEOUT
     assert _FakeRetryDecompInterface.calls == [(0x401040, 30)]
+
+
+def test_configure_decompiler_payload_respects_low_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    from twdll._ghidra.extract_passes.pseudocode import _configure_decompiler_payload
+
+    def _fake_jclass(name: str) -> Any:
+        if name == "ghidra.app.decompiler.DecompileOptions":
+            return _FakeGhidraDecompileOptions
+        raise AssertionError(f"Unexpected jclass: {name}")
+
+    monkeypatch.setattr(runtime, "jclass", _fake_jclass)
+
+    class _CaptureDecomp:
+        def __init__(self) -> None:
+            self.configured_payload: int | None = None
+
+        def setOptions(self, opts: _FakeGhidraDecompileOptions) -> None:
+            self.configured_payload = opts.max_payload_mb
+
+    decomp = _CaptureDecomp()
+    _configure_decompiler_payload(decomp, _FakeProgram(), max_payload_mb=1)
+    assert decomp.configured_payload == 1
+
+
+def test_run_pseudocode_wires_timeout_and_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from twdll._ghidra.extract_passes import pseudocode
+    from twdll.database import ExtractStagingWriter, init_extract_staging_db
+    from twdll.domain import WorkspaceContext
+
+    captured_options: list[pseudocode.DecompileOptions] = []
+
+    def _spy_iter(program: Any, addresses: Any, options: pseudocode.DecompileOptions) -> Any:
+        _ = (program, addresses)
+        captured_options.append(options)
+        return iter(())
+
+    monkeypatch.setattr(pseudocode, "iter_pseudocode", _spy_iter)
+
+    db_path = tmp_path / "staging.sqlite"
+    init_extract_staging_db(db_path, include_dwarf=False)
+    ctx = WorkspaceContext.from_root(tmp_path)
+    with ExtractStagingWriter(db_path) as writer:
+        pseudocode.run_pseudocode(
+            _FakeProgram(),
+            writer,
+            ctx,
+            max_payload_mb=1,
+            decompile_timeout=1,
+        )
+
+    assert len(captured_options) == 1
+    assert captured_options[0].max_payload_mb == 1
+    assert captured_options[0].timeout_seconds == 1
+    assert captured_options[0].retry_timeout_seconds == 3
