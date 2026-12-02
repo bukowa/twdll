@@ -1,286 +1,234 @@
-# `twdll` Reverse-Engineering CLI Specification
+# `twdll` As-Built Technical Specification
 
-`twdll` is a cross-platform (Linux and Windows) Python 3.12+ reverse-engineering CLI and stdio MCP (Model Context Protocol) server for Warscape Total War binaries. It analyzes the 64-bit Linux reference binary (`attila_linux_64`, Total War: Attila, which includes DWARF debug symbols) and maps functions, strings, and types to stripped 32-bit Windows retail binaries (`attila_windows_32` — Total War: Attila, `rome2_windows_32` — Total War: Rome II, and `tob_windows_32` — Total War Saga: Thrones of Britannia).
-
-## 1. Core Architectural Principles
-
-1. **Conceptual Alignment**: Folder names, module names, CLI commands, and entrypoint function names mirror the problem domain 1-to-1:
-   - Data flows strictly in one direction: **`init` -> `analyze` -> `extract` -> `sql`**.
-   - Every pipeline step owns its matching `.twdll/<step>/` directory and its flat `cli/src/twdll/<step>.py` module:
-
-   | CLI Command | Step Directory | Python Module | Entrypoint Function | Return Type (`domain.py`) |
-   | :--- | :--- | :--- | :--- | :--- |
-   | `twdll init` | `.twdll/init/` | `twdll/init.py` | `init.init(...)` | `InitResult` |
-   | `twdll status` | *(reads `.twdll/*`)* | `twdll/init.py` | `init.status(...)` | `WorkspaceStatus` |
-   | `twdll clean` | `.twdll/<target>/` | `twdll/init.py` | `init.clean(...)` | `CleanResult` |
-   | `twdll mcp` | *(stdio server)* | `twdll/mcp.py` | `mcp.serve_mcp(...)` | `None` |
-   | `twdll analyze` | `.twdll/analyze/` | `twdll/analyze.py` | `analyze.analyze(...)` | `AnalyzeResult` |
-   | `twdll extract` | `.twdll/extract/` | `twdll/extract.py` | `extract.extract(...)` | `ExtractResult` |
-   | `twdll sql` | *(reads `extract`)* | `twdll/query.py` | `query.sql(...)` | `SqlQueryResult` |
-
-2. **Explicit Intent & Single-Point Path/Naming Constants**:
-   - Never use raw `str` or untyped `int` where a domain concept exists.
-   - Represent finite domain states, directory names, and file extensions with `StrEnum`, virtual addresses and external IDs with `typing.NewType`, and filesystem locations with `pathlib.Path` (`Path | None` when optional, never `""`).
-   - **Single-Point Path & Naming Rule**: Outside `domain.py`, no step module, CLI command, or test may hardcode workspace directory names (`".twdll"`, `"binaries"`, `"tools"`), target names (`"attila_linux_64"`), or artifact suffixes (`".sqlite"`, `".gpr"`, `".i64"`, `".meta.json"`). Every module and test must reference `domain.py` enums and `WorkspacePaths`.
-   - **Pre-Release Zero-Versioning Rule**: `twdll` is pre-release (unreleased). Never add schema version numbers (`schema_version`, `_META_SCHEMA_VERSION`), version-bump invalidation, or backward-compatibility migration shims to `.meta.json`, SQLite `meta` tables, or config files.
-
-3. **Pipeline Data Quality Chain (`analyze` -> `extract` -> `sql`)**:
-   - **`analyze`**: Produces decompiler projects containing discovered function boundaries, switch jump-tables, cross-references (`xrefs`), strings, stack frames, and calling conventions, paired with an atomic `.meta.json` completion marker. On DWARF-bearing ELF64 targets (`attila_linux_64`), Ghidra's built-in `DWARF` analyzer is disabled to prevent heap exhaustion on 242.78 MB `.debug_info` while retaining `.symtab`, demangling, control flow, and xrefs. Do not disable other default decompiler analyzers if doing so drops xrefs or control flow.
-   - **`extract`**: Runs in two ordered sub-steps for DWARF-bearing targets:
-     1. **DWARF extraction first (backend-neutral)**: Extracts C++ DWARF v4 facts and `.symtab` `_ZTV*` vtable slots from `attila_linux_64` out-of-process via `twdll-dwarf` (`gimli` + `object` + `libsqlite3` FFI, cross-checked against `llvm-dwarfdump` where needed) into SQLite (`dwarf_*` tables) independently of Ghidra or IDA.
-     2. **Decompiler fact & pseudocode extraction**: Copies empirically verified fields from the decompiler API (`pyghidra` / IDAPython) into per-binary SQLite databases (`.twdll/extract/`), using the `dwarf_*` tables for coarse batch type/vtable/signature population (pre-flattened structs, synthesized `<Class>_vtbl` vtables, `CUSTOM_STORAGE` SysV `this`/`sret` parameter registers, stack/register locals, and inline call comments) before generating C pseudocode. Every table, column, and join key must be empirically verified (Step 3A) before schema lock.
-   - **`sql`**: Exposes completed per-binary extracted SQLite databases for read-only cross-binary SQL inspection via an `:memory:` connection.
-   - **Binary Physics & Exact Identity Invariant**: Pipeline extraction and cross-binary derivation rely strictly on deterministic binary/ABI keys (ELF/PE headers, exact Itanium mangled `.symtab` `<->` `DW_AT_linkage_name` encodings, PE `.reloc` `IMAGE_REL_BASED_HIGHLOW`, `.eh_frame` CFA unwind tables, `DW_AT_location` register witnesses, `RET imm16` stack purges) and `1:1` relational invariants (`vtable_address`, non-overlapping function/member bounds), mechanically verified across full binaries via `./tools/check analyze` and `./tools/check extract`.
+`twdll` is a cross-platform (Linux and Windows) Python 3.12+ reverse-engineering CLI and stdio MCP server for Warscape Total War binaries, backed by portable Ghidra 12.2 (`pyghidra`), a Rust ELF64 DWARF v4 exporter (`tools/twdll-dwarf/`), and deterministic binary-physics gates (`./tools/check`).
 
 ---
 
-## 2. Workspace & Flat 1-to-1 Directory Layout
+## 1. Scope, Target Binaries & Workspace Layout
 
-All local state lives in `twdll.toml` and `.twdll/` at the workspace root. Every pipeline step owns its matching `.twdll/<step>/` directory with flat, uniformly named files:
+### 1.1 Closed CLI Surface (`cli/pyproject.toml`)
+Runtime dependencies: `mcp>=2.0.0`, `pefile>=2024.8.26`, `pyelftools>=0.31`, `pyghidra>=2.0.0`, `rich>=14.0.0`, `typer>=0.15.0`, `vdf>=3.4`.
 
+Root `twdll` callback builds `WorkspaceContext` from `Path.cwd()` (`twdll.toml`) with root-only toolchain overrides:
+`twdll [--ghidra-dir PATH] [--java-home PATH] <command> ...`
+
+| Command | Step Directory | Module | Entrypoint | Return Type (`domain.py`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `twdll init [--no-toolchain] [--no-binaries] [--json]` | `.twdll/init/` | `twdll/init.py` | `init.init` | `InitResult` |
+| `twdll status [--json]` | *(read-only)* | `twdll/init.py` | `init.status` | `WorkspaceStatus` |
+| `twdll clean <init\|analyze\|extract\|all> [--json]` | `.twdll/<step>/` | `twdll/init.py` | `init.clean` | `CleanResult` |
+| `twdll analyze [binaries...] [--json]` | `.twdll/analyze/` | `twdll/analyze.py` | `analyze.analyze` | `AnalyzeResult` |
+| `twdll extract [binaries...] [--force] [--json]` | `.twdll/extract/` | `twdll/extract.py` | `extract.extract` | `ExtractResult` |
+| `twdll mcp` | *(stdio JSON-RPC)* | `twdll/mcp.py` | `mcp.serve_mcp` | `None` |
+
+### 1.2 Target Binaries & Reference Docs
+- **Reference (`ELF64`, `has_dwarf=True`):** `attila_linux_64` (Total War: Attila Linux `Attila`).
+- **Targets (`PE32`, `has_dwarf=False`):** `attila_windows_32`, `rome2_windows_32`, `tob_windows_32` (`empire.retail.dll`).
+- Verified binary `SHA256`s, headers, and ABI physics live in [docs/re/binaries.md](docs/re/binaries.md), [docs/re/abi_elf64.md](docs/re/abi_elf64.md), and [docs/re/abi_pe32.md](docs/re/abi_pe32.md).
+
+### 1.3 Flat 1-to-1 Workspace Layout
 ```text
 <workspace>/
 ├── twdll                       # POSIX bootstrap wrapper (provisions .twdll/uv/)
 ├── twdll.cmd                   # Windows bootstrap wrapper (provisions .twdll/uv/)
-├── twdll.toml                  # User configuration file (created by `twdll init`)
+├── twdll.toml                  # User config (created/updated by `twdll init`)
 └── .twdll/
-    ├── uv/                     # Isolated portable uv, Python 3.12+, and virtualenv
-    │   ├── bin/
-    │   ├── cache/
-    │   ├── python/
-    │   └── venv/
+    ├── uv/                     # Isolated portable uv, Python 3.12+, venv (untouched by `clean`)
     ├── init/                   # Step 1 (`twdll init` / `twdll clean init`)
-    │   ├── tools/              # Portable Ghidra 12.2 & Temurin JDK 25
-    │   └── binaries/           # Flat header-verified staged game binaries
-    │       ├── attila_linux_64
-    │       ├── attila_windows_32.dll
-    │       ├── rome2_windows_32.dll
-    │       └── tob_windows_32.dll
+    │   ├── tools/              # Portable Ghidra 12.2, Temurin JDK 25, Rust 1.95, Zig/llvm-mingw, twdll-dwarf
+    │   └── binaries/           # Header-verified staged binaries (`attila_linux_64`, `*_windows_32.dll`)
     ├── analyze/                # Step 2 (`twdll analyze` / `twdll clean analyze`)
-    │   ├── ghidra_attila_linux_64.gpr (+ .rep/ + ghidra_attila_linux_64.meta.json)
-    │   ├── ghidra_attila_windows_32.gpr (+ .rep/ + ghidra_attila_windows_32.meta.json)
-    │   ├── ida_attila_linux_64.i64
-    │   └── ida_attila_windows_32.i64
+    │   └── <binary>.gpr (+ <binary>.rep/ + <binary>.meta.json)
     └── extract/                # Step 3 (`twdll extract` / `twdll clean extract`)
-        ├── ghidra_attila_linux_64.sqlite
-        ├── ghidra_attila_windows_32.sqlite
-        ├── ida_attila_linux_64.sqlite
-        └── ida_attila_windows_32.sqlite
+        └── <binary>.sqlite (+ transient <binary>.sqlite.staging)
 ```
 
-- **Windows safety**: `.twdll/uv/` is separate from `.twdll/init/` so `twdll clean init` or `twdll clean all` never attempts to delete the running `python.exe` inside `.twdll/uv/venv/`.
-- **`twdll.toml` format**:
-  ```toml
-  # Active decompiler: "ghidra" or "ida"
-  decompiler = "ghidra"
-  # Selected 32-bit target binaries (attila_linux_64 reference is always included)
-  targets = ["attila_windows_32", "rome2_windows_32", "tob_windows_32"]
+`.twdll/uv/` is separated from `.twdll/init/` so Windows `twdll clean init|all` never deletes the running `python.exe`.
 
-  [binaries]
-  # Optional explicit file paths (auto-discovered from Steam if empty)
-  attila_linux_64 = ""
-  attila_windows_32 = ""
-  rome2_windows_32 = ""
-  tob_windows_32 = ""
+`twdll.toml` format (`init.format_config_toml`):
+```toml
+# Selected 32-bit target binaries (attila_linux_64 reference is always included)
+targets = ["attila_windows_32", "rome2_windows_32", "tob_windows_32"]
 
-  [toolchain]
-  # Optional explicit tool directory overrides (never resolved from user PATH)
-  ghidra_dir = ""
-  java_home = ""
-  ida_dir = ""
-  ```
+[binaries]
+# Optional explicit file paths (auto-discovered from Steam if empty)
+attila_linux_64 = ""
+attila_windows_32 = ""
+rome2_windows_32 = ""
+tob_windows_32 = ""
+
+[toolchain]
+# Optional explicit tool directory overrides (never resolved from user PATH)
+ghidra_dir = ""
+java_home = ""
+rust_dir = ""
+```
 
 ---
 
-## 3. Flat 1-to-1 Python Module Layout & Layer Contracts
+## 2. Architectural Invariants & Mechanical Enforcement
 
-All CLI code lives under `cli/src/twdll/` with a flat 1-to-1 module layout:
-
+### 2.1 Module Layout (`cli/`)
 ```text
 cli/
 ├── pyproject.toml
-├── src/
-│   └── twdll/
-│       ├── __init__.py
-│       ├── py.typed
-│       ├── domain.py           # Layer 0: Enums, NewTypes, constants, paths, dataclasses (stdlib-only)
-│       ├── database.py         # Layer 1: SQLite schemas, writers, and read-only SQL executor (stdlib-only)
-│       ├── _ghidra.py          # Layer 1: Shared internal PyGhidra/JVM lifecycle & project helpers
-│       ├── init.py             # Layer 2: Config, toolchain, Steam discovery, staging, status, clean
-│       ├── analyze.py          # Layer 2: Headless Ghidra / IDA project analysis
-│       ├── extract.py          # Layer 2: Per-binary fact extraction into .twdll/extract/<decompiler>_<binary>.sqlite
-│       ├── query.py            # Layer 2: Read-only sql query entrypoint
-│       ├── mcp.py              # Layer 3: MCP stdio server adapter (only module importing `mcp`)
-│       └── cli.py              # Layer 3: Typer CLI commands and output formatting
+├── src/twdll/
+│   ├── domain.py                        # Layer 0 (stdlib-only): enums, NewTypes, specs, WorkspaceContext, dataclasses
+│   ├── database.py                      # Layer 1 (stdlib-only): sole sqlite3 gateway (19 STRICT + FK tables)
+│   ├── _ghidra/                         # Layer 1: PyGhidra/JPype facade (`__all__`)
+│   │   ├── __init__.py                  # Public facade: runtime helpers, profiles, per-arch pass tuples
+│   │   ├── runtime.py                   # JVM startup, RAM/worker sizing, dot-free staging, TaskMonitor, StatsCollector
+│   │   ├── profiles.py                  # Declarative ANALYZER_PROFILES per BinaryArch
+│   │   ├── analyze_passes/__init__.py   # Post-auto-analysis ProgramDB mutator slots
+│   │   ├── enrich_passes/               # Pre-decompile ProgramDB enricher slots (`dwarf_{types,layouts,signatures,locals}.py`)
+│   │   └── extract_passes/              # ProgramDB-to-SQLite extractor slots (`core_tables.py`, `pseudocode.py`)
+│   ├── init.py                          # Layer 2: config, portable toolchain, Steam discovery, staging, status, clean (`__all__`)
+│   ├── analyze.py                       # Layer 2: closed core runner (`__all__ = ["analyze"]`)
+│   ├── extract.py                       # Layer 2: closed core runner (`__all__ = ["extract"]`)
+│   ├── mcp.py                           # Layer 3: MCPServer stdio adapter (only module importing `mcp`)
+│   └── cli.py                           # Layer 3: Typer CLI adapter (only module importing `typer`/`rich`)
 └── tests/
-    ├── test_architecture.py
-    ├── test_init.py
-    ├── test_mcp.py
-    ├── test_analyze.py
-    ├── test_extract.py
-    └── test_query.py
+    ├── fixtures/ghidra_fakes.py         # Shared fake Ghidra API harness for isolated unit tests
+    └── test_{architecture,domain,database,init,mcp,analyze,extract,ghidra_extract,tools_check,dwarf_types,dwarf_layouts,dwarf_signatures,dwarf_locals}.py
 ```
 
-### 3.1 `import-linter` Architectural Contracts (`cli/pyproject.toml`)
-1. `include_external_packages = true` at `[tool.importlinter]` root.
-2. **Strict one-way layers**:
-   - `twdll.cli`
-   - `twdll.mcp`
-   - `twdll.init | twdll.analyze | twdll.extract | twdll.query` (independent sibling step modules)
-   - `twdll._ghidra | twdll.database` (independent shared infrastructure modules)
-   - `twdll.domain`
-3. **Centralized Ghidra/JVM**: Only `twdll._ghidra` may import `pyghidra` or `jpype`.
-4. **Centralized SQLite**: Only `twdll.database` may import `sqlite3`.
-5. **CLI separation**: Only `twdll.cli` may import `typer` or `rich`.
-6. **MCP separation**: Only `twdll.mcp` may import `mcp` (`allow_indirect_imports = true` so `twdll.cli` may invoke `twdll.mcp.serve_mcp`).
-7. **Stdlib-only core**: `twdll.domain` and `twdll.database` may only import Python standard library modules so PyGhidra and IDAPython scripts can import them directly.
+### 2.2 Core Coding Contracts
+- **Data-Driven `WorkspaceContext`:** Constructed via `WorkspaceContext.from_root(root)` and overridden with `dataclasses.replace`; Ruff `TID251` bans importing `twdll.domain.WorkspacePaths` or `twdll.domain.load_config` outside `domain.py`.
+- **Single-Point Enums & Types (`domain.py`):** `Address`, `SteamAppId`, `BinaryName`, `BinaryArch`, `HostOS`, `StepName`, `CleanTarget`, `WorkspaceName`, `FileSuffix`, `ToolName`, `ToolSource`, `BinarySource`, `ProgressKind`, `DecompileStatus`, `SymbolKind`, `StringEncoding`, `XrefKind`, `DwarfPassName`, `ExtractPassName`, `PassStats`. Exhaustive `match / case` on `StrEnum` (no wildcard `case _:`).
+- **Toolchain Resolution & Facades (`test_architecture.py`):** Execution steps (`analyze.py`, `extract.py`, `_ghidra/**`) must call `resolve_toolchain(ctx)` (never `.config.toolchain`). `init.py` (including public `build_cargo_env`), `analyze.py`, `extract.py`, `_ghidra`, and all `*_passes` packages must declare explicit `__all__`.
+- **Pre-Release Zero-Versioning:** Never add `schema_version` or migration shims to `.meta.json`, SQLite `meta`, or `twdll.toml`.
+- **CLI & MCP Dual-Transport (`cli.py`, `mcp.py`, `.agents/mcp.json`):**
+  - `twdll_init`, `twdll_status`, and `twdll_clean` execute in-process against `_refresh_context(ctx)`.
+  - JVM-bound tools (`twdll_analyze`, timeout `1800s`; `twdll_extract`, timeout `7200s`) spawn isolated worker subprocesses (`sys.executable -m twdll.cli <overrides> <cmd> ... --json`, `start_new_session=True` on POSIX, `taskkill /F /T` on Windows), forwarding only explicit root CLI overrides so `twdll.toml` edits apply immediately.
+  - Command result/status dataclasses omit `slots=True` so `mcp` 2.x/Pydantic generates full `outputSchema`; high-volume SQLite row and config dataclasses keep `slots=True`.
+
+### 2.3 Mechanical Linter & `import-linter` Enforcement (`cli/pyproject.toml`)
+- **Ruff (`target-version = "py312"`, `line-length = 100`):** `C901 <= 8`, `PLR0912 <= 8`, `PLR0913 <= 5`, `PLR0915 <= 30`, `TID251` banned-api.
+- **Typechecking & Suppression Ban:** `basedpyright` in `strict` mode; `test_architecture.py` enforces zero `# type: ignore` and zero `# pyright: ignore` across `cli/src/` and `cli/tests/`.
+- **10 `import-linter` Contracts (`include_external_packages = true`):**
+  1. Strict one-way layers: `twdll.cli` -> `twdll.mcp` -> `twdll.init | twdll.analyze | twdll.extract` -> `twdll._ghidra` -> `twdll.database` -> `twdll.domain`.
+  2. Core steps (`cli`, `mcp`, `init`, `analyze`, `extract`) import only top-level `twdll._ghidra` facade (never `_ghidra.{runtime,profiles,analyze_passes,enrich_passes,extract_passes}`).
+  3. `_ghidra.runtime` and `_ghidra.profiles` never import `*_passes`.
+  4. Pass categories (`analyze_passes`, `enrich_passes`, `extract_passes`) are independent.
+  5. Sibling modules in `twdll._ghidra.enrich_passes.*` are independent.
+  6. Sibling modules in `twdll._ghidra.extract_passes.*` are independent.
+  7. Only `twdll.database` may import `sqlite3`.
+  8. Only `twdll._ghidra` may import `pyghidra` or `jpype`.
+  9. Only `twdll.cli` may import `typer` or `rich`.
+  10. Only `twdll.mcp` may import `mcp`.
 
 ---
 
-## 4. Architectural & Code Quality Rules
+## 3. `twdll analyze` (`Core + Profiles + Analyze Passes`)
 
-1. **Declarative Tables & Exhaustive `match / case`**:
-   - Store per-enum configuration in declarative lookup tables in `domain.py` (`BINARY_SPECS`, `GHIDRA_PORTABLE_SPEC`, `JDK_PORTABLE_SPECS`).
-   - Use Python 3.12 `match / case` when dispatching on `StrEnum`; omit wildcard `case _:` on enum matches so `basedpyright` enforces compile-time exhaustiveness.
-   - Use flat early-return guard clauses for simple precondition checks.
-2. **Small, Single-Purpose Functions**:
-   - Separate pure data parsing/resolution from disk/network I/O side effects.
-   - Never use boolean mode flags that mix read-only inspection with disk mutation.
-   - Complexity limits are enforced mechanically via Ruff in `cli/pyproject.toml` (`C901 <= 8`, `PLR0912 <= 8`, `PLR0913 <= 6`, `PLR0915 <= 35`).
-3. **Strict Typing & Zero Suppression Comments**:
-   - `basedpyright` runs in `strict` mode; `ruff` and `test_architecture.py` enforce zero `# noqa`, zero `# type: ignore`, and zero `# pyright: ignore` comments across `cli/src/` and `cli/tests/`.
-   - Execution modules (`analyze.py`, `extract.py`, `_ghidra.py`) must always resolve tools via `resolve_toolchain(ctx)` rather than reading `ctx.config.toolchain` directly.
-4. **Cross-Platform Path & Archive Handling**:
-   - Use `pathlib.Path` everywhere (no hardcoded `/` or `\`, no `shell=True`).
-   - Parametrize unit tests across `[HostOS.LINUX, HostOS.WINDOWS]`.
-5. **Explicit `WorkspaceContext` & Command Boundaries**:
-   - **Never extract context inside step functions**: Step functions (`init.init`, `init.status`, `init.clean`, `analyze.analyze`, `extract.extract`, `query.sql`) never take raw `root: Path`, `decompiler: Decompiler | None`, or `host_os: HostOS | None`, and never parse `twdll.toml` themselves.
-   - **`WorkspaceContext` in `domain.py`**: Encapsulates `paths: WorkspacePaths`, `config: WorkspaceConfig`, and `host_os: HostOS` (`WorkspaceContext.from_root(root)`, `ctx.root`, `ctx.decompiler`), using `dataclasses.replace` for CLI/test overrides.
-   - **Root Context vs. Action Arguments**: Workspace overrides (`--decompiler`, `--ghidra-dir`, `--java-home`, `--ida-dir`) live **exclusively** on the root `twdll` callback. Step functions take `ctx: WorkspaceContext` + typed `domain.py` parameters and return frozen `@dataclass` results. Both `cli.py` (Typer) and `mcp.py` (`MCPServer` stdio via `twdll mcp`, configured in `.agents/mcp.json`) wrap those exact entrypoints directly.
+### 3.1 Closed Core Lifecycle (`cli/src/twdll/analyze.py`)
+1. Validate Ghidra + JDK via `require_ghidra_toolchain(ctx)` and resolve target binaries (defaults to all staged active binaries, `PE32` before `ELF64`).
+2. Compute staged binary `SHA256` and check `_can_skip_target`: skips without starting a JVM when `<binary>.gpr`, `<binary>.rep/`, and `<binary>.meta.json` (`is_analyze_meta_valid` checking `binary` + `binary_sha256`) all match. Incomplete projects are removed and recreated.
+3. Start JVM idempotently via `start_ghidra(ctx)` (sets `JAVA_HOME` & `JAVA_HOME_OVERRIDE`; `-Xmx4G` if host RAM `<= 16 GiB`, else `-Xmx8G`).
+4. Stage project inside `ghidra_temp_dir(ctx.host_os)` (`/var/tmp` on Linux to avoid RAM-backed `/tmp` `tmpfs`; `%TEMP%` on Windows) because Ghidra's `ProjectLocator`/`NamingUtilities` rejects path segments starting with `.` (`.twdll`).
+5. Run `analyze_and_save_project`: load via `pyghidra.program_loader().source(str(staged_path))` with `profile.loader_args`, apply `profile.analyzer_options` atomically, run `pyghidra.analyze(program, monitor=monitor)`, execute `ANALYZE_PASSES[arch]`, save `ProgramDB`, move `.gpr`/`.rep/` into `.twdll/analyze/`, and atomically write `<binary>.meta.json` (`binary`, `binary_sha256`, `analyzed_at`).
+
+### 3.2 Declarative Analyzer Profiles (`_ghidra/profiles.py`) & Analyze Passes
+- `ANALYZER_PROFILES[BinaryArch.ELF64]`:
+  - `loader_args`: `(("-loader-includeOtherBlocks", "false"),)`
+  - `analyzer_options` (10 disabled analyzers; `twdll-dwarf` + enrich passes supply ground truth and avoid Ghidra `DWARFAnalyzer` OOM/bugs): `DWARF`, `GCC Exception Handlers`, `Embedded Media`, `Call Convention ID`, `Demangler GNU.Apply Function Signatures`, `Demangler GNU.Apply Function Calling Conventions`, `Create Address Tables`, `Stack`, `Variadic Function Signature Override`, `Non-Returning Functions - Discovered`.
+- `ANALYZER_PROFILES[BinaryArch.PE32]`: `loader_args=()`, `analyzer_options=()` (default PE32 analyzers).
+- `ANALYZE_PASSES`: currently `()` for both `ELF64` and `PE32`.
 
 ---
 
-## 5. Domain Model (`domain.py`)
+## 4. `twdll extract` (`Core + Pre-Extract + Enrich Passes + Extract Passes`)
 
-`domain.py` is the single source of truth for all `NewType`s, `StrEnum`s, declarative tables, path builders, and configuration/status/result dataclasses. High-volume SQLite row and core config dataclasses use `@dataclass(frozen=True, slots=True)`; command result/status dataclasses returned by `mcp.py` omit `slots=True` so `mcp` 2.x/Pydantic generates full `outputSchema` definitions automatically.
-
-### 5.1 Domain `NewType`s & `StrEnum`s
-- `Address = NewType("Address", int)` *(decompiler-assigned virtual address; paired with per-binary `image_base`)*
-- `SteamAppId = NewType("SteamAppId", str)`
-- `Decompiler(StrEnum)`: `GHIDRA = "ghidra"`, `IDA = "ida"`
-- `BinaryName(StrEnum)`: `ATTILA_LINUX_64 = "attila_linux_64"`, `ATTILA_WINDOWS_32 = "attila_windows_32"`, `ROME2_WINDOWS_32 = "rome2_windows_32"`, `TOB_WINDOWS_32 = "tob_windows_32"`
-- `BinaryArch(StrEnum)`: `ELF64 = "elf64"`, `PE32 = "pe32"`
-- `HostOS(StrEnum)`: `LINUX = "linux"`, `WINDOWS = "windows"` (`HostOS.current()`)
-- `StepName(StrEnum)`: `INIT = "init"`, `ANALYZE = "analyze"`, `EXTRACT = "extract"`
-- `CleanTarget(StrEnum)`: `INIT = "init"`, `ANALYZE = "analyze"`, `EXTRACT = "extract"`, `ALL = "all"` (`CleanTarget.steps() -> tuple[StepName, ...]`)
-- `WorkspaceName(StrEnum)`: `CONFIG_FILE = "twdll.toml"`, `DATA_DIR = ".twdll"`, `UV_DIR = "uv"`, `TOOLS_DIR = "tools"`, `BINARIES_DIR = "binaries"`
-- `FileSuffix(StrEnum)`: `DLL = ".dll"`, `SQLITE = ".sqlite"`, `GHIDRA_GPR = ".gpr"`, `GHIDRA_REP = ".rep"`, `IDA_I64 = ".i64"`, `META_JSON = ".meta.json"`
-- `ToolName(StrEnum)`: `GHIDRA = "ghidra"`, `JAVA = "java"`, `IDA = "ida"`
-- `ToolSource(StrEnum)`: `TOML = "twdll.toml"`, `PORTABLE = ".twdll/init/tools"`, `DEFAULT_DIR = "default_install_dir"`, `MISSING = "missing"`
-- `BinarySource(StrEnum)`: `TOML = "twdll.toml"`, `TOML_INVALID = "twdll.toml (invalid)"`, `STEAM = "steam"`, `STAGED = "staged"`, `MISSING = "missing"`
-- `ProgressKind(StrEnum)`: `DOWNLOAD = "download"`, `EXTRACT_ARCHIVE = "extract_archive"`, `STAGE_BINARY = "stage_binary"`, `STEP = "step"`
-
-### 5.2 Declarative Specs, Progress & Workspace Paths
-- `STEAM_CONSOLE_URL = "steam://open/console"`
-- `BinarySpec(...)`, `BINARY_SPECS: dict[BinaryName, BinarySpec]`, `REFERENCE_BINARIES`, `SELECTABLE_TARGETS`
-- `PortableArchiveSpec(...)`, `GHIDRA_PORTABLE_SPEC`, `JDK_PORTABLE_SPECS`
-- `ProgressEvent(kind: ProgressKind, task_key: str, label: str, completed: int, total: int | None)`, `ProgressCallback = Callable[[ProgressEvent], None]`, `noop_progress`
-- `default_ida_dirs(...)`, `default_steam_roots(...)`, `default_steamapps_subdirs(...)`
-- `WorkspacePaths(root: Path)`: deterministic properties/methods built from `WorkspaceName`, `StepName`, and `FileSuffix` (`config_file`, `data_dir`, `uv_dir`, `step_dir`, `init_dir`, `tools_dir`, `binaries_dir`, `staged_binary_path`, `analyze_dir`, `analyze_stem`, `analyze_artifact_path`, `analyze_meta_path`, `ghidra_gpr_path`, `ghidra_rep_dir`, `ida_db_path`, `extract_dir`, `extract_db_path`).
-
-### 5.3 Typed Domain Models
-- **Setup & Context (`init`, `status`, `clean`, `WorkspaceContext`)**:
-  - `ToolchainConfig`, `WorkspaceConfig` (`normalize_targets`), `active_binaries(config)`, `WorkspaceContext` (`from_root`, `root`, `decompiler`)
-  - `ToolLocation`, `ToolchainStatus`, `BinaryStatus`, `StepSummary`, `WorkspaceStatus`, `InitResult`, `CleanResult`
-- **Analyze (`analyze`)**:
-  - `AnalyzeTargetResult(binary: BinaryName, decompiler: Decompiler, project_path: Path, analyzed: bool, skipped: bool, duration_seconds: float = 0.0)`
-  - `AnalyzeResult(decompiler: Decompiler, targets: tuple[AnalyzeTargetResult, ...])`
-- **Extract (`extract`) & Query (`sql`)** *(Result models must omit `slots=True` for MCP `outputSchema`; row schemas finalized after Step 3A)*:
-  - `ExtractTargetResult(binary: BinaryName, db_path: Path, skipped: bool, duration_seconds: float = 0.0)`
-  - `ExtractResult(decompiler: Decompiler, targets: tuple[ExtractTargetResult, ...])`
-  - `SqlScalar = int | float | str | None`, `SqlRow = tuple[SqlScalar, ...]`
-  - `SqlQueryResult(columns: tuple[str, ...], rows: tuple[SqlRow, ...], truncated: bool)`
+### 4.1 Closed Core Lifecycle (`cli/src/twdll/extract.py`)
+1. Validate toolchain, target binaries, and `.twdll/analyze/` readiness (`_is_analyze_ready`).
+2. Skip target if `not force` and `database.is_extract_db_complete(db_path, sha256)` (opening SQLite read-only via `f"{db_path.resolve().as_uri()}?mode=ro"` for cross-platform path safety) confirms `meta.completed == 'true'` and matching `binary_sha256`.
+3. Initialize `<binary>.sqlite.staging` (`init_extract_staging_db`: `page_size=8192`, `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `CORE_EXTRACT_DDL` + optional `DWARF_EXTRACT_DDL`).
+4. **Pre-Extract (`spec.has_dwarf`):** Resolve `twdll-dwarf` (`resolve_dwarf_exporter`: newest `mtime_ns` of `tools/twdll-dwarf/target/release/` vs `.twdll/init/tools/twdll-dwarf/`) and execute out-of-process Rust `gimli` + `object` + `libsqlite3` FFI populating all 12 `dwarf_*` tables in one transaction with `PRAGMA foreign_keys = ON`.
+5. **Disposable Program Copy (`open_ghidra_program_copy`):** Copy `.gpr`/`.rep/` into `ghidra_temp_dir` (never mutates golden `.twdll/analyze/<binary>.gpr`; never hardlinks `.gbf`). On `has_dwarf`, fail fast if `count_function_dwarf_overlap == 0`.
+6. **Enrich Passes (`ENRICH_PASSES[spec.arch]`):**
+   - `BinaryArch.ELF64`: `(run_dwarf_types, run_dwarf_layouts, run_dwarf_signatures, run_dwarf_locals)` sharing materialized `(type_map, type_rows)` in `runtime._PROGRAM_DWARF_TYPES` (cleared on context exit) and serialized into `meta['dwarf_injection_report']`:
+     - *Pass 1 (`dwarf_types.py`):* `/dwarf/...` shells, enum shells (sentinel filter), derived pointers/arrays/typedefs/`ptr_to_member` (16B subroutine vs 8B data), post-loop `subroutine` return-type patch.
+     - *Pass 2 (`dwarf_layouts.py`):* primary & secondary `<Class>_vtbl` structs + stamping, topological union arms, pre-flattened struct members & bitfields, and `dwarf_globals` stamping.
+     - *Pass 3 (`dwarf_signatures.py`):* static `noreturn` allowlist, un-thunk (`setThunkedFunction(None)`) before `CUSTOM_STORAGE` `updateFunction`, SysV register/stack params, `sret` vs MSB-first 2-register `Varnode` returns, `void *this` on `_ZThn*`/`_ZTvn*` adjusting thunks.
+     - *Pass 4 (`dwarf_locals.py`):* non-overlapping negative `.eh_frame` CFA stack locals + inline call `PRE` comments only (zero CPU-register `LocalVariableImpl`).
+   - `BinaryArch.PE32`: `()`.
+7. **Extract Passes (`EXTRACT_PASSES[spec.arch]`):** `(run_core_tables, run_pseudocode)` on both `ELF64` and `PE32` via `ExtractStagingWriter`:
+   - *`core_tables.py`:* extracts `sections`, `functions` (inside `writer.transaction()` so deferred forward-thunk FKs commit atomically), `symbols`, `strings`, `xrefs`.
+   - *`pseudocode.py`:* bounded-window `ThreadPoolExecutor` (`recommended_worker_count`: `1` on `<= 16 GiB`, else `min((ram-12G)//3G, cpu//2, 8)`), `_CachedDecompileBridge` reflection skipping per-function `flushCache()`, `recycle_every=2000` (and on timeout/error), `timeout_seconds=30`, `retry_timeout_seconds=90`, `DecompileOptions.setMaxPayloadMBytes(>=512)`, `DecompileStatus.SKIPPED` on uninitialized memory blocks (`EXTERNAL`), `TaskMonitorAdapter` `SIGINT`/`KeyboardInterrupt` cancellation (cancelling all active monitors to abort in-flight native decompiler subprocesses immediately). Fails without promoting if `funcs_total > 0 and ok_cnt == 0`.
+8. **Finalization (`finalize_extract_staging_db`):** Writes `meta` (`completed`, `binary`, `arch`, `pointer_size`, `binary_sha256`, `image_base`, `extracted_at`, optional `dwarf_injection_report`), runs `PRAGMA foreign_key_check` (`.fetchmany(5)`), builds `CORE_EXTRACT_INDEXES_DDL`, checkpoints WAL (`PRAGMA wal_checkpoint(TRUNCATE)`), switches `PRAGMA journal_mode = DELETE`, unlinks `-wal`/`-shm`, and atomically promotes via `Path.replace()`.
 
 ---
 
-## 6. Pipeline Steps: Analysis, Extraction, MCP & Query
+## 5. Pass Extension Contract
 
-### 6.1 Step 2 — Decompiler Analysis (`twdll analyze` & `twdll._ghidra`)
-- **Shared Ghidra Lifecycle (`twdll._ghidra`)**:
-  - Centralizes `_GhidraProgressMonitor`, `_require_ghidra_toolchain`, `pyghidra.start(install_dir=...)` (setting `JAVA_HOME` and `JAVA_HOME_OVERRIDE` so `PATH` is never consulted), `tempfile.TemporaryDirectory()` staging, and Ghidra project open/save helpers.
-  - Runs standard auto-analysis sequentially (32-bit `PE32` binaries first, then 64-bit `ELF64`) with all default analyzers enabled, filtering targets via `active_binaries(ctx.config)`.
-  - Saves projects flat in `.twdll/analyze/` (`ghidra_<binary>.gpr` and `ghidra_<binary>.rep/`).
-- **Direct Skip Checks via `.meta.json`**:
-  - `analyze` writes `<decompiler>_<binary>.meta.json` atomically (`os.replace`) after saving the Ghidra project (`decompiler`, `binary`, `binary_sha256`, `analyzed_at`).
-  - Subsequent runs verify both `.meta.json` (valid JSON with matching `binary_sha256`) and existence of `.gpr`/`.rep/` before skipping, without starting a JVM or copying `.rep/` directories. Missing, malformed, or stale `.meta.json` triggers clean re-analysis. Full re-analysis uses `twdll clean analyze`.
-- **Verified `pyghidra` 2.x / Ghidra 12.2 API Notes**:
-  - Use `pyghidra.open_project(dir_path, stem, create=...)` + `pyghidra.program_context(project, f"/{staged_path.name}")` (`open_program()` is deprecated).
-  - Ghidra's `ProjectLocator` forbids path elements starting with `.` (such as `.twdll`), so `open_project` operates in a dot-free `tempfile.TemporaryDirectory()` and syncs `.gpr`/`.rep/` to/from `.twdll/analyze/`.
-  - `ProgramLoader.Builder.source(...)` requires `str(staged_path)` to avoid ambiguous Java overloads; run analysis via `pyghidra.analyze(program, monitor=...)` and save via `program.save(...)`.
-- **IDA 9.5 Backend (Deferred)**:
-  - Raises `NotImplementedError` until tested on a host with IDA 9.5 installed.
+New analysis, enrichment, or extraction behavior must be added as an isolated 1-file pass slot registered in its category tuple:
 
-### 6.2 MCP Subprocess Isolation (`twdll.mcp`)
-- `twdll_init`, `twdll_status`, and `twdll_clean` execute in-process against `_refresh_context(ctx)`.
-- JVM-bound tools (`twdll_analyze`, `twdll_extract`) spawn a short-lived worker subprocess (`sys.executable -m twdll.cli ... --json`, `cwd=ctx.root`, `stdin=subprocess.DEVNULL`, `stdout=subprocess.PIPE`, `stderr=subprocess.PIPE`) in an isolated process group (`start_new_session=True` on POSIX; process-tree termination on Windows) so timeouts/cancellations terminate child JVMs.
-- Only explicit startup CLI overrides (`--decompiler`, `--ghidra-dir`, `--java-home`, `--ida-dir`) are forwarded to workers so `twdll.toml` edits take effect on every MCP call; target filters are passed as repeated `--binary` options, and non-zero exits, timeouts, or non-JSON `stderr` map to clean MCP tool errors.
-
-### 6.3 Step 3 — Fact & DWARF Extraction (`twdll extract` & `database.py`)
-`database.py` is the only module allowed to import `sqlite3`.
-
-- **Pre-Implementation Empirical Gate (Step 3A)**:
-  - Before locking the `extract` and `dwarf_*` SQLite schemas and join keys, run two empirical checks:
-    1. Inspect `attila_linux_64` DWARF v4 DIE attributes and `.symtab` `_ZTV*` vtables via `gimli` + `object` (verified via `twdll-dwarf` across all 469 CUs: `722,704` types, `166,669` vtable entries, `166,593` concrete functions, `2.13M` inlines) and cross-check raw DIE counts with `llvm-dwarfdump` (1.64 GiB peak RSS) to finalize the exact `dwarf_*` tables and cross-binary mapping keys.
-    2. Inspect Ghidra 12.2's analyzed project (`ghidra_attila_linux_64.gpr`: `29` sections, `168,849` functions, `613,011` symbols, `55,185` strings, `2.38M` xrefs) and run an **automated DWARF-to-Ghidra decompilation quality audit loop** (scanning SQLite struct layout completeness and `DecompInterface` C++ output across stratified game namespaces at `~108 funcs/s` / `~3.5–4.1 GiB` peak RSS to detect and fix unmapped struct offsets, missing EBO/base fields, raw virtual call pointer arithmetic, and return/parameter storage mismatches case by case) before locking `twdll.extract` in Step 3B.
-- **Ordered Extraction Pipeline**:
-  1. **DWARF-first step (`attila_linux_64`)**: Extract globally deduplicated DWARF types, pre-flattened struct layouts, synthesized vtable slot tables, functions, parameters, local variable live ranges, and inlined call sites out-of-process via `twdll-dwarf` (`gimli` + `object` + `libsqlite3` FFI) into backend-neutral SQLite tables—usable by both Ghidra (now) and IDA 9.5 (later).
-  2. **Decompiler step**: Extract verified structural facts (and C pseudocode if approved by Step 3A, batch-populating DWARF types, `<Class>_vtbl` vtables, and `CUSTOM_STORAGE` function signatures on Ghidra) into `.twdll/extract/<decompiler>_<binary>.sqlite`.
-- **Flat Per-Binary Extracted Databases (`.twdll/extract/<decompiler>_<binary>.sqlite`)**:
-  - Mirrors `.twdll/analyze/<decompiler>_<binary>.gpr|.i64` 1-to-1, using integer addresses paired with `image_base` and backend-neutral table names.
-  - Written to `.sqlite.staging` in `.twdll/extract/`, recording `"completed"` and `binary_sha256` in `meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)` in the final transaction, closing all SQLite connections, and atomically renaming via `os.replace()`.
-  - `twdll extract` skips a binary only if its `meta` table confirms `"completed"` and `binary_sha256` matches the current staged binary (unless `--force` is passed), and fails clearly if a target binary has not been analyzed.
-
-### 6.4 Step 3C — Safe Read-Only SQL (`twdll sql`)
-- `twdll.query.sql(ctx, query, limit=200, timeout_ms=5000)` validates `limit > 0` and `timeout_ms > 0` and delegates to `twdll.database`.
-- `twdll.database` opens `sqlite3.connect(":memory:", uri=True)` with `PRAGMA query_only = ON` and attaches all completed `.twdll/extract/<decompiler>_<binary>.sqlite` files for `ctx.decompiler` via `f"{db_path.resolve().as_uri()}?mode=ro"` under `<binary>` aliases (failing fast with an actionable error if zero completed databases exist).
-- After attaching databases, `twdll.database` installs an allowlist `set_authorizer` (permitting only `SQLITE_SELECT`, `SQLITE_READ`, `SQLITE_FUNCTION`, `SQLITE_RECURSIVE`, blocking `PRAGMA`, `ATTACH`, `DETACH`, and all writes/DDL), installs `set_progress_handler(..., 1000)` for `timeout_ms` (mapping `OperationalError: interrupted` to a timeout error), caps returned rows with `truncated: bool`, and hex-serializes `bytes` values.
+- **Signatures:**
+  - `AnalyzePass = Callable[[Any], PassStats]` (`_ghidra/analyze_passes/`)
+  - `EnrichPass = Callable[[Any, Path], PassStats]` (`_ghidra/enrich_passes/`)
+  - `ExtractPass(Protocol)`: `(program, writer, ctx, *, prefix="", on_progress=noop_progress) -> PassStats` (`_ghidra/extract_passes/`)
+- **Mandatory Rules:**
+  1. Wrap all `ProgramDB` mutations in an atomic `program.startTransaction(...)` / `program.endTransaction(tx_id, commit)` block.
+  2. Collect telemetry with `runtime.StatsCollector` and return a frozen `PassStats(pass_name, counts, error_counts, sample_errors, duration_seconds)`.
+  3. Zero cross-pass imports (enforced mechanically by `import-linter`).
+  4. Add isolated unit tests in `cli/tests/` (using `cli/tests/fixtures/ghidra_fakes.py`).
+  5. Pair every pass with a deterministic invariant rule in `tools/check_analyze.py` (`@analyze_rule`) or `tools/check_extract.py` (`@extract_rule`).
 
 ---
 
-## 7. Closed CLI Command & Flag Surface
+## 6. Canonical 19-Table `STRICT` SQLite Schema
 
-Root `twdll` callback builds `WorkspaceContext` from `Path.cwd()` (`twdll.toml`) with optional root-level context overrides:
-`twdll [--decompiler ghidra|ida] [--ghidra-dir PATH] [--java-home PATH] [--ida-dir PATH] <command> ...`
+Defined in `cli/src/twdll/database.py` (with lockstep 12-table DWARF parity in `tools/twdll-dwarf/src/db.rs`). Every table uses `STRICT`, boolean `CHECK (... IN (0, 1))` constraints (29 boolean columns), domain/enum/range `CHECK`s, and **24 `DEFERRABLE INITIALLY DEFERRED` foreign keys** verified with `PRAGMA foreign_keys = ON` and `PRAGMA foreign_key_check`.
 
-Data and action subcommands receive `ctx: WorkspaceContext` and support `--json` for structured JSON output (`twdll mcp` runs stdio JSON-RPC and has no `--json` flag).
+### 6.1 Core Tables (`CORE_EXTRACT_DDL` — 7 Tables, 6 Secondary Indexes)
 
-| Group | Command | Arguments & Options | Entrypoint | Output / Side Effect |
-| :--- | :--- | :--- | :--- | :--- |
-| **Setup** | `twdll init` | `[--no-toolchain] [--no-binaries] [--json]` | `init.init` | Creates/updates `twdll.toml` (preserving existing overrides unless run interactively), provisions `.twdll/init/tools/`, stages discovered binaries flat into `.twdll/init/binaries/` |
-| **Setup** | `twdll status` | `[--json]` | `init.status` | Read-only inspection of `twdll.toml`, toolchain, staged/discovered binaries, and `.twdll/<step>/` directories |
-| **Setup** | `twdll clean` | `<init\|analyze\|extract\|all> [--json]` | `init.clean` | Removes the corresponding `.twdll/<step>/` directory (`shutil.rmtree`); preserves `.twdll/uv/` and `twdll.toml` |
-| **MCP** | `twdll mcp` | *(none; uses root `WorkspaceContext`)* | `mcp.serve_mcp` | Runs the stdio MCP server (`.agents/mcp.json`); isolates JVM tools (`twdll_analyze`, `twdll_extract`) in worker subprocesses |
-| **Analyze** | `twdll analyze` | `[binaries...] [--json]` | `analyze.analyze` | Runs decompiler analysis on selected (or active) staged binary(ies) into `.twdll/analyze/<decompiler>_<binary>.gpr|.i64` + `.meta.json` |
-| **Extract** | `twdll extract` | `[binaries...] [--force] [--json]` | `extract.extract` | Extracts verified facts and decompiled pseudocode from `.twdll/analyze/<decompiler>_<binary>.gpr|.i64` into `.twdll/extract/<decompiler>_<binary>.sqlite` |
-| **Query** | `twdll sql` | `<query> [--limit N] [--timeout-ms MS] [--json]` | `query.sql` | Executes a read-only SQL query against attached completed extracted SQLite databases |
+| Table | Primary Key | Key Columns, `CHECK`s & `DEFERRABLE` Foreign Keys |
+| :--- | :--- | :--- |
+| `meta` | `key` | `value TEXT NOT NULL` |
+| `sections` | `section_id` | `name`, `start_address`, `end_address`, `byte_size >= 0`, `is_read`, `is_write`, `is_exec`, `is_initialized`, `end_address >= start_address` |
+| `functions` | `address` | `end_address >= address`, `byte_size >= 0`, `name`, `namespace`, `signature`, `calling_convention`, `is_thunk`, `thunk_target_address -> functions(address)`, `is_noreturn`, `is_variadic`, `is_default_name` |
+| `pseudocode` | `function_address` | `function_address -> functions(address)`, `status IN ('ok','timeout','error','skipped')`, `c_code`, `error_message`, `line_count >= 0`, `decompile_ms >= 0` |
+| `symbols` | `symbol_id` | `address`, `name`, `namespace`, `kind IN ('function','data','label','external')`, `is_primary`, `is_external`, `external_library` |
+| `strings` | `address` | `value`, `encoding IN ('ascii','utf8','utf16le','utf32le','unknown')`, `byte_length >= 0`, `section_name` |
+| `xrefs` | `(from_address, to_address, ref_type)` | `ref_type IN ('call','jump','data_read','data_write','data_offset','other')`, `from_function_address -> functions(address)` |
+
+Secondary indexes (`CORE_EXTRACT_INDEXES_DDL`): `idx_functions_name`, `idx_pseudocode_status`, `idx_symbols_address`, `idx_symbols_name`, `idx_xrefs_to_address`, `idx_xrefs_from_function`.
+
+### 6.2 DWARF Tables (`DWARF_EXTRACT_DDL` — 12 Tables, 8 Indexes)
+
+| Table | Primary Key | Key Columns, `CHECK`s & `DEFERRABLE` Foreign Keys |
+| :--- | :--- | :--- |
+| `dwarf_units` | `unit_id` | `name`, `comp_dir`, `producer`, `language` |
+| `dwarf_types` | `type_id` | `kind` (14-value enum), `qualified_name`, `byte_size >= 0`, `target_type_id -> dwarf_types(type_id)`, `array_count >= 0`, `containing_type_id -> dwarf_types(type_id)`, `vtable_symbol`, `vtable_address`, `is_declaration`, `is_non_trivial_for_calls`, `is_stl_stub`, `is_referenced`, `abi_class` (7-value SysV enum) |
+| `dwarf_members` | `member_id` | `parent_type_id -> dwarf_types(type_id)`, `ordinal >= 0`, `name`, `member_type_id -> dwarf_types(type_id)`, `byte_offset >= 0`, `byte_size >= 0`, `bit_offset`, `bit_size`, `is_artificial`, `is_flattened_base_member`, `is_layout_conflict` |
+| `dwarf_inheritance` | `inheritance_id` | `derived_type_id -> dwarf_types(type_id)`, `base_type_id -> dwarf_types(type_id)`, `byte_offset`, `vbase_vtable_offset`, `is_virtual`, `is_empty_base`, `has_tail_padding_overlap` |
+| `dwarf_vtable_entries` | `(class_type_id, slot_index)` | `class_type_id -> dwarf_types(type_id)`, `slot_index >= 0`, `method_name`, `linkage_name`, `function_id -> dwarf_functions(function_id)`, `target_address`, `is_pure_virtual` |
+| `dwarf_secondary_vtables` | `(class_type_id, vtable_address, slot_index)` | `class_type_id -> dwarf_types(type_id)`, `offset_to_top`, `slot_index >= 0`, `target_address` |
+| `dwarf_enumerators` | `(enum_type_id, ordinal)` | `enum_type_id -> dwarf_types(type_id)`, `ordinal >= 0`, `name`, `value` |
+| `dwarf_functions` | `function_id` | `unit_id -> dwarf_units(unit_id)`, `address`, `byte_size >= 0`, `linkage_name`, `qualified_name`, `containing_type_id -> dwarf_types(type_id)`, `return_type_id -> dwarf_types(type_id)`, `vtable_slot_index >= 0`, `virtuality IN (0,1,2)`, `is_inline`, `is_declaration`, `is_variadic`, `has_object_pointer`, `is_sret`, `decl_file`, `decl_line` |
+| `dwarf_parameters` | `(function_id, ordinal)` | `function_id -> dwarf_functions(function_id)`, `ordinal >= 0`, `name`, `type_id -> dwarf_types(type_id)`, `is_artificial`, `is_object_pointer`, `storage_kind IN ('none','register','stack','constant')`, `dwarf_reg`, `reg_name`, `stack_offset` |
+| `dwarf_variables` | `variable_id` | `function_id -> dwarf_functions(function_id)`, `name`, `type_id -> dwarf_types(type_id)`, `range_index >= 0`, `start_address`, `end_address >= start_address`, `first_use_offset`, `storage_kind`, `reg_name`, `stack_offset`, `const_value` |
+| `dwarf_inlines` | `inline_id` | `caller_function_id -> dwarf_functions(function_id)`, `callee_function_id -> dwarf_functions(function_id)`, `callee_name`, `start_address`, `end_address >= start_address`, `call_file`, `call_line` |
+| `dwarf_globals` | `global_id` | `unit_id -> dwarf_units(unit_id)`, `address UNIQUE`, `linkage_name`, `qualified_name`, `type_id -> dwarf_types(type_id)`, `byte_size >= 0`, `is_static_member` |
 
 ---
 
-## 8. Incremental Implementation Plan & Quality Gate
+## 7. Verification Gates & `SHA256` Drift Protocol
 
-Each step is implemented and reviewed incrementally (announcing the exact file(s) before writing and waiting for user approval) and must pass all 5 verification commands with zero errors and zero warnings:
+Developer gate runner (`./tools/check` -> `tools/check.py`):
 
-```bash
-uv run ruff format --check
-uv run ruff check
-uv run basedpyright
-uv run lint-imports
-uv run pytest
-```
+| Command | Gate Slot | Checks |
+| :--- | :--- | :--- |
+| `./tools/check` (`all`) | `py` + `rust` | Full offline code gate (`cli/` + `tools/` + `tools/twdll-dwarf/`) |
+| `./tools/check py` | `check.py` | `ruff format --check` (`cli`, `tools`), `ruff check` (`cli`, `tools`), `basedpyright` strict, `import-linter` (10 contracts), `pytest` |
+| `./tools/check rust` | `check.py` | `cargo clippy --all-targets --offline -- -D warnings`, `cargo test --offline` |
+| `./tools/check binaries [--report] [binary...]` | `check_binaries.py` | `pefile`/`pyelftools` header + `BINARY_SPECS[name].expected_sha256` check; `--report` emits deterministic JSON census |
+| `./tools/check analyze [binary...]` | `check_analyze.py` | `@analyze_rule`: `project_meta_and_hash`, `ghidra_analyzed_and_coverage` (`ELF64` `.symtab` `STT_FUNC` + `PE32` `.reloc` `HIGHLOW` data->`.text`) |
+| `./tools/check extract [binary_or_db...]` | `check_extract.py` | 7 `@extract_rule`s: `schema_strict_and_foreign_keys`, `extract_health`, `function_section_bounds`, `dwarf_completeness_and_injection`, `elf_vtable_physics`, `sysv_abi_consistency`, `struct_member_bounds` |
 
-1. **Slice 1 — Foundation & Setup (`init`, `status`, `clean`, `mcp`)** *(Completed)*
-2. **Slice 2 — Decompiler Analysis (`analyze`, `twdll._ghidra`, MCP Subprocess Isolation)** *(Completed + Rework)*
-3. **Slice 3 — Extraction & Read-Only SQL (`extract`, `sql`)**:
-   - **Step 3A (Empirical Gate)**: Complete `attila_linux_64` Ghidra analysis (`ghidra_attila_linux_64.gpr`, completed) and run the automated DWARF-to-Ghidra decompilation quality audit loop + `DecompInterface` benchmark against `attila_linux_64` (and `attila_windows_32`) before locking the decompiler-extracted schema.
-   - **Step 3B (`extract` + `database.py`)**: Implement verified per-binary SQLite schema, `.sqlite.staging` atomic write, `twdll.extract`, `twdll extract`, and `twdll_extract`.
-   - **Step 3C (`sql` + `query.py` + `database.py`)**: Implement `:memory:` `uri=True` read-only attachment, allowlist `set_authorizer`, `set_progress_handler`, `twdll.query.sql`, `twdll sql`, and `twdll_sql`.
+### `SHA256` Drift & Re-Verification Protocol
+When `./tools/check binaries` reports a `SHA256` mismatch against `BINARY_SPECS[binary].expected_sha256`:
+1. Run `./tools/check binaries --report` to emit the updated deterministic header, section, export, import, `.reloc`, and RTTI summary.
+2. Update `expected_sha256` in `cli/src/twdll/domain.py` and update [docs/re/binaries.md](docs/re/binaries.md).
+3. Rebuild `./twdll analyze <binary>` -> `./tools/check analyze <binary>` and `./twdll extract --force <binary>` -> `./tools/check extract <binary>` (`0` violations).
+4. Mark any VA-specific claims in `docs/re/<binary>/<topic>.md` or `docs/plans/*.md` carrying the old `SHA256` as `ASSUMPTION / To settle` until re-verified against the updated `.sqlite`.

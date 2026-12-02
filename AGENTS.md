@@ -1,55 +1,42 @@
 **DO NOT BE OBSEQUIOUS**
 
-# Project Guidance
+# `twdll` Agent Governance & Project Rules
 
-`twdll` is a C++ modding SDK, core Lua script extender (`twdll.dll`), and plugin ecosystem for Warscape Total War (`rome2`, `attila`, `tob`).
+`twdll` is a C++ modding SDK, core Lua script extender (`twdll.dll`), and plugin ecosystem for Warscape Total War (`rome2`, `attila`, `tob`). Users build a local SQLite Knowledge Base via `./twdll` / `twdll.cmd` using `attila_linux_64` (ELF64 + DWARF v4 semantic anchor) and stripped 32-bit Windows `empire.retail.dll` PE32 targets (`attila_windows_32`, `rome2_windows_32`, `tob_windows_32`).
 
-Total War modders clone this repository and work with an AI agent + the local CLI (`./twdll` / `twdll.cmd`) to reverse-engineer game internals and build mods without manual RE expertise. The end goal (Stage 3) is a shared C++ SDK and optional plugin loader where `twdll.dll` and third-party DLL plugins coexist without RE boilerplate or compatibility conflicts.
+## Task-Based Context Routing (Load On Demand)
 
-Because copyrighted game binaries and decompiler databases cannot be redistributed, every user builds a local SQLite Knowledge Base from their own game files:
-- **32-bit Windows targets (`rome2_windows_32`, `attila_windows_32`, `tob_windows_32`):** Stripped retail `empire.retail.dll` binaries hooked at runtime.
-- **64-bit Linux reference (`attila_linux_64`):** The Linux `Attila` ELF binary with DWARF debug symbols used as the reference anchor to map the stripped 32-bit binaries.
+| Task | Read First |
+| :--- | :--- |
+| Roadmap, active/shelved plans, rejected paths | `PLAN.md` -> `docs/plans/<topic>.md` |
+| As-built CLI, Ghidra `Core + Profiles + Passes`, 19-table SQLite schema, `./tools/check` | `SPEC.md` |
+| Staged binary `SHA256`, headers, sections, exports, imports, `.reloc`, RTTI | `docs/re/binaries.md` |
+| `ELF64` / SysV AMD64 / Itanium ABI / DWARF v4 rules & compiler non-bugs | `docs/re/abi_elf64.md` |
+| `PE32` / MSVC 14.21 x86 / `.reloc` / SEH / `RET imm16` physics | `docs/re/abi_pe32.md` |
+| Per-binary subsystem RE fact sheets | `docs/re/<binary>/<topic>.md` (`attila_linux_64` first; 32-bit notes cite `Reference: ../attila_linux_64/<topic>.md`) |
+| Remote Windows host (`bukdevice`) | `.agents/rules/bukdevice.md` |
 
-## Core Domain & Data Flow
+## Four Hard Governance Rules
 
-Data flows strictly in one direction across 1-to-1 step directories under `.twdll/`: **`init` -> `analyze` -> `extract` -> `derive`**.
+1. **Closed Core vs. Pass Slots:** Keep `analyze.py`, `extract.py`, `_ghidra/runtime.py`, and `tools/check.py` thin and closed. Add arch/binary logic strictly via declarative `_ghidra/profiles.py` entries or isolated 1-file pass slots in `_ghidra/{analyze,enrich,extract}_passes/` paired with `@analyze_rule`/`@extract_rule` checks.
+2. **Research != Adoption:** External research, third-party tools, or brainstorms are never copied blindly into `SPEC.md` or code; settle decisions via `"grill me"` in `docs/plans/<topic>.md` first.
+3. **Baseline & Prototype First — One Pass Per Session:** Measure the empirical baseline first, prototype one isolated pass in `/tmp` or `/var/tmp` against `./tools/check`, and ship one pass per session—zero speculative passes or schema tables.
+4. **Never Overwrite Raw Facts & `SHA256` Provenance:** `docs/re/` holds 100% empirically verified descriptive engine truth tagged with binary `SHA256` and verification method (0% modding/hook code, 0% task lists). Unproven claims must be labeled `ASSUMPTION / To settle`. If binary bytes contradict `docs/re/`, stop and report `(binary, SHA256, address, raw bytes)`.
 
-- **`Workspace`**: User config (`twdll.toml`) and local data directory (`.twdll/`). Every step owns its matching `.twdll/<step>/` directory so `twdll clean <step>` is a direct folder removal:
-  - `.twdll/uv/`: Isolated portable `uv`, Python runtime, and virtualenv bootstrapped by `./twdll` / `twdll.cmd`.
-  - `.twdll/init/`: Provisioned tools (`.twdll/init/tools/`) and flat staged game binaries (`.twdll/init/binaries/<binary>[.dll]`).
-  - `.twdll/analyze/`: Flat native decompiler projects per `(Decompiler, Binary)` (`.twdll/analyze/<decompiler>_<binary>.gpr|.i64`).
-  - `.twdll/extract/`: Flat extracted SQLite databases per `(Decompiler, Binary)` (`.twdll/extract/<decompiler>_<binary>.sqlite`).
-  - `.twdll/derive/`: Derived SQLite databases/artifacts (`.twdll/derive/<decompiler>.sqlite`).
-- **`Toolchain`**: Never relies on user `PATH`. Resolves tools strictly from `twdll.toml` overrides or `.twdll/init/tools/` (for `ghidra` + `java`), and `twdll.toml` or default IDA 9.5 install paths (for `ida`).
-- **`Binary`**: Architecture-header-verified (ELF64 / PE32) binaries staged flat under `.twdll/init/binaries/` (auto-discovered from Steam across Linux & Windows or set in `twdll.toml`).
-- **`Domain & Database`**: All enums, constants, config/status models, and SQLite table row `@dataclass(frozen=True, slots=True)` definitions live in a single stdlib-only `domain.py` file. All `sqlite3` schemas and queries live in `database.py`, imported directly by the CLI, PyGhidra, IDAPython, and derivation steps.
+## Frozen vs. Active Tree
 
-## Closed CLI Scope
+- **FROZEN (do not edit):** `src/`, root `CMakeLists.txt`, root `tests/` (C++/Lua), and legacy LDoc (`docs/CMakeLists.txt`, `docs/engine_tweakers_inventory.md`, `docs/lua/`, `docs/attila/`, `docs/rome2/`).
+- **ACTIVE:** `cli/`, `tools/`, `AGENTS.md`, `PLAN.md`, `SPEC.md`, `docs/plans/`, `docs/re/`, and `.agents/` (all agent/MCP configs live under `.agents/`, e.g. `.agents/mcp.json`).
 
-Implemented in Python 3.12+ (`cli/pyproject.toml` with `typer`, `vdf`, `pyghidra`, and stdlib `sqlite3`/`tomllib`/`pathlib`), cross-platform (Linux & Windows hosts analyzing both Windows PE `.dll` and Linux ELF targets), non-interactive, `--json` where possible:
-- **`Setup` (`init`, `status`, `clean`)**: Workspace (`twdll.toml`), portable tools, non-blocking binary discovery & staging, and step-based cleanup (`twdll clean init|analyze|extract|derive|all`).
-- **`Analyze` (`analyze`)**: Binary + Decompiler -> `.twdll/analyze/<decompiler>_<binary>.gpr|.i64`.
-- **`Extract` (`extract`)**: Decompiler Project -> `.twdll/extract/<decompiler>_<binary>.sqlite` (verified facts via PyGhidra / IDAPython + `database`).
-- **`Derive` (`derive`)**: Python derivation steps -> `.twdll/derive/<decompiler>.sqlite` (callgraphs, vtables, cross-game matches via `database`).
-- **`Query` (`search`, `show`, `sql`)**: Query extracted & derived SQLite databases (core lookups via `search`/`show`; arbitrary read-only queries via `sql`).
-- **`SDK` *(Stage 3, frozen—do not stub or implement yet)* (`build`, `test`, `pack`, `install`)**: Core C++ extender, plugins, and mods.
+## Workflow, Architecture & Quality Guardrails
 
-## Repository State & Working Rules
-
-- **Frozen Tree**: `src/`, `CMakeLists.txt`, root `tests/` (C++/Lua), and LDoc `docs/` are **FROZEN** until the CLI RE pipeline is complete. CLI unit/integration tests live in `cli/tests/`.
-- **Grill Me & Step-by-Step Gate**: Question assumptions and align one question at a time on decisions, CLI flags, dependencies, and `domain`/`database` schemas. Never jump into multi-file code writes unannounced: before writing code, state the exact file(s) and scope you plan to implement next, wait for explicit user approval, and implement incrementally step by step with review between steps.
-- **Binary Physics & Exact Identity Rule**: In `analyze`, `extract`, `derive`, and `twdll-dwarf`, always prioritize exact binary and ABI identities (ELF/PE section headers, exact Itanium mangled `.symtab` `<->` `DW_AT_linkage_name` keys, PE `.reloc` `IMAGE_REL_BASED_HIGHLOW`, `.eh_frame` CFA unwind rows, `DW_AT_location` physical register witnesses, `RET imm16` stack-purge bytes, binary `offset_to_top` headers) over string-matching heuristics, demangled-name guessing, or vote-counting—even if an earlier plan or handoff sketched a heuristic shortcut. Before proposing any RE/DWARF/decompiler/derivation change, self-audit and state: (1) whether an exact binary/ABI key exists, (2) whether multi-CU (`GCC`/`Clang`), templates, `-O2`, `/GR-`, or virtual inheritance can break `1:1` or non-overlap invariants needed by downstream `derive`/SDK steps, and (3) which deterministic whole-binary check in `./tools/check analyze` or `./tools/check extract` proves `0` violations across 100% of the binary.
-- **Scope**: Assigned task only; report unrelated bugs, gaps, or refactors at the end without unasked edits.
-- **Safety & Git**: Never edit/delete live `.twdll/`, `twdll.toml`, or run `clean` without permission; isolate all tests (`tmp_path`). No hardcoded machine paths. Edit `docs/` or git commit/tag/push on explicit request only. Keep all repository files, code, comments, and CLI output in English.
-
-## CLI Architecture & Quality Rules (`cli/`)
-
-- **Conceptual Alignment & Explicit Intent**: Folder names (`.twdll/<step>/`), flat module names (`cli/src/twdll/<step>.py`), CLI commands (`twdll <cmd>`), and entrypoint functions (`init.init`, `init.status`, `init.clean`, `analyze.analyze`, `extract.extract`, `derive.derive`, `query.search`, `query.show`, `query.sql`) must mirror the problem domain 1-to-1 (see `SPEC.md`). Eliminate primitive obsession in `domain.py`: use explicit `StrEnum`s (`BinaryName`, `WorkspaceName`, `FileSuffix`, etc.), `NewType` (`Address`, `SteamAppId`), and `pathlib.Path` (`Path | None` instead of `""`), declarative lookup tables, and exhaustive Python 3.12 `match / case` instead of nested `if / else` chains. Outside `domain.py`, no module or test may hardcode workspace directory names, target names, or artifact suffixes—all paths must flow through `domain.py` enums and `ctx.paths`.
-- **Pre-Release Zero-Versioning Rule**: `twdll` is pre-release (unreleased). Never add schema version numbers (`schema_version`, `_META_SCHEMA_VERSION`), version-bump invalidation, or backward-compatibility migration shims to `.meta.json`, SQLite `meta` tables, or config files.
-- **Data-Driven `WorkspaceContext` & Mechanical Lint Enforcement**: Keep `domain.py` strictly data-driven—no speculative helper or mutator methods on dataclasses. Construct `ctx = WorkspaceContext.from_root(root)` once at the CLI/test boundary, apply flag overrides via stdlib `dataclasses.replace`, and pass `ctx: WorkspaceContext` to all step entrypoints and workspace-scoped helpers (never unpack `ctx` back into `(paths, config, host_os)` or `(root, config)`). Enforce architectural invariants mechanically via Ruff (`TID251` banned-api, complexity limits `C901`, `PLR0912`, `PLR0913`, `PLR0915`) and `import-linter` (`cli` -> `mcp` -> step modules -> `database` -> `domain`, banning `sqlite3` outside `database`, `typer`/`rich` outside `cli`, and `mcp` outside `mcp`). Use `pathlib.Path` everywhere (no hardcoded `/` or `\`, no `shell=True`) and test both `"linux"` and `"windows"` host paths via parametrized `pytest` tests.
-- **CLI & MCP Dual-Transport Rules (`cli.py` + `mcp.py` + `.agents/`)**:
-  - **Root-Only Context Overrides**: Workspace/context overrides (`--decompiler`, `--ghidra-dir`, `--java-home`, `--ida-dir`) live **exclusively** on the root `twdll` callback—never duplicated on subcommands (such as `init` or `extract`).
-  - **Zero Duplication**: Every domain entrypoint (`init`, `status`, `clean`, `analyze`, `extract`, `derive`, `search`, `show`, `sql`) takes `ctx: WorkspaceContext` + typed `domain.py` parameters and returns a frozen `@dataclass`. Both `cli.py` (Typer) and `mcp.py` (`MCPServer` stdio via `twdll mcp`) wrap those exact entrypoints directly.
-  - **Full Typed MCP Schemas**: `mcp.py` returns frozen `@dataclass(frozen=True)` command result dataclasses directly (omitting `slots=True` on result/status models so `mcp` 2.x/Pydantic generates full `inputSchema` and `outputSchema` automatically; keep `slots=True` on high-volume SQLite row dataclasses).
-  - **Agentic Config Location**: All agentic/MCP configuration files live under `.agents/` (e.g., `.agents/mcp.json`).
-- **Quality & Guardrails**: Format, lint, typecheck, and test all Python code with `ruff format`, `ruff check`, `basedpyright` (strict), `lint-imports` (`import-linter`), and `pytest`. Never weaken linter/typechecker configs (`cli/pyproject.toml`, `.githooks/`) or add `# noqa` / `# type: ignore`; stop and report if blocked.
+- **Grill Me & Step-by-Step Gate:** Question assumptions one question at a time on decisions, CLI flags, dependencies, and schemas. Before editing repository files, state the exact file(s) and scope and wait for explicit user approval. Stay strictly within the assigned task; report unrelated issues at the end without unasked edits.
+- **Binary Physics & Exact Identity:** Always use exact binary/ABI keys (ELF/PE headers, exact Itanium mangled `.symtab` `<->` `DW_AT_linkage_name`, PE `.reloc` `HIGHLOW`, `.eh_frame` CFA, `DW_AT_location` registers, `RET imm16`, `offset_to_top`) over string/demangling heuristics.
+- **Ghidra-Only CLI & MCP Discipline (`cli/`):**
+  - Closed commands: `init`, `status`, `clean`, `analyze`, `extract`, `mcp`. Root-only overrides (`--ghidra-dir`, `--java-home`) live exclusively on the root `twdll` callback.
+  - Data-driven `WorkspaceContext`: construct via `WorkspaceContext.from_root(root)`, override with `dataclasses.replace`, and pass `ctx` everywhere (never unpack). Keep all enums (`StrEnum`), `NewType`s, paths, and dataclasses in stdlib-only `domain.py`; never hardcode workspace directory names, target names, or artifact suffixes outside `domain.py`.
+  - Dual-transport zero duplication: `cli.py` and `mcp.py` wrap the same typed step entrypoints; omit `slots=True` on MCP result dataclasses (keep `slots=True` on SQLite row dataclasses).
+  - **Pre-Release Zero-Versioning:** Never add `schema_version`, version-bump invalidation, or backward-compatibility migration shims to `.meta.json`, SQLite `meta`, or config files.
+- **Verification & Safety:**
+  - Pass `./tools/check` (`ruff format`, `ruff check`, `basedpyright` strict, `lint-imports` 10 contracts, `pytest`, `cargo clippy -D warnings`, `cargo test`) and `./tools/check binaries|analyze|extract` (`0` violations). Never weaken linter/typechecker configs (`cli/pyproject.toml`, `.githooks/`) or add `# noqa` / `# type: ignore` / `# pyright: ignore`.
+  - Never edit/delete live `.twdll/`, `twdll.toml`, or run `clean` / git commit / tag / push without explicit user permission. Isolate all tests in `tmp_path` across `[HostOS.LINUX, HostOS.WINDOWS]`, use `pathlib.Path` (no `shell=True`, no hardcoded machine paths), and keep all repository files, code, comments, and CLI output in English.

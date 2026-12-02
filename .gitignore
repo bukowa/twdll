@@ -45,4 +45,3 @@ twdll.toml
 .import_linter_cache/
 tools/twdll-dwarf/target/
 .agents/rules/bukdevice.md
-.agents/handoffs/*
