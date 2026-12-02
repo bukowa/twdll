@@ -196,6 +196,10 @@ def _make_fake_subprocess_run(dwarf_func_addr: int | None) -> Any:
             return
         with closing(sqlite3.connect(Path(cmd[2]))) as conn:
             conn.execute(
+                "INSERT INTO dwarf_units (unit_id, name, comp_dir, producer, language) "
+                "VALUES (1, 'unit.cpp', '/build', 'clang 3.4.2', 4)"
+            )
+            conn.execute(
                 "INSERT INTO dwarf_functions "
                 "(function_id, unit_id, address, qualified_name, is_declaration) "
                 "VALUES (1, 1, ?, 'UNIT::update', 0)",

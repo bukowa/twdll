@@ -283,7 +283,11 @@ def run_core_tables(
     tag = f"{prefix}: " if prefix else ""
     _emit_detail(on_progress, f"{tag}extracting sections & functions...")
     stats.inc("sections", _write_batches(iter_sections(program), writer.insert_sections_batch))
-    stats.inc("functions", _write_batches(iter_functions(program), writer.insert_functions_batch))
+    with writer.transaction():
+        stats.inc(
+            "functions",
+            _write_batches(iter_functions(program), writer.insert_functions_batch),
+        )
     stats.inc(
         "symbols",
         _write_batches(

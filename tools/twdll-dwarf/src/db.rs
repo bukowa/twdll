@@ -437,6 +437,7 @@ impl Stmt {
 pub fn write_batch_to_staging_db(staging_path: &Path, batch: &DwarfBatch) -> Result<(), String> {
     let conn = DbConn::open_existing(staging_path)?;
     conn.verify_required_tables()?;
+    conn.exec("PRAGMA foreign_keys = ON;")?;
     conn.exec("PRAGMA synchronous = NORMAL;")?;
     conn.exec("BEGIN IMMEDIATE TRANSACTION;")?;
 
@@ -650,11 +651,10 @@ pub fn write_batch_to_staging_db(staging_path: &Path, batch: &DwarfBatch) -> Res
         Ok(())
     })();
 
-    if let Err(err) = res {
+    if let Err(err) = res.and_then(|()| conn.exec("COMMIT;")) {
         let _ = conn.exec("ROLLBACK;");
         return Err(err);
     }
-    conn.exec("COMMIT;")?;
     Ok(())
 }
 
@@ -718,138 +718,180 @@ mod tests {
             comp_dir TEXT NOT NULL,
             producer TEXT NOT NULL,
             language INTEGER NOT NULL
-        );
+        ) STRICT;
         CREATE TABLE dwarf_types (
             type_id INTEGER PRIMARY KEY,
-            kind TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (
+                kind IN (
+                    'primitive', 'struct', 'class', 'union', 'enum',
+                    'typedef', 'pointer', 'reference', 'rvalue_reference',
+                    'const', 'volatile', 'array', 'subroutine', 'ptr_to_member'
+                )
+            ),
             qualified_name TEXT NOT NULL,
-            byte_size INTEGER,
-            target_type_id INTEGER,
-            array_count INTEGER,
-            containing_type_id INTEGER,
+            byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
+            target_type_id INTEGER
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            array_count INTEGER CHECK (array_count IS NULL OR array_count >= 0),
+            containing_type_id INTEGER
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
             vtable_symbol TEXT,
             vtable_address INTEGER,
-            is_declaration INTEGER NOT NULL DEFAULT 0,
-            is_non_trivial_for_calls INTEGER NOT NULL DEFAULT 0,
-            is_stl_stub INTEGER NOT NULL DEFAULT 0,
-            is_referenced INTEGER NOT NULL DEFAULT 0,
-            abi_class TEXT
-        );
+            is_declaration INTEGER NOT NULL DEFAULT 0 CHECK (is_declaration IN (0, 1)),
+            is_non_trivial_for_calls INTEGER NOT NULL DEFAULT 0 CHECK (
+                is_non_trivial_for_calls IN (0, 1)
+            ),
+            is_stl_stub INTEGER NOT NULL DEFAULT 0 CHECK (is_stl_stub IN (0, 1)),
+            is_referenced INTEGER NOT NULL DEFAULT 0 CHECK (is_referenced IN (0, 1)),
+            abi_class TEXT CHECK (
+                abi_class IS NULL
+                OR abi_class IN ('int', 'sse', 'int,int', 'sse,sse', 'sse,int', 'int,sse', 'memory')
+            )
+        ) STRICT;
         CREATE TABLE dwarf_members (
             member_id INTEGER PRIMARY KEY,
-            parent_type_id INTEGER NOT NULL,
-            ordinal INTEGER NOT NULL,
+            parent_type_id INTEGER NOT NULL
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
             name TEXT NOT NULL,
-            member_type_id INTEGER NOT NULL,
-            byte_offset INTEGER NOT NULL,
-            byte_size INTEGER NOT NULL,
+            member_type_id INTEGER NOT NULL
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
+            byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
             bit_offset INTEGER,
             bit_size INTEGER,
-            is_artificial INTEGER NOT NULL DEFAULT 0,
-            is_flattened_base_member INTEGER NOT NULL DEFAULT 0,
-            is_layout_conflict INTEGER NOT NULL DEFAULT 0
-        );
+            is_artificial INTEGER NOT NULL DEFAULT 0 CHECK (is_artificial IN (0, 1)),
+            is_flattened_base_member INTEGER NOT NULL DEFAULT 0 CHECK (
+                is_flattened_base_member IN (0, 1)
+            ),
+            is_layout_conflict INTEGER NOT NULL DEFAULT 0 CHECK (is_layout_conflict IN (0, 1))
+        ) STRICT;
         CREATE TABLE dwarf_inheritance (
             inheritance_id INTEGER PRIMARY KEY,
-            derived_type_id INTEGER NOT NULL,
-            base_type_id INTEGER NOT NULL,
+            derived_type_id INTEGER NOT NULL
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            base_type_id INTEGER NOT NULL
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
             byte_offset INTEGER,
             vbase_vtable_offset INTEGER,
-            is_virtual INTEGER NOT NULL DEFAULT 0,
-            is_empty_base INTEGER NOT NULL DEFAULT 0,
-            has_tail_padding_overlap INTEGER NOT NULL DEFAULT 0
-        );
+            is_virtual INTEGER NOT NULL DEFAULT 0 CHECK (is_virtual IN (0, 1)),
+            is_empty_base INTEGER NOT NULL DEFAULT 0 CHECK (is_empty_base IN (0, 1)),
+            has_tail_padding_overlap INTEGER NOT NULL DEFAULT 0 CHECK (
+                has_tail_padding_overlap IN (0, 1)
+            )
+        ) STRICT;
         CREATE TABLE dwarf_vtable_entries (
-            class_type_id INTEGER NOT NULL,
-            slot_index INTEGER NOT NULL,
+            class_type_id INTEGER NOT NULL
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            slot_index INTEGER NOT NULL CHECK (slot_index >= 0),
             method_name TEXT NOT NULL,
             linkage_name TEXT,
-            function_id INTEGER,
+            function_id INTEGER
+                REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
             target_address INTEGER,
-            is_pure_virtual INTEGER NOT NULL DEFAULT 0,
+            is_pure_virtual INTEGER NOT NULL DEFAULT 0 CHECK (is_pure_virtual IN (0, 1)),
             PRIMARY KEY (class_type_id, slot_index)
-        );
+        ) STRICT;
         CREATE TABLE dwarf_secondary_vtables (
-            class_type_id INTEGER NOT NULL,
+            class_type_id INTEGER NOT NULL
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
             vtable_address INTEGER NOT NULL,
             offset_to_top INTEGER NOT NULL,
-            slot_index INTEGER NOT NULL,
+            slot_index INTEGER NOT NULL CHECK (slot_index >= 0),
             target_address INTEGER NOT NULL,
             PRIMARY KEY (class_type_id, vtable_address, slot_index)
-        );
+        ) STRICT;
         CREATE TABLE dwarf_enumerators (
-            enum_type_id INTEGER NOT NULL,
-            ordinal INTEGER NOT NULL,
+            enum_type_id INTEGER NOT NULL
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
             name TEXT NOT NULL,
             value INTEGER NOT NULL,
             PRIMARY KEY (enum_type_id, ordinal)
-        );
+        ) STRICT;
         CREATE TABLE dwarf_functions (
             function_id INTEGER PRIMARY KEY,
-            unit_id INTEGER NOT NULL,
+            unit_id INTEGER NOT NULL
+                REFERENCES dwarf_units (unit_id) DEFERRABLE INITIALLY DEFERRED,
             address INTEGER,
-            byte_size INTEGER,
+            byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
             linkage_name TEXT,
             qualified_name TEXT NOT NULL,
-            containing_type_id INTEGER,
-            return_type_id INTEGER,
-            vtable_slot_index INTEGER,
-            virtuality INTEGER NOT NULL DEFAULT 0,
-            is_inline INTEGER NOT NULL DEFAULT 0,
-            is_declaration INTEGER NOT NULL DEFAULT 0,
-            is_variadic INTEGER NOT NULL DEFAULT 0,
-            has_object_pointer INTEGER NOT NULL DEFAULT 0,
-            is_sret INTEGER NOT NULL DEFAULT 0,
+            containing_type_id INTEGER
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            return_type_id INTEGER
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            vtable_slot_index INTEGER CHECK (vtable_slot_index IS NULL OR vtable_slot_index >= 0),
+            virtuality INTEGER NOT NULL DEFAULT 0 CHECK (virtuality IN (0, 1, 2)),
+            is_inline INTEGER NOT NULL DEFAULT 0 CHECK (is_inline IN (0, 1)),
+            is_declaration INTEGER NOT NULL DEFAULT 0 CHECK (is_declaration IN (0, 1)),
+            is_variadic INTEGER NOT NULL DEFAULT 0 CHECK (is_variadic IN (0, 1)),
+            has_object_pointer INTEGER NOT NULL DEFAULT 0 CHECK (has_object_pointer IN (0, 1)),
+            is_sret INTEGER NOT NULL DEFAULT 0 CHECK (is_sret IN (0, 1)),
             decl_file TEXT,
             decl_line INTEGER
-        );
+        ) STRICT;
         CREATE TABLE dwarf_parameters (
-            function_id INTEGER NOT NULL,
-            ordinal INTEGER NOT NULL,
+            function_id INTEGER NOT NULL
+                REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+            ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
             name TEXT,
-            type_id INTEGER NOT NULL,
-            is_artificial INTEGER NOT NULL DEFAULT 0,
-            is_object_pointer INTEGER NOT NULL DEFAULT 0,
-            storage_kind TEXT NOT NULL,
+            type_id INTEGER NOT NULL
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            is_artificial INTEGER NOT NULL DEFAULT 0 CHECK (is_artificial IN (0, 1)),
+            is_object_pointer INTEGER NOT NULL DEFAULT 0 CHECK (is_object_pointer IN (0, 1)),
+            storage_kind TEXT NOT NULL CHECK (
+                storage_kind IN ('none', 'register', 'stack', 'constant')
+            ),
             dwarf_reg INTEGER,
             reg_name TEXT,
             stack_offset INTEGER,
             PRIMARY KEY (function_id, ordinal)
-        );
+        ) STRICT;
         CREATE TABLE dwarf_variables (
             variable_id INTEGER PRIMARY KEY,
-            function_id INTEGER NOT NULL,
+            function_id INTEGER NOT NULL
+                REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
             name TEXT NOT NULL,
-            type_id INTEGER NOT NULL,
-            range_index INTEGER NOT NULL DEFAULT 0,
+            type_id INTEGER NOT NULL
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            range_index INTEGER NOT NULL DEFAULT 0 CHECK (range_index >= 0),
             start_address INTEGER NOT NULL,
             end_address INTEGER NOT NULL,
             first_use_offset INTEGER NOT NULL,
-            storage_kind TEXT NOT NULL,
+            storage_kind TEXT NOT NULL CHECK (
+                storage_kind IN ('none', 'register', 'stack', 'constant')
+            ),
             reg_name TEXT,
             stack_offset INTEGER,
-            const_value INTEGER
-        );
+            const_value INTEGER,
+            CHECK (end_address >= start_address)
+        ) STRICT;
         CREATE TABLE dwarf_inlines (
             inline_id INTEGER PRIMARY KEY,
-            caller_function_id INTEGER NOT NULL,
-            callee_function_id INTEGER,
+            caller_function_id INTEGER NOT NULL
+                REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+            callee_function_id INTEGER
+                REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
             callee_name TEXT NOT NULL,
             start_address INTEGER NOT NULL,
             end_address INTEGER NOT NULL,
             call_file TEXT,
-            call_line INTEGER
-        );
+            call_line INTEGER,
+            CHECK (end_address >= start_address)
+        ) STRICT;
         CREATE TABLE dwarf_globals (
             global_id INTEGER PRIMARY KEY,
-            unit_id INTEGER NOT NULL,
+            unit_id INTEGER NOT NULL
+                REFERENCES dwarf_units (unit_id) DEFERRABLE INITIALLY DEFERRED,
             address INTEGER NOT NULL UNIQUE,
             linkage_name TEXT,
             qualified_name TEXT NOT NULL,
-            type_id INTEGER NOT NULL,
-            byte_size INTEGER,
-            is_static_member INTEGER NOT NULL DEFAULT 0
-        );
+            type_id INTEGER NOT NULL
+                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+            byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
+            is_static_member INTEGER NOT NULL DEFAULT 0 CHECK (is_static_member IN (0, 1))
+        ) STRICT;
     ";
 
     fn sample_batch() -> DwarfBatch {
@@ -1067,6 +1109,25 @@ mod tests {
         let verify_conn = DbConn::open_existing(&tmp.path).unwrap();
         let stmt = verify_conn
             .prepare("SELECT COUNT(*) FROM dwarf_globals")
+            .unwrap();
+        assert_eq!(unsafe { sqlite3_step(stmt.ptr) }, SQLITE_ROW);
+        assert_eq!(unsafe { sqlite3_column_int64(stmt.ptr, 0) }, 0);
+    }
+
+    #[test]
+    fn test_deferred_foreign_key_violation_rolls_back_batch() {
+        let tmp = TempDb::new("fk_rollback");
+        let conn = tmp.open_with_ddl(DDL_12_TABLES);
+        drop(conn);
+
+        let mut batch = sample_batch();
+        batch.vtable_entries[0].function_id = Some(9999);
+        let err = write_batch_to_staging_db(&tmp.path, &batch).unwrap_err();
+        assert!(err.contains("FOREIGN KEY"), "unexpected error: {err}");
+
+        let verify_conn = DbConn::open_existing(&tmp.path).unwrap();
+        let stmt = verify_conn
+            .prepare("SELECT COUNT(*) FROM dwarf_units")
             .unwrap();
         assert_eq!(unsafe { sqlite3_step(stmt.ptr) }, SQLITE_ROW);
         assert_eq!(unsafe { sqlite3_column_int64(stmt.ptr, 0) }, 0);

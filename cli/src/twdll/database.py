@@ -7,8 +7,8 @@ in twdll allowed to import `sqlite3`.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable, Sequence
-from contextlib import closing
+from collections.abc import Generator, Iterable, Sequence
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import TracebackType
 from typing import Final, Self
@@ -39,70 +39,79 @@ CORE_EXTRACT_DDL: Final[str] = """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS sections (
     section_id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     start_address INTEGER NOT NULL,
     end_address INTEGER NOT NULL,
-    byte_size INTEGER NOT NULL,
-    is_read INTEGER NOT NULL,
-    is_write INTEGER NOT NULL,
-    is_exec INTEGER NOT NULL,
-    is_initialized INTEGER NOT NULL
-);
+    byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+    is_read INTEGER NOT NULL CHECK (is_read IN (0, 1)),
+    is_write INTEGER NOT NULL CHECK (is_write IN (0, 1)),
+    is_exec INTEGER NOT NULL CHECK (is_exec IN (0, 1)),
+    is_initialized INTEGER NOT NULL CHECK (is_initialized IN (0, 1)),
+    CHECK (end_address >= start_address)
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS functions (
     address INTEGER PRIMARY KEY,
     end_address INTEGER NOT NULL,
-    byte_size INTEGER NOT NULL,
+    byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
     name TEXT NOT NULL,
     namespace TEXT NOT NULL,
     signature TEXT NOT NULL,
     calling_convention TEXT NOT NULL,
-    is_thunk INTEGER NOT NULL,
-    thunk_target_address INTEGER,
-    is_noreturn INTEGER NOT NULL,
-    is_variadic INTEGER NOT NULL,
-    is_default_name INTEGER NOT NULL
-);
+    is_thunk INTEGER NOT NULL CHECK (is_thunk IN (0, 1)),
+    thunk_target_address INTEGER
+        REFERENCES functions (address) DEFERRABLE INITIALLY DEFERRED,
+    is_noreturn INTEGER NOT NULL CHECK (is_noreturn IN (0, 1)),
+    is_variadic INTEGER NOT NULL CHECK (is_variadic IN (0, 1)),
+    is_default_name INTEGER NOT NULL CHECK (is_default_name IN (0, 1)),
+    CHECK (end_address >= address)
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS pseudocode (
-    function_address INTEGER PRIMARY KEY,
-    status TEXT NOT NULL,
+    function_address INTEGER PRIMARY KEY
+        REFERENCES functions (address) DEFERRABLE INITIALLY DEFERRED,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'timeout', 'error', 'skipped')),
     c_code TEXT,
     error_message TEXT,
-    line_count INTEGER NOT NULL,
-    decompile_ms INTEGER NOT NULL
-);
+    line_count INTEGER NOT NULL CHECK (line_count >= 0),
+    decompile_ms INTEGER NOT NULL CHECK (decompile_ms >= 0)
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS symbols (
     symbol_id INTEGER PRIMARY KEY,
     address INTEGER,
     name TEXT NOT NULL,
     namespace TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    is_primary INTEGER NOT NULL,
-    is_external INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('function', 'data', 'label', 'external')),
+    is_primary INTEGER NOT NULL CHECK (is_primary IN (0, 1)),
+    is_external INTEGER NOT NULL CHECK (is_external IN (0, 1)),
     external_library TEXT
-);
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS strings (
     address INTEGER PRIMARY KEY,
     value TEXT NOT NULL,
-    encoding TEXT NOT NULL,
-    byte_length INTEGER NOT NULL,
+    encoding TEXT NOT NULL CHECK (
+        encoding IN ('ascii', 'utf8', 'utf16le', 'utf32le', 'unknown')
+    ),
+    byte_length INTEGER NOT NULL CHECK (byte_length >= 0),
     section_name TEXT
-);
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS xrefs (
     from_address INTEGER NOT NULL,
     to_address INTEGER NOT NULL,
-    ref_type TEXT NOT NULL,
-    from_function_address INTEGER,
+    ref_type TEXT NOT NULL CHECK (
+        ref_type IN ('call', 'jump', 'data_read', 'data_write', 'data_offset', 'other')
+    ),
+    from_function_address INTEGER
+        REFERENCES functions (address) DEFERRABLE INITIALLY DEFERRED,
     PRIMARY KEY (from_address, to_address, ref_type)
-);
+) STRICT;
 """
 
 CORE_EXTRACT_INDEXES_DDL: Final[str] = """
@@ -127,150 +136,190 @@ CREATE TABLE IF NOT EXISTS dwarf_units (
     comp_dir TEXT NOT NULL,
     producer TEXT NOT NULL,
     language INTEGER NOT NULL
-);
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS dwarf_types (
     type_id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (
+        kind IN (
+            'primitive', 'struct', 'class', 'union', 'enum',
+            'typedef', 'pointer', 'reference', 'rvalue_reference',
+            'const', 'volatile', 'array', 'subroutine', 'ptr_to_member'
+        )
+    ),
     qualified_name TEXT NOT NULL,
-    byte_size INTEGER,
-    target_type_id INTEGER,
-    array_count INTEGER,
-    containing_type_id INTEGER,
+    byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
+    target_type_id INTEGER
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    array_count INTEGER CHECK (array_count IS NULL OR array_count >= 0),
+    containing_type_id INTEGER
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
     vtable_symbol TEXT,
     vtable_address INTEGER,
-    is_declaration INTEGER NOT NULL DEFAULT 0,
-    is_non_trivial_for_calls INTEGER NOT NULL DEFAULT 0,
-    is_stl_stub INTEGER NOT NULL DEFAULT 0,
-    is_referenced INTEGER NOT NULL DEFAULT 0,
-    abi_class TEXT
-);
+    is_declaration INTEGER NOT NULL DEFAULT 0 CHECK (is_declaration IN (0, 1)),
+    is_non_trivial_for_calls INTEGER NOT NULL DEFAULT 0 CHECK (
+        is_non_trivial_for_calls IN (0, 1)
+    ),
+    is_stl_stub INTEGER NOT NULL DEFAULT 0 CHECK (is_stl_stub IN (0, 1)),
+    is_referenced INTEGER NOT NULL DEFAULT 0 CHECK (is_referenced IN (0, 1)),
+    abi_class TEXT CHECK (
+        abi_class IS NULL
+        OR abi_class IN ('int', 'sse', 'int,int', 'sse,sse', 'sse,int', 'int,sse', 'memory')
+    )
+) STRICT;
 CREATE INDEX IF NOT EXISTS idx_dwarf_types_qualified_name
     ON dwarf_types (qualified_name);
 
 CREATE TABLE IF NOT EXISTS dwarf_members (
     member_id INTEGER PRIMARY KEY,
-    parent_type_id INTEGER NOT NULL,
-    ordinal INTEGER NOT NULL,
+    parent_type_id INTEGER NOT NULL
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
     name TEXT NOT NULL,
-    member_type_id INTEGER NOT NULL,
-    byte_offset INTEGER NOT NULL,
-    byte_size INTEGER NOT NULL,
+    member_type_id INTEGER NOT NULL
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
+    byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
     bit_offset INTEGER,
     bit_size INTEGER,
-    is_artificial INTEGER NOT NULL DEFAULT 0,
-    is_flattened_base_member INTEGER NOT NULL DEFAULT 0,
-    is_layout_conflict INTEGER NOT NULL DEFAULT 0
-);
+    is_artificial INTEGER NOT NULL DEFAULT 0 CHECK (is_artificial IN (0, 1)),
+    is_flattened_base_member INTEGER NOT NULL DEFAULT 0 CHECK (
+        is_flattened_base_member IN (0, 1)
+    ),
+    is_layout_conflict INTEGER NOT NULL DEFAULT 0 CHECK (is_layout_conflict IN (0, 1))
+) STRICT;
 CREATE INDEX IF NOT EXISTS idx_dwarf_members_parent
     ON dwarf_members (parent_type_id, ordinal);
 
 CREATE TABLE IF NOT EXISTS dwarf_inheritance (
     inheritance_id INTEGER PRIMARY KEY,
-    derived_type_id INTEGER NOT NULL,
-    base_type_id INTEGER NOT NULL,
+    derived_type_id INTEGER NOT NULL
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    base_type_id INTEGER NOT NULL
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
     byte_offset INTEGER,
     vbase_vtable_offset INTEGER,
-    is_virtual INTEGER NOT NULL DEFAULT 0,
-    is_empty_base INTEGER NOT NULL DEFAULT 0,
-    has_tail_padding_overlap INTEGER NOT NULL DEFAULT 0
-);
+    is_virtual INTEGER NOT NULL DEFAULT 0 CHECK (is_virtual IN (0, 1)),
+    is_empty_base INTEGER NOT NULL DEFAULT 0 CHECK (is_empty_base IN (0, 1)),
+    has_tail_padding_overlap INTEGER NOT NULL DEFAULT 0 CHECK (
+        has_tail_padding_overlap IN (0, 1)
+    )
+) STRICT;
 CREATE INDEX IF NOT EXISTS idx_dwarf_inheritance_derived
     ON dwarf_inheritance (derived_type_id);
 
 CREATE TABLE IF NOT EXISTS dwarf_vtable_entries (
-    class_type_id INTEGER NOT NULL,
-    slot_index INTEGER NOT NULL,
+    class_type_id INTEGER NOT NULL
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    slot_index INTEGER NOT NULL CHECK (slot_index >= 0),
     method_name TEXT NOT NULL,
     linkage_name TEXT,
-    function_id INTEGER,
+    function_id INTEGER
+        REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
     target_address INTEGER,
-    is_pure_virtual INTEGER NOT NULL DEFAULT 0,
+    is_pure_virtual INTEGER NOT NULL DEFAULT 0 CHECK (is_pure_virtual IN (0, 1)),
     PRIMARY KEY (class_type_id, slot_index)
-);
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS dwarf_secondary_vtables (
-    class_type_id INTEGER NOT NULL,
+    class_type_id INTEGER NOT NULL
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
     vtable_address INTEGER NOT NULL,
     offset_to_top INTEGER NOT NULL,
-    slot_index INTEGER NOT NULL,
+    slot_index INTEGER NOT NULL CHECK (slot_index >= 0),
     target_address INTEGER NOT NULL,
     PRIMARY KEY (class_type_id, vtable_address, slot_index)
-);
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS dwarf_enumerators (
-    enum_type_id INTEGER NOT NULL,
-    ordinal INTEGER NOT NULL,
+    enum_type_id INTEGER NOT NULL
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
     name TEXT NOT NULL,
     value INTEGER NOT NULL,
     PRIMARY KEY (enum_type_id, ordinal)
-);
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS dwarf_functions (
     function_id INTEGER PRIMARY KEY,
-    unit_id INTEGER NOT NULL,
+    unit_id INTEGER NOT NULL
+        REFERENCES dwarf_units (unit_id) DEFERRABLE INITIALLY DEFERRED,
     address INTEGER,
-    byte_size INTEGER,
+    byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
     linkage_name TEXT,
     qualified_name TEXT NOT NULL,
-    containing_type_id INTEGER,
-    return_type_id INTEGER,
-    vtable_slot_index INTEGER,
-    virtuality INTEGER NOT NULL DEFAULT 0,
-    is_inline INTEGER NOT NULL DEFAULT 0,
-    is_declaration INTEGER NOT NULL DEFAULT 0,
-    is_variadic INTEGER NOT NULL DEFAULT 0,
-    has_object_pointer INTEGER NOT NULL DEFAULT 0,
-    is_sret INTEGER NOT NULL DEFAULT 0,
+    containing_type_id INTEGER
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    return_type_id INTEGER
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    vtable_slot_index INTEGER CHECK (vtable_slot_index IS NULL OR vtable_slot_index >= 0),
+    virtuality INTEGER NOT NULL DEFAULT 0 CHECK (virtuality IN (0, 1, 2)),
+    is_inline INTEGER NOT NULL DEFAULT 0 CHECK (is_inline IN (0, 1)),
+    is_declaration INTEGER NOT NULL DEFAULT 0 CHECK (is_declaration IN (0, 1)),
+    is_variadic INTEGER NOT NULL DEFAULT 0 CHECK (is_variadic IN (0, 1)),
+    has_object_pointer INTEGER NOT NULL DEFAULT 0 CHECK (has_object_pointer IN (0, 1)),
+    is_sret INTEGER NOT NULL DEFAULT 0 CHECK (is_sret IN (0, 1)),
     decl_file TEXT,
     decl_line INTEGER
-);
+) STRICT;
 CREATE INDEX IF NOT EXISTS idx_dwarf_functions_address
     ON dwarf_functions (address);
 CREATE INDEX IF NOT EXISTS idx_dwarf_functions_linkage_name
     ON dwarf_functions (linkage_name);
 
 CREATE TABLE IF NOT EXISTS dwarf_parameters (
-    function_id INTEGER NOT NULL,
-    ordinal INTEGER NOT NULL,
+    function_id INTEGER NOT NULL
+        REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
     name TEXT,
-    type_id INTEGER NOT NULL,
-    is_artificial INTEGER NOT NULL DEFAULT 0,
-    is_object_pointer INTEGER NOT NULL DEFAULT 0,
-    storage_kind TEXT NOT NULL,
+    type_id INTEGER NOT NULL
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    is_artificial INTEGER NOT NULL DEFAULT 0 CHECK (is_artificial IN (0, 1)),
+    is_object_pointer INTEGER NOT NULL DEFAULT 0 CHECK (is_object_pointer IN (0, 1)),
+    storage_kind TEXT NOT NULL CHECK (
+        storage_kind IN ('none', 'register', 'stack', 'constant')
+    ),
     dwarf_reg INTEGER,
     reg_name TEXT,
     stack_offset INTEGER,
     PRIMARY KEY (function_id, ordinal)
-);
+) STRICT;
 
 CREATE TABLE IF NOT EXISTS dwarf_variables (
     variable_id INTEGER PRIMARY KEY,
-    function_id INTEGER NOT NULL,
+    function_id INTEGER NOT NULL
+        REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
     name TEXT NOT NULL,
-    type_id INTEGER NOT NULL,
-    range_index INTEGER NOT NULL DEFAULT 0,
+    type_id INTEGER NOT NULL
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    range_index INTEGER NOT NULL DEFAULT 0 CHECK (range_index >= 0),
     start_address INTEGER NOT NULL,
     end_address INTEGER NOT NULL,
     first_use_offset INTEGER NOT NULL,
-    storage_kind TEXT NOT NULL,
+    storage_kind TEXT NOT NULL CHECK (
+        storage_kind IN ('none', 'register', 'stack', 'constant')
+    ),
     reg_name TEXT,
     stack_offset INTEGER,
-    const_value INTEGER
-);
+    const_value INTEGER,
+    CHECK (end_address >= start_address)
+) STRICT;
 CREATE INDEX IF NOT EXISTS idx_dwarf_variables_function
     ON dwarf_variables (function_id);
 
 CREATE TABLE IF NOT EXISTS dwarf_inlines (
     inline_id INTEGER PRIMARY KEY,
-    caller_function_id INTEGER NOT NULL,
-    callee_function_id INTEGER,
+    caller_function_id INTEGER NOT NULL
+        REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+    callee_function_id INTEGER
+        REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
     callee_name TEXT NOT NULL,
     start_address INTEGER NOT NULL,
     end_address INTEGER NOT NULL,
     call_file TEXT,
-    call_line INTEGER
-);
+    call_line INTEGER,
+    CHECK (end_address >= start_address)
+) STRICT;
 CREATE INDEX IF NOT EXISTS idx_dwarf_inlines_caller
     ON dwarf_inlines (caller_function_id);
 CREATE INDEX IF NOT EXISTS idx_dwarf_inlines_start_address
@@ -278,14 +327,16 @@ CREATE INDEX IF NOT EXISTS idx_dwarf_inlines_start_address
 
 CREATE TABLE IF NOT EXISTS dwarf_globals (
     global_id INTEGER PRIMARY KEY,
-    unit_id INTEGER NOT NULL,
+    unit_id INTEGER NOT NULL
+        REFERENCES dwarf_units (unit_id) DEFERRABLE INITIALLY DEFERRED,
     address INTEGER NOT NULL UNIQUE,
     linkage_name TEXT,
     qualified_name TEXT NOT NULL,
-    type_id INTEGER NOT NULL,
-    byte_size INTEGER,
-    is_static_member INTEGER NOT NULL DEFAULT 0
-);
+    type_id INTEGER NOT NULL
+        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+    byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
+    is_static_member INTEGER NOT NULL DEFAULT 0 CHECK (is_static_member IN (0, 1))
+) STRICT;
 """
 
 
@@ -310,6 +361,7 @@ def init_extract_staging_db(staging_path: Path, *, include_dwarf: bool = False) 
         conn.execute("PRAGMA page_size = 8192")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(CORE_EXTRACT_DDL)
         if include_dwarf:
             conn.executescript(DWARF_EXTRACT_DDL)
@@ -322,11 +374,14 @@ class ExtractStagingWriter:
     def __init__(self, staging_path: Path) -> None:
         self._staging_path = staging_path
         self._conn: sqlite3.Connection | None = None
+        self._in_transaction = False
 
     def __enter__(self) -> Self:
         conn = sqlite3.connect(self._staging_path)
+        conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = NORMAL")
         self._conn = conn
+        self._in_transaction = False
         return self
 
     def __exit__(
@@ -338,12 +393,34 @@ class ExtractStagingWriter:
         if self._conn is not None:
             self._conn.close()
             self._conn = None
+            self._in_transaction = False
 
     def _require_conn(self) -> sqlite3.Connection:
         if self._conn is None:
             msg = "ExtractStagingWriter must be entered as a context manager"
             raise RuntimeError(msg)
         return self._conn
+
+    def _commit_if_autocommit(self, conn: sqlite3.Connection) -> None:
+        if not self._in_transaction:
+            conn.commit()
+
+    @contextmanager
+    def transaction(self) -> Generator[None]:
+        """Group multiple batch inserts into a single SQLite transaction for deferred FKs."""
+        conn = self._require_conn()
+        if self._in_transaction:
+            yield
+            return
+        self._in_transaction = True
+        try:
+            yield
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            self._in_transaction = False
 
     def insert_sections_batch(self, rows: Sequence[SectionRow]) -> None:
         if not rows:
@@ -367,7 +444,7 @@ class ExtractStagingWriter:
                 for r in rows
             ],
         )
-        conn.commit()
+        self._commit_if_autocommit(conn)
 
     def insert_functions_batch(self, rows: Sequence[FunctionRow]) -> None:
         if not rows:
@@ -396,7 +473,7 @@ class ExtractStagingWriter:
                 for r in rows
             ],
         )
-        conn.commit()
+        self._commit_if_autocommit(conn)
 
     def insert_pseudocode_batch(self, rows: Sequence[PseudocodeRow]) -> None:
         if not rows:
@@ -418,7 +495,7 @@ class ExtractStagingWriter:
                 for r in rows
             ],
         )
-        conn.commit()
+        self._commit_if_autocommit(conn)
 
     def insert_symbols_batch(self, rows: Sequence[SymbolRow]) -> None:
         if not rows:
@@ -441,7 +518,7 @@ class ExtractStagingWriter:
                 for r in rows
             ],
         )
-        conn.commit()
+        self._commit_if_autocommit(conn)
 
     def insert_strings_batch(self, rows: Sequence[StringRow]) -> None:
         if not rows:
@@ -461,7 +538,7 @@ class ExtractStagingWriter:
                 for r in rows
             ],
         )
-        conn.commit()
+        self._commit_if_autocommit(conn)
 
     def insert_xrefs_batch(self, rows: Sequence[XrefRow]) -> None:
         if not rows:
@@ -480,7 +557,7 @@ class ExtractStagingWriter:
                 for r in rows
             ],
         )
-        conn.commit()
+        self._commit_if_autocommit(conn)
 
     def load_function_addresses(self) -> tuple[Address, ...]:
         conn = self._require_conn()
@@ -504,13 +581,20 @@ def count_function_dwarf_overlap(
     return sum(1 for addr in ghidra_addresses if int(addr) in dwarf_addrs)
 
 
+def _verify_foreign_keys(conn: sqlite3.Connection, staging_path: Path) -> None:
+    sample = conn.execute("PRAGMA foreign_key_check").fetchmany(5)
+    if sample:
+        msg = f"SQLite foreign_key_check failed for {staging_path}: {sample!r}"
+        raise RuntimeError(msg)
+
+
 def finalize_extract_staging_db(
     staging_path: Path,
     final_path: Path,
     *,
     meta: ExtractMeta,
 ) -> None:
-    """Write metadata, build secondary indexes, verify WAL checkpoint, and rename atomically."""
+    """Write metadata, verify FKs, build secondary indexes, checkpoint WAL, and promote."""
     final_path.parent.mkdir(parents=True, exist_ok=True)
     meta_rows: list[tuple[str, str]] = [
         ("completed", "true"),
@@ -525,10 +609,13 @@ def finalize_extract_staging_db(
         meta_rows.append(("dwarf_injection_report", meta.dwarf_injection_report))
 
     with closing(sqlite3.connect(staging_path)) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
         conn.executemany(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             meta_rows,
         )
+        conn.commit()
+        _verify_foreign_keys(conn, staging_path)
         conn.executescript(CORE_EXTRACT_INDEXES_DDL)
         conn.commit()
         ckpt_row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()

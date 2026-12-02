@@ -46,6 +46,11 @@ from twdll.domain import (
 
 def _seed_sample_dwarf_rows(staging: Path) -> None:
     with closing(sqlite3.connect(staging)) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "INSERT INTO dwarf_units (unit_id, name, comp_dir, producer, language) "
+            "VALUES (1, 'unit.cpp', '/build', 'clang 3.4.2', 4)"
+        )
         conn.executemany(
             "INSERT INTO dwarf_types "
             "(type_id, kind, qualified_name, byte_size, target_type_id, array_count, "
@@ -488,3 +493,250 @@ def test_dwarf_secondary_vtables_loader_roundtrip(tmp_path: Path) -> None:
         (1, 0x37D1138, -48, 0),
         (1, 0x37D1138, -48, 1),
     ]
+
+
+def _make_function_row(
+    address: int,
+    *,
+    name: str = "fn",
+    is_thunk: bool = False,
+    thunk_target_address: int | None = None,
+) -> FunctionRow:
+    return FunctionRow(
+        address=Address(address),
+        end_address=Address(address + 0x10),
+        byte_size=0x10,
+        name=name,
+        namespace="",
+        signature=f"void {name}(void)",
+        calling_convention="default",
+        is_thunk=is_thunk,
+        thunk_target_address=(
+            Address(thunk_target_address) if thunk_target_address is not None else None
+        ),
+        is_noreturn=False,
+        is_variadic=False,
+        is_default_name=False,
+    )
+
+
+def test_all_19_tables_enforce_strict_mode(tmp_path: Path) -> None:
+    staging = WorkspaceContext.from_root(tmp_path).paths.extract_staging_db_path(
+        BinaryName.ATTILA_LINUX_64
+    )
+    init_extract_staging_db(staging, include_dwarf=True)
+    with closing(sqlite3.connect(staging)) as conn:
+        rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master "
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+    assert len(rows) == 19
+    for name, sql in rows:
+        assert str(sql).rstrip().upper().endswith("STRICT"), f"{name} is not STRICT"
+
+
+@pytest.mark.parametrize(
+    ("sql", "params"),
+    [
+        (
+            "INSERT INTO sections (name, start_address, end_address, byte_size, "
+            "is_read, is_write, is_exec, is_initialized) VALUES (?, ?, ?, ?, 1, 0, 1, 1)",
+            (".text", "not_an_int", 0x402000, 0x1000),
+        ),
+        (
+            "INSERT INTO functions (address, end_address, byte_size, name, namespace, "
+            "signature, calling_convention, is_thunk, thunk_target_address, is_noreturn, "
+            "is_variadic, is_default_name) VALUES (?, ?, ?, 'f', '', 'void f()', 'default', "
+            "0, NULL, 0, 0, 0)",
+            (0x401000, 0x401010, 16.5),
+        ),
+        (
+            "INSERT INTO dwarf_types (type_id, kind, qualified_name, byte_size) "
+            "VALUES (?, 'struct', 'Foo', ?)",
+            (1, "bad_size"),
+        ),
+        (
+            "INSERT INTO dwarf_units (unit_id, name, comp_dir, producer, language) "
+            "VALUES (1, 'a.cpp', '/b', 'gcc', 'cpp')",
+            (),
+        ),
+    ],
+)
+def test_strict_rejects_wrong_column_types(
+    tmp_path: Path, sql: str, params: tuple[object, ...]
+) -> None:
+    staging = WorkspaceContext.from_root(tmp_path).paths.extract_staging_db_path(
+        BinaryName.ATTILA_LINUX_64
+    )
+    init_extract_staging_db(staging, include_dwarf=True)
+    with closing(sqlite3.connect(staging)) as conn, pytest.raises(sqlite3.IntegrityError):
+        conn.execute(sql, params)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO sections (name, start_address, end_address, byte_size, "
+        "is_read, is_write, is_exec, is_initialized) "
+        "VALUES ('.text', 4096, 8192, 4096, 2, 0, 1, 1)",
+        "INSERT INTO sections (name, start_address, end_address, byte_size, "
+        "is_read, is_write, is_exec, is_initialized) "
+        "VALUES ('.text', 8192, 4096, 0, 1, 0, 1, 1)",
+        "INSERT INTO functions (address, end_address, byte_size, name, namespace, signature, "
+        "calling_convention, is_thunk, thunk_target_address, is_noreturn, is_variadic, "
+        "is_default_name) "
+        "VALUES (4096, 4000, 16, 'f', '', 'void f()', 'default', 0, NULL, 0, 0, 0)",
+        "INSERT INTO pseudocode (function_address, status, c_code, error_message, line_count, "
+        "decompile_ms) VALUES (4096, 'bogus', NULL, NULL, 0, 0)",
+        "INSERT INTO symbols (address, name, namespace, kind, is_primary, is_external, "
+        "external_library) VALUES (4096, 's', '', 'bogus', 1, 0, NULL)",
+        "INSERT INTO strings (address, value, encoding, byte_length, section_name) "
+        "VALUES (4096, 'hi', 'latin1', 2, '.rdata')",
+        "INSERT INTO xrefs (from_address, to_address, ref_type, from_function_address) "
+        "VALUES (4096, 8192, 'bogus', NULL)",
+        "INSERT INTO dwarf_types (type_id, kind, qualified_name, is_declaration) "
+        "VALUES (99, 'unknown_kind', 'X', 0)",
+        "INSERT INTO dwarf_types (type_id, kind, qualified_name, abi_class) "
+        "VALUES (99, 'struct', 'X', 'bogus_abi')",
+        "INSERT INTO dwarf_types (type_id, kind, qualified_name, is_referenced) "
+        "VALUES (99, 'struct', 'X', 2)",
+        "INSERT INTO dwarf_functions (function_id, unit_id, qualified_name, virtuality) "
+        "VALUES (999, 1, 'f', 3)",
+        "INSERT INTO dwarf_parameters (function_id, ordinal, type_id, storage_kind) "
+        "VALUES (100, 5, 1, 'invalid_storage')",
+        "INSERT INTO dwarf_variables (variable_id, function_id, name, type_id, range_index, "
+        "start_address, end_address, first_use_offset, storage_kind) "
+        "VALUES (999, 100, 'v', 1, 0, 500, 400, 0, 'stack')",
+        "INSERT INTO dwarf_vtable_entries (class_type_id, slot_index, method_name) "
+        "VALUES (1, -1, 'f')",
+    ],
+)
+def test_check_constraints_reject_invalid_values(tmp_path: Path, sql: str) -> None:
+    staging = WorkspaceContext.from_root(tmp_path).paths.extract_staging_db_path(
+        BinaryName.ATTILA_LINUX_64
+    )
+    init_extract_staging_db(staging, include_dwarf=True)
+    _seed_sample_dwarf_rows(staging)
+    with closing(sqlite3.connect(staging)) as conn, pytest.raises(sqlite3.IntegrityError):
+        conn.execute(sql)
+
+
+def test_core_enum_check_constraints_match_domain_enums(tmp_path: Path) -> None:
+    staging = WorkspaceContext.from_root(tmp_path).paths.extract_staging_db_path(
+        BinaryName.ATTILA_WINDOWS_32
+    )
+    init_extract_staging_db(staging, include_dwarf=False)
+    with ExtractStagingWriter(staging) as writer:
+        funcs = [
+            _make_function_row(0x401000 + i * 0x20, name=f"fn_{i}")
+            for i in range(len(DecompileStatus))
+        ]
+        writer.insert_functions_batch(funcs)
+        writer.insert_pseudocode_batch(
+            [
+                PseudocodeRow(funcs[i].address, status, None, None, 0, 1)
+                for i, status in enumerate(DecompileStatus)
+            ]
+        )
+        writer.insert_symbols_batch(
+            [
+                SymbolRow(Address(0x402000 + i), f"s_{i}", "", kind, True, False, None)
+                for i, kind in enumerate(SymbolKind)
+            ]
+        )
+        writer.insert_strings_batch(
+            [
+                StringRow(Address(0x403000 + i * 8), f"str_{i}", enc, 5, ".rdata")
+                for i, enc in enumerate(StringEncoding)
+            ]
+        )
+        writer.insert_xrefs_batch(
+            [
+                XrefRow(Address(0x401000), Address(0x403000), kind, funcs[0].address)
+                for kind in XrefKind
+            ]
+        )
+    with closing(sqlite3.connect(staging)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM pseudocode").fetchone()[0] == len(DecompileStatus)
+        assert conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0] == len(SymbolKind)
+        assert conn.execute("SELECT COUNT(*) FROM strings").fetchone()[0] == len(StringEncoding)
+        assert conn.execute("SELECT COUNT(*) FROM xrefs").fetchone()[0] == len(XrefKind)
+
+
+def test_writer_transaction_allows_forward_thunk_and_rejects_orphans(tmp_path: Path) -> None:
+    staging = WorkspaceContext.from_root(tmp_path).paths.extract_staging_db_path(
+        BinaryName.ATTILA_WINDOWS_32
+    )
+    init_extract_staging_db(staging, include_dwarf=False)
+
+    # Forward thunk across separate batches succeeds inside a deferred transaction.
+    with ExtractStagingWriter(staging) as writer:
+        with writer.transaction():
+            writer.insert_functions_batch(
+                [
+                    _make_function_row(
+                        0x401000, name="fwd_thunk", is_thunk=True, thunk_target_address=0x405000
+                    )
+                ]
+            )
+            writer.insert_functions_batch([_make_function_row(0x405000, name="target_fn")])
+
+        with pytest.raises(sqlite3.IntegrityError), writer.transaction():
+            writer.insert_functions_batch(
+                [
+                    _make_function_row(
+                        0x402000, name="dangling", is_thunk=True, thunk_target_address=0x999999
+                    )
+                ]
+            )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            writer.insert_pseudocode_batch(
+                [PseudocodeRow(Address(0x888888), DecompileStatus.OK, "void f(){}", None, 1, 1)]
+            )
+
+        with pytest.raises(sqlite3.IntegrityError):
+            writer.insert_xrefs_batch(
+                [XrefRow(Address(0x401004), Address(0x405000), XrefKind.CALL, Address(0x777777))]
+            )
+
+
+@pytest.mark.parametrize(
+    ("include_dwarf", "orphan_sql"),
+    [
+        (
+            False,
+            "INSERT INTO pseudocode (function_address, status, c_code, error_message, "
+            "line_count, decompile_ms) VALUES (4198400, 'ok', 'void f(){}', NULL, 1, 1)",
+        ),
+        (
+            True,
+            "INSERT INTO dwarf_members (member_id, parent_type_id, ordinal, name, "
+            "member_type_id, byte_offset, byte_size) VALUES (1, 999, 0, 'x', 999, 0, 4)",
+        ),
+    ],
+)
+def test_finalize_rejects_foreign_key_violations_before_promotion(
+    tmp_path: Path, include_dwarf: bool, orphan_sql: str
+) -> None:
+    binary = BinaryName.ATTILA_LINUX_64 if include_dwarf else BinaryName.ATTILA_WINDOWS_32
+    paths = WorkspaceContext.from_root(tmp_path).paths
+    staging = paths.extract_staging_db_path(binary)
+    final = paths.extract_db_path(binary)
+    init_extract_staging_db(staging, include_dwarf=include_dwarf)
+
+    with closing(sqlite3.connect(staging)) as conn:
+        conn.execute(orphan_sql)
+        conn.commit()
+
+    meta = ExtractMeta(
+        binary=binary,
+        arch=BinaryArch.ELF64 if include_dwarf else BinaryArch.PE32,
+        pointer_size=8 if include_dwarf else 4,
+        binary_sha256="deadbeef",
+        image_base=Address(0x400000),
+        extracted_at="2026-12-02T00:00:00+00:00",
+    )
+    with pytest.raises(RuntimeError, match="foreign_key_check"):
+        finalize_extract_staging_db(staging, final, meta=meta)
+    assert not final.exists()
