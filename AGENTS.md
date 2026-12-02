@@ -17,6 +17,30 @@ Verification gates: `./tools/check` (format, lint, typecheck, import boundaries,
 | Per-binary subsystem RE fact sheets | `docs/re/<binary>/<topic>.md` (`attila_linux_64` first) |
 | Remote Windows host (`bukdevice`) | `.agents/rules/bukdevice.md` |
 
+## Feature & PR Engineering Workflow (Zero-Regression Pipeline)
+
+- **The "Grill Me" Pipeline (One Question at a Time):**
+  When a new feature, pass, CLI tool, or architectural change is requested, NEVER write code immediately. Aggressively interview the user first:
+  - Surface edge cases, missing schema constraints, and ABI boundaries.
+  - Propose 2-3 approaches, discuss trade-offs, and force explicit decisions on formats, SQLite schemas, and dependencies upfront.
+
+- **Living Plans as Single Source of Truth (`docs/plans/<topic>.md`):**
+  - Record grilling decisions into a dedicated plan file in `docs/plans/` (linked from `PLAN.md`).
+  - Must include:
+    1. **Decisions Table**: Explicitly locked user decisions, approved libraries, and constraints.
+    2. **Ground Truth / Facts**: Reference binary SHA256 hashes, verified symbol layouts, or ABI invariants.
+    3. **Order / Phases**: Granular, checkable `[ ]` tasks.
+  - Code only what is in the plan; update the plan as-built upon completing each phase.
+
+- **Oracle-Driven Verification (Real Binary Invariants):**
+  - No brittle, subjective mock-based unit tests. The test is the real binary engine facts:
+    - Pass integrity: Enforce conservation (`Input == Applied + Exclusions`, 0 silent drops).
+    - Gate baselines: Must cleanly pass `./tools/check` and `./tools/check binaries|analyze|extract`.
+    - Byte-level truth: Real PE32/ELF64 bytes and SQLite integrity are the absolute oracle.
+
+- **Clean, One-Shot PRs:**
+  - Execute against the fully grilled plan so changes land in one clean, immediately working commit/PR with zero guesswork and no broken intermediate states.
+
 ## Working Rules
 
 - **Closed core, open pass slots:** Do not put arch/binary logic in `analyze.py`, `extract.py`, `_ghidra/runtime.py`, or `tools/check.py`. Plug into `_ghidra/profiles.py` or a 1-file pass slot in `_ghidra/{analyze,enrich,extract}_passes/` paired with an `@analyze_rule` / `@extract_rule` check.
