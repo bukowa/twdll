@@ -24,10 +24,9 @@
 | Document | Scope |
 | :--- | :--- |
 | [docs/re/binaries.md](docs/re/binaries.md) | 4-binary `SHA256`, header, section, export, import, `.reloc`, and RTTI baseline + `SHA256` Drift Protocol |
-| [docs/re/abi_elf64.md](docs/re/abi_elf64.md) | `attila_linux_64` ELF64 / SysV AMD64 / Itanium C++ ABI / DWARF v4 physics & verified compiler non-bugs |
-| [docs/re/abi_pe32.md](docs/re/abi_pe32.md) | `empire.retail.dll` PE32 / MSVC `14.21` x86 / `.reloc` / `FS:[0]` SEH / `RET imm16` physics & Rome II baseline |
+| [docs/re/attila_linux_64/analysis.md](docs/re/attila_linux_64/analysis.md) | `attila_linux_64` compiler, Itanium/SysV ABI, DWARF v4, Ghidra 12.2 facts & verified non-bugs |
 | [docs/re/attila_linux_64/battle_message_reporter.md](docs/re/attila_linux_64/battle_message_reporter.md) | DWARF-anchored `EMPIREBATTLE::MESSAGE_REPORTER` & `ENTITY_HIT_MESSAGE` layout and dispatch facts |
-| `docs/re/{attila_windows_32,rome2_windows_32,tob_windows_32}/` | Per-binary 32-bit RE fact sheets (each links `Reference: ../attila_linux_64/<topic>.md` when anchored) |
+| `docs/re/{rome2_windows_32,attila_windows_32,tob_windows_32}/analysis.md` | Per-binary 32-bit Windows compiler, `.reloc`, SEH, RTTI & Ghidra analysis facts (plus subsystem sheets) |
 
 ## 4. Decisions That Still Hold
 

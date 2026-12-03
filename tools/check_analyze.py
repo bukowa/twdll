@@ -49,6 +49,7 @@ class AnalyzeRule:
     name: str
     fn: Callable[[AnalyzeCheckContext, Any | None], list[str]]
     arch: BinaryArch | None = None
+    binaries: tuple[BinaryName, ...] | None = None
     requires_program: bool = False
 
 
@@ -73,6 +74,7 @@ def analyze_rule(
     name: str,
     *,
     arch: BinaryArch | None = None,
+    binaries: tuple[BinaryName, ...] | None = None,
     requires_program: bool = False,
 ) -> Callable[
     [Callable[[AnalyzeCheckContext, Any | None], list[str]]],
@@ -82,7 +84,13 @@ def analyze_rule(
         fn: Callable[[AnalyzeCheckContext, Any | None], list[str]],
     ) -> Callable[[AnalyzeCheckContext, Any | None], list[str]]:
         _ANALYZE_RULES.append(
-            AnalyzeRule(name=name, fn=fn, arch=arch, requires_program=requires_program)
+            AnalyzeRule(
+                name=name,
+                fn=fn,
+                arch=arch,
+                binaries=binaries,
+                requires_program=requires_program,
+            )
         )
         return fn
 
@@ -934,6 +942,8 @@ def check_single_analyze_target(ctx: WorkspaceContext, spec: BinarySpec) -> bool
             if not rule.requires_program:
                 continue
             if rule.arch is not None and rule.arch is not spec.arch:
+                continue
+            if rule.binaries is not None and spec.name not in rule.binaries:
                 continue
             t0 = time.monotonic()
             violations = rule.fn(actx, program)

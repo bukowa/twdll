@@ -20,7 +20,6 @@ from twdll.domain import (
     DWARF_EXPORTER_BUILD_REL_DIR,
     DWARF_EXPORTER_EXECUTABLES,
     Address,
-    BinaryArch,
     BinaryName,
     DecompileStatus,
     DwarfPassName,
@@ -256,19 +255,21 @@ def _install_extract_fakes(
         extract_mod,
         "ENRICH_PASSES",
         {
-            BinaryArch.ELF64: (
+            BinaryName.ATTILA_LINUX_64: (
                 _fake_enrich_p1,
                 _fake_noop_enrich(DwarfPassName.PASS2_LAYOUTS),
                 _fake_noop_enrich(DwarfPassName.PASS3_SIGNATURES),
                 _fake_noop_enrich(DwarfPassName.PASS4_LOCALS),
             ),
-            BinaryArch.PE32: (),
+            BinaryName.ATTILA_WINDOWS_32: (),
+            BinaryName.ROME2_WINDOWS_32: (),
+            BinaryName.TOB_WINDOWS_32: (),
         },
     )
     monkeypatch.setattr(
         extract_mod,
         "EXTRACT_PASSES",
-        {BinaryArch.ELF64: extract_tuple, BinaryArch.PE32: extract_tuple},
+        dict.fromkeys(BinaryName, extract_tuple),
     )
     monkeypatch.setattr(extract_mod.subprocess, "run", _make_fake_subprocess_run(dwarf_func_addr))
     return calls

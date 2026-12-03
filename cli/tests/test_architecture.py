@@ -53,3 +53,15 @@ def test_step_and_ghidra_facades_define_explicit_all() -> None:
     assert "ANALYZE_PASSES" in analyze_passes_pkg.__all__
     assert "ENRICH_PASSES" in enrich_passes_pkg.__all__
     assert "EXTRACT_PASSES" in extract_passes_pkg.__all__
+
+
+def test_ghidra_registries_cover_all_binaries() -> None:
+    """Per-binary profile and pass registries must cover every `BinaryName`."""
+    from twdll._ghidra import ANALYZE_PASSES, ANALYZER_PROFILES, ENRICH_PASSES, EXTRACT_PASSES
+    from twdll.domain import BinaryName
+
+    expected = set(BinaryName)
+    assert set(ANALYZER_PROFILES) == expected
+    assert set(ANALYZE_PASSES) == expected
+    assert set(ENRICH_PASSES) == expected
+    assert set(EXTRACT_PASSES) == expected

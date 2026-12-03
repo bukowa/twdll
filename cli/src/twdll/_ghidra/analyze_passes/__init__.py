@@ -5,13 +5,15 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from twdll.domain import BinaryArch, PassStats
+from twdll.domain import BinaryName, PassStats
 
 AnalyzePass = Callable[[Any], PassStats]
 
-ANALYZE_PASSES: dict[BinaryArch, tuple[AnalyzePass, ...]] = {
-    BinaryArch.ELF64: (),
-    BinaryArch.PE32: (),
+ANALYZE_PASSES: dict[BinaryName, tuple[AnalyzePass, ...]] = {
+    BinaryName.ATTILA_LINUX_64: (),
+    BinaryName.ATTILA_WINDOWS_32: (),
+    BinaryName.ROME2_WINDOWS_32: (),
+    BinaryName.TOB_WINDOWS_32: (),
 }
 
 __all__ = [

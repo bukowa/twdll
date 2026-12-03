@@ -1,4 +1,4 @@
-# `ELF64` Compiler, SysV AMD64 ABI & DWARF v4 Physics (`attila_linux_64`)
+# `attila_linux_64` Analysis, Compiler & DWARF v4 Facts
 
 - **Binary:** `attila_linux_64` (`Attila`, `758,951,919` B, `ImageBase = 0x400000`)
 - **SHA256:** `217e14350c26d5edfd4e4205516b3498e45e4b6c675923c0e0b0df7190fd8784`
@@ -50,7 +50,7 @@ For every readable Itanium vtable pointer `vptr` (first virtual function slot):
 
 ---
 
-## 4. Ghidra 12.2 `ELF64` Runtime & Analyzer Facts
+## 4. Ghidra 12.2 Runtime & Analyzer Facts
 
 - **Built-in `DWARFAnalyzer` Failure Modes:** OOMs on 8 GiB (`DIEContainer.indexData()` boxes 23.55M DIEs upfront) and exhibits 5 bugs (`DW_AT_vtable_elem_location` missing, `__thiscall` drops `this` on `x86-64-gcc.cspec`, broken `<= 16B` non-trivial `sret`, EBO/tail-padding drops, `entryPc`-only `.debug_loc`).
 - **Uninitialized `EXTERNAL` Block:** `434 / 434` (`100%`) of `halt_baddata()` functions sit in Ghidra's uninitialized `EXTERNAL` block (`0x527d000..0x527dda7`). Retail Linux `.so` files are stripped, `49%` (`libc`/`pthread`) already get prototypes from `generic_clib_64.gdt`, and `92.3%` (`37,030 / 40,108`) of remaining `.plt` calls hit 5 C++/ABI helpers (`__cxa_guard_acquire`, `__cxa_guard_release`, `__cxa_atexit`, `_Rb_tree_increment`, `glXGetProcAddressARB`).

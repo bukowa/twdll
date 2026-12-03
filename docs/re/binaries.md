@@ -1,7 +1,7 @@
 # Staged Warscape Binaries Baseline (`SHA256`, Headers, Sections, Relocations & RTTI)
 
 - **Verification:** Measured directly from `.twdll/init/binaries/*` via `./tools/check binaries --report` (`pefile` + `pyelftools`, `0` diffs against baseline census).
-- **Related ABI References:** [docs/re/abi_elf64.md](abi_elf64.md), [docs/re/abi_pe32.md](abi_pe32.md).
+- **Per-Binary Analysis Facts:** [attila_linux_64/analysis.md](attila_linux_64/analysis.md), [rome2_windows_32/analysis.md](rome2_windows_32/analysis.md), [attila_windows_32/analysis.md](attila_windows_32/analysis.md), [tob_windows_32/analysis.md](tob_windows_32/analysis.md).
 
 ---
 

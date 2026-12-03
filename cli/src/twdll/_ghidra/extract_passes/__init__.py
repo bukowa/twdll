@@ -18,7 +18,7 @@ from twdll._ghidra.extract_passes.pseudocode import (
     run_pseudocode,
 )
 from twdll.database import ExtractStagingWriter
-from twdll.domain import BinaryArch, PassStats, ProgressCallback, WorkspaceContext, noop_progress
+from twdll.domain import BinaryName, PassStats, ProgressCallback, WorkspaceContext, noop_progress
 
 
 class ExtractPass(Protocol):
@@ -35,9 +35,13 @@ class ExtractPass(Protocol):
     ) -> PassStats: ...
 
 
-EXTRACT_PASSES: dict[BinaryArch, tuple[ExtractPass, ...]] = {
-    BinaryArch.ELF64: (run_core_tables, run_pseudocode),
-    BinaryArch.PE32: (run_core_tables, run_pseudocode),
+_DEFAULT_EXTRACT_PASSES: tuple[ExtractPass, ...] = (run_core_tables, run_pseudocode)
+
+EXTRACT_PASSES: dict[BinaryName, tuple[ExtractPass, ...]] = {
+    BinaryName.ATTILA_LINUX_64: _DEFAULT_EXTRACT_PASSES,
+    BinaryName.ATTILA_WINDOWS_32: _DEFAULT_EXTRACT_PASSES,
+    BinaryName.ROME2_WINDOWS_32: _DEFAULT_EXTRACT_PASSES,
+    BinaryName.TOB_WINDOWS_32: _DEFAULT_EXTRACT_PASSES,
 }
 
 __all__ = [

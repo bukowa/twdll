@@ -195,12 +195,11 @@ def _analyze_single_binary(
 
     ctx.paths.analyze_dir.mkdir(parents=True, exist_ok=True)
     staged_path = ctx.paths.staged_binary_path(binary)
-    spec = BINARY_SPECS[binary]
-    profile = ANALYZER_PROFILES[spec.arch]
+    profile = ANALYZER_PROFILES[binary]
     options = AnalyzeSessionOptions(
         loader_args=profile.loader_args,
         configure_program=lambda prog: apply_analyzer_profile(prog, profile),
-        passes=ANALYZE_PASSES[spec.arch],
+        passes=ANALYZE_PASSES[binary],
     )
 
     first_stage = _ANALYZE_STAGES[0][0]

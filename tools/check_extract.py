@@ -77,6 +77,7 @@ class ExtractRule:
     name: str
     fn: Callable[[ExtractCheckContext], list[str]]
     arch: BinaryArch | None = None
+    binaries: tuple[BinaryName, ...] | None = None
     requires_dwarf: bool = False
     requires_extract: bool = False
     requires_binary: bool = False
@@ -89,6 +90,7 @@ def extract_rule(
     name: str,
     *,
     arch: BinaryArch | None = None,
+    binaries: tuple[BinaryName, ...] | None = None,
     requires_dwarf: bool = False,
     requires_extract: bool = False,
     requires_binary: bool = False,
@@ -104,6 +106,7 @@ def extract_rule(
                 name=name,
                 fn=fn,
                 arch=arch,
+                binaries=binaries,
                 requires_dwarf=requires_dwarf,
                 requires_extract=requires_extract,
                 requires_binary=requires_binary,
@@ -249,7 +252,9 @@ def _rule_function_section_bounds(rctx: ExtractCheckContext) -> list[str]:
 
 
 @extract_rule(
-    "dwarf_completeness_and_injection", arch=BinaryArch.ELF64, requires_dwarf=True
+    "dwarf_completeness_and_injection",
+    binaries=(BinaryName.ATTILA_LINUX_64,),
+    requires_dwarf=True,
 )
 def _rule_dwarf_completeness_and_injection(rctx: ExtractCheckContext) -> list[str]:
     failures: list[str] = []
@@ -331,7 +336,7 @@ def _rule_dwarf_completeness_and_injection(rctx: ExtractCheckContext) -> list[st
 
 @extract_rule(
     "elf_vtable_physics",
-    arch=BinaryArch.ELF64,
+    binaries=(BinaryName.ATTILA_LINUX_64,),
     requires_dwarf=True,
     requires_binary=True,
 )
@@ -411,7 +416,11 @@ def _rule_elf_vtable_physics(rctx: ExtractCheckContext) -> list[str]:
     return failures
 
 
-@extract_rule("sysv_abi_consistency", arch=BinaryArch.ELF64, requires_dwarf=True)
+@extract_rule(
+    "sysv_abi_consistency",
+    binaries=(BinaryName.ATTILA_LINUX_64,),
+    requires_dwarf=True,
+)
 def _rule_sysv_abi_consistency(rctx: ExtractCheckContext) -> list[str]:
     failures: list[str] = []
     invalid_abi = [
@@ -516,7 +525,11 @@ def _rule_sysv_abi_consistency(rctx: ExtractCheckContext) -> list[str]:
     return failures
 
 
-@extract_rule("struct_member_bounds", arch=BinaryArch.ELF64, requires_dwarf=True)
+@extract_rule(
+    "struct_member_bounds",
+    binaries=(BinaryName.ATTILA_LINUX_64,),
+    requires_dwarf=True,
+)
 def _rule_struct_member_bounds(rctx: ExtractCheckContext) -> list[str]:
     oob = rctx.conn.execute(
         """
@@ -604,6 +617,8 @@ def check_single_extract_db(
         ran = 0
         for rule in _RULES:
             if rule.arch is not None and rule.arch is not resolved_spec.arch:
+                continue
+            if rule.binaries is not None and resolved_spec.name not in rule.binaries:
                 continue
             if rule.requires_dwarf and not rctx.has_dwarf:
                 continue

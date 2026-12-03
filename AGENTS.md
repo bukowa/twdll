@@ -12,8 +12,7 @@ Verification gates: `./tools/check` (format, lint, typecheck, import boundaries,
 | :--- | :--- |
 | Roadmap, active/shelved plans, rejected paths | `PLAN.md` -> `docs/plans/<topic>.md` |
 | Staged binary `SHA256`, headers, sections, exports, imports, `.reloc`, RTTI | `docs/re/binaries.md` |
-| `ELF64` / SysV AMD64 / Itanium ABI / DWARF v4 rules | `docs/re/abi_elf64.md` |
-| `PE32` / MSVC 14.21 x86 / `.reloc` / SEH / `RET imm16` rules | `docs/re/abi_pe32.md` |
+| Per-binary analysis, compiler, ABI, DWARF, and Ghidra facts | `docs/re/<binary>/analysis.md` |
 | Per-binary subsystem RE fact sheets | `docs/re/<binary>/<topic>.md` (`attila_linux_64` first) |
 | Remote Windows host (`bukdevice`) | `.agents/rules/bukdevice.md` |
 

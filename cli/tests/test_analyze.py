@@ -177,7 +177,7 @@ def test_analyze_fresh_and_skip_when_analyzed(
     assert (start_mock.call_count, len(calls), calls[-1][3], len(programs)) == (1, 1, True, 1)
     loader_builder.addLoaderArg.assert_called_once_with("-loader-includeOtherBlocks", "false")
     programs[0].startTransaction.assert_called_once_with(
-        "Configure ELF64 low-RAM DWARF-external analyzers"
+        "Configure attila_linux_64 low-RAM external-DWARF analyzers"
     )
     programs[0].getOptions.assert_called_once_with("Analyzers")
     set_bool = programs[0].getOptions.return_value.setBoolean

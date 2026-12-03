@@ -27,18 +27,20 @@ from twdll._ghidra.enrich_passes.dwarf_types import (
     pass1_type_shells,
     run_dwarf_types,
 )
-from twdll.domain import BinaryArch, PassStats
+from twdll.domain import BinaryName, PassStats
 
 EnrichPass = Callable[[Any, Path], PassStats]
 
-ENRICH_PASSES: dict[BinaryArch, tuple[EnrichPass, ...]] = {
-    BinaryArch.ELF64: (
+ENRICH_PASSES: dict[BinaryName, tuple[EnrichPass, ...]] = {
+    BinaryName.ATTILA_LINUX_64: (
         run_dwarf_types,
         run_dwarf_layouts,
         run_dwarf_signatures,
         run_dwarf_locals,
     ),
-    BinaryArch.PE32: (),
+    BinaryName.ATTILA_WINDOWS_32: (),
+    BinaryName.ROME2_WINDOWS_32: (),
+    BinaryName.TOB_WINDOWS_32: (),
 }
 
 __all__ = [

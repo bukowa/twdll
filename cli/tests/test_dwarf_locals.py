@@ -20,7 +20,7 @@ from twdll._ghidra.enrich_passes import DwarfLocalInputs, pass4_locals_and_inlin
 from twdll._ghidra.runtime import build_injection_report
 from twdll.database import init_extract_staging_db
 from twdll.domain import (
-    BinaryArch,
+    BinaryName,
     DwarfFunctionRow,
     DwarfInlineRow,
     DwarfPassName,
@@ -119,7 +119,7 @@ def test_elf64_enrich_passes_slot_runner_roundtrip(
     g_ns = FakeNamespace("global", None)
     fn = FakeFunction(0x405000, "fn_int", g_ns)
     prog = FakeProgram(funcs=(fn,))
-    stats = [pass_fn(prog, staging) for pass_fn in ENRICH_PASSES[BinaryArch.ELF64]]
+    stats = [pass_fn(prog, staging) for pass_fn in ENRICH_PASSES[BinaryName.ATTILA_LINUX_64]]
     assert [s.pass_name for s in stats] == [
         DwarfPassName.PASS1_TYPES.value,
         DwarfPassName.PASS2_LAYOUTS.value,

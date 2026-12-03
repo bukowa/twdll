@@ -1,4 +1,4 @@
-"""Public PyGhidra facade: runtime helpers, analyzer profiles, and per-arch pass tuples."""
+"""Public PyGhidra facade: runtime helpers, analyzer profiles, and per-binary pass tuples."""
 
 from __future__ import annotations
 

@@ -149,7 +149,7 @@ def _run_program_passes(
                     f"{binary.value} (image_base=0x{int(image_base):x})."
                 )
                 raise RuntimeError(msg)
-        for enrich_fn in ENRICH_PASSES[spec.arch]:
+        for enrich_fn in ENRICH_PASSES[binary]:
             _emit(
                 on_progress,
                 f"{prefix}: {enrich_fn.__name__}...",
@@ -157,7 +157,7 @@ def _run_program_passes(
             )
             enrich_stats.append(enrich_fn(program, staging_path))
         with database.ExtractStagingWriter(staging_path) as writer:
-            for extract_fn in EXTRACT_PASSES[spec.arch]:
+            for extract_fn in EXTRACT_PASSES[binary]:
                 extract_stats.append(
                     extract_fn(
                         program,

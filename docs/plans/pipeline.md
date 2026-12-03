@@ -1,7 +1,7 @@
 # Reverse-Engineering Pipeline Plan (`analyze`, `extract` & `sql`)
 
 - **Status:** Active
-- **References:** [docs/re/binaries.md](../re/binaries.md), [docs/re/abi_elf64.md](../re/abi_elf64.md), [docs/re/abi_pe32.md](../re/abi_pe32.md), [docs/plans/derive.md](derive.md)
+- **References:** [docs/re/binaries.md](../re/binaries.md), [docs/re/attila_linux_64/analysis.md](../re/attila_linux_64/analysis.md), [docs/re/rome2_windows_32/analysis.md](../re/rome2_windows_32/analysis.md), [docs/plans/derive.md](derive.md)
 - **Scope:** `cli/src/twdll/{analyze,extract,database}.py`, `cli/src/twdll/_ghidra/`, `tools/twdll-dwarf/`, `tools/check*.py`, and post-extract read-only `twdll sql`.
 
 ---
@@ -57,12 +57,12 @@
     2. **All** `IMAGE_REL_BASED_HIGHLOW` `.reloc` targets pointing into `.text` — covering both non-executable data sections (`.rdata`, `.data`, `_RDATA`, `.rodata`, including CRT `_initterm`/`_initterm_e` initializer tables) **and** `.text` instruction `imm32` callback/SEH-handler operands (excluding intra-function `.reloc`-backed `switch` jump-table case targets and interior bytes of 4B `.reloc` slots).
     3. Transitive direct control-flow closure (`CALL rel32` and inter-function `JMP rel32`/`rel8`).
   - Enforce `0` overlapping function bodies, verify that `.rdata` vtable/initializer `.reloc` targets land on function **entry points** (not swallowed inside oversized preceding function bodies or split across `switch` labels), and emit a deterministic `.text` byte-accounting census (`size(.text) == function_bytes + cc_nop_padding_bytes + classified_data_or_dead_gaps`).
-- [ ] **B2. Evaluate `ANALYZER_PROFILES[BinaryArch.PE32]`:** Empirically benchmark disabling slow/harmful analyzers (`Call Convention ID`, `Non-Returning Functions - Discovered`, `Stack`, `PDB Universal` / `PDB`) while keeping `Windows x86 PE RTTI Analyzer`, `Decompiler Switch Analysis`, `X86 Function Callee Purge`, `Windows x86 PE Exception Handling`, and `Demangler Microsoft`.
+- [ ] **B2. Evaluate Windows 32-bit `ANALYZER_PROFILES`:** Empirically benchmark disabling slow/harmful analyzers (`Call Convention ID`, `Non-Returning Functions - Discovered`, `Stack`, `PDB Universal` / `PDB`) while keeping `Windows x86 PE RTTI Analyzer`, `Decompiler Switch Analysis`, `X86 Function Callee Purge`, `Windows x86 PE Exception Handling`, and `Demangler Microsoft`.
 - [ ] **B3. Deterministic PE32 function & `.reloc` switch-table recovery pass(es) (`_ghidra/analyze_passes/`):**
   - Port address-free `.reloc` + `_initterm` + `.text` operand + transitive `CALL` function recovery and `.reloc`-backed `switch` jump-table repair (`JMP [reg*4 + disp32]` vs benign `JMP [reg+off]`/`JMP [iat]` tail jumps), achieving `0` violations in `./tools/check analyze` across all 3 PE32 targets.
 - [ ] **B4. PE32 physical fact extractors & `@extract_rule` gates:**
   - Prototype and settle 100% single-binary PE32 physical extractors (e.g. `.reloc`-backed `.rdata` vtables referenced by constructor `*this = &vtbl` stores, machine `C2 imm16` `callee_pop_bytes`, and exact function exit kinds `ret` / `tail_jmp_*` / `int3`), paired with `@extract_rule` checks (`C2 imm16` stack-purge consistency, `0` `halt_baddata` in `.text`, full `pseudocode` conservation).
-- [ ] **B5. Full 3-game PE32 extraction & `docs/re/abi_pe32.md` empirical census:** Run `analyze` + `extract` + `./tools/check` (`0` violations) across `attila_windows_32`, `rome2_windows_32`, and `tob_windows_32`, and record exact `SHA256`-backed counts in `docs/re/abi_pe32.md`.
+- [ ] **B5. Full 3-game PE32 extraction & per-binary empirical census:** Run `analyze` + `extract` + `./tools/check` (`0` violations) across `attila_windows_32`, `rome2_windows_32`, and `tob_windows_32`, and record exact `SHA256`-backed counts in `docs/re/<binary>/analysis.md`.
 
 ### Queue C — Read-Only Multi-Binary Query Interface for LLMs (`twdll sql`)
 
