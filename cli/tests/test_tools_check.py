@@ -1,4 +1,4 @@
-"""Isolated unit tests for `tools/check_binaries.py` and `tools/check_extract.py`."""
+"""Isolated unit tests for `tools/check_*.py`."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ _TOOLS_DIR = _REPO_ROOT / "tools"
 
 _CheckExtractFn = Callable[[WorkspaceContext, Path, BinarySpec | None], bool]
 _RunCheckBinariesFn = Callable[[Path, Sequence[str]], int]
+_RunCheckAnalyzeFn = Callable[[Path, Sequence[str]], int]
 
 
 def _load_tool_module(module_name: str) -> ModuleType:
@@ -201,3 +202,46 @@ def test_check_binaries_fails_on_sha256_mismatch(
     assert rc == 1
     assert "SHA256 mismatch" in out
     assert "--report" in out
+
+
+def test_check_analyze_rejects_unknown_option(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_analyze = _load_tool_module("check_analyze")
+    run_fn = cast("_RunCheckAnalyzeFn", check_analyze.run_check_analyze)
+
+    rc = run_fn(tmp_path, ["--bogus"])
+    err = capsys.readouterr().err
+
+    assert rc == 2
+    assert "Unknown option: --bogus" in err
+
+
+def test_check_analyze_report_fails_when_staged_binary_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_analyze = _load_tool_module("check_analyze")
+    run_fn = cast("_RunCheckAnalyzeFn", check_analyze.run_check_analyze)
+
+    rc = run_fn(tmp_path, ["--report", BinaryName.ROME2_WINDOWS_32.value])
+    captured = capsys.readouterr()
+
+    assert rc == 1
+    assert "staged binary missing" in captured.err
+
+
+def test_check_analyze_interval_helpers_preserve_byte_conservation() -> None:
+    check_analyze = _load_tool_module("check_analyze")
+    merged = check_analyze._merge_intervals([(10, 20), (15, 30), (40, 45), (45, 50)])
+    assert merged == [(10, 30), (40, 50)]
+
+    subtracted = check_analyze._subtract_intervals([(0, 100)], merged)
+    assert subtracted == [(0, 10), (30, 40), (50, 100)]
+
+    intersected = check_analyze._intersect_intervals([(5, 42)], merged)
+    assert intersected == [(10, 30), (40, 42)]
+    assert (
+        check_analyze._interval_bytes(subtracted)
+        + check_analyze._interval_bytes(check_analyze._intersect_intervals([(0, 100)], merged))
+        == 100
+    )

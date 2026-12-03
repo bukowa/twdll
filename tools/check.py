@@ -99,7 +99,7 @@ def main(argv: list[str]) -> int:
         return check_extract.run_check_extract(REPO_ROOT, rest)
 
     print(
-        f"Usage: {argv[0]} [all|py|rust|binaries [--report] [binary...]|analyze [binary...]|extract [binary_or_db...]]",
+        f"Usage: {argv[0]} [all|py|rust|binaries [--report] [binary...]|analyze [--report] [binary...]|extract [binary_or_db...]]",
         file=sys.stderr,
     )
     return 2

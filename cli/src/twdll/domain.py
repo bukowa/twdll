@@ -65,6 +65,7 @@ class FileSuffix(StrEnum):
     GHIDRA_GPR = ".gpr"
     GHIDRA_REP = ".rep"
     META_JSON = ".meta.json"
+    REPORT_JSON = ".report.json"
 
 
 class CleanTarget(StrEnum):
@@ -346,6 +347,9 @@ class WorkspacePaths:
 
     def analyze_meta_path(self, binary: BinaryName) -> Path:
         return self.analyze_dir / f"{binary.value}{FileSuffix.META_JSON.value}"
+
+    def analyze_report_path(self, binary: BinaryName) -> Path:
+        return self.analyze_dir / f"{binary.value}{FileSuffix.REPORT_JSON.value}"
 
     @property
     def extract_dir(self) -> Path:
