@@ -16,7 +16,7 @@ import pefile
 from elftools.elf.constants import SH_FLAGS
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
-from twdll._ghidra import open_ghidra_program_copy, start_ghidra
+from twdll._ghidra import open_ghidra_program_readonly, start_ghidra
 from twdll.domain import (
     BINARY_SPECS,
     BinaryArch,
@@ -906,7 +906,7 @@ def _run_report(ctx: WorkspaceContext, specs: Sequence[BinarySpec]) -> int:
 
         start_ghidra(ctx, redirect_stdout=True)
         t0 = time.monotonic()
-        with open_ghidra_program_copy(
+        with open_ghidra_program_readonly(
             actx.gpr_path, actx.rep_dir, actx.binary_path.name, ctx.host_os
         ) as program:
             report = collect_analyze_report(actx, program)
@@ -935,7 +935,7 @@ def check_single_analyze_target(ctx: WorkspaceContext, spec: BinarySpec) -> bool
 
     start_ghidra(ctx, redirect_stdout=True)
     all_passed = True
-    with open_ghidra_program_copy(
+    with open_ghidra_program_readonly(
         actx.gpr_path, actx.rep_dir, actx.binary_path.name, ctx.host_os
     ) as program:
         for rule in _ANALYZE_RULES:

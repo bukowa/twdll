@@ -603,6 +603,56 @@ def analyze_and_save_project(
     return tuple(pass_stats)
 
 
+def _link_or_copy_readonly_project(tmp_dir: Path, gpr_path: Path, rep_dir: Path) -> None:
+    """Expose `.gpr`/`.rep` in a dot-free temp dir via zero-copy symlinks (copy fallback)."""
+    dst_gpr = tmp_dir / gpr_path.name
+    dst_rep = tmp_dir / rep_dir.name
+    try:
+        dst_gpr.symlink_to(gpr_path.resolve())
+        dst_rep.symlink_to(rep_dir.resolve(), target_is_directory=True)
+    except OSError:
+        dst_gpr.unlink(missing_ok=True)
+        if dst_rep.is_symlink():
+            dst_rep.unlink()
+        shutil.copy2(gpr_path, dst_gpr)
+        shutil.copytree(rep_dir, dst_rep)
+
+
+@contextmanager
+def open_ghidra_program_readonly(
+    gpr_path: Path,
+    rep_dir: Path,
+    program_name: str,
+    host_os: HostOS,
+) -> Generator[Any]:
+    """Open a `.gpr`/`.rep` program read-only with zero-copy symlinks and no project `.lock`."""
+    default_project_data_cls = jclass("ghidra.framework.data.DefaultProjectData")
+    domain_file_cls = jclass("ghidra.framework.model.DomainFile")
+    project_locator_cls = jclass("ghidra.framework.model.ProjectLocator")
+    task_monitor_cls = jclass("ghidra.util.task.TaskMonitor")
+    java_object_cls = jclass("java.lang.Object")
+
+    with ghidra_temp_dir(host_os) as tmp_dir:
+        _link_or_copy_readonly_project(tmp_dir, gpr_path, rep_dir)
+        locator = project_locator_cls(str(tmp_dir), gpr_path.stem)
+        project_data = default_project_data_cls(locator, False, False)
+        try:
+            domain_file = project_data.getFile(f"/{program_name}")
+            if domain_file is None:
+                msg = f"Program '/{program_name}' not found in Ghidra project '{gpr_path}'."
+                raise FileNotFoundError(msg)
+            consumer = java_object_cls()
+            program = domain_file.getImmutableDomainObject(
+                consumer, domain_file_cls.DEFAULT_VERSION, task_monitor_cls.DUMMY
+            )
+            try:
+                yield program
+            finally:
+                program.release(consumer)
+        finally:
+            project_data.close()
+
+
 @contextmanager
 def open_ghidra_program_copy(
     gpr_path: Path,
