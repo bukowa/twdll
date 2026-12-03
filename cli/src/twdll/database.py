@@ -7,8 +7,8 @@ in twdll allowed to import `sqlite3`.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Generator, Iterable, Sequence
-from contextlib import closing, contextmanager
+from collections.abc import Iterable, Sequence
+from contextlib import closing
 from pathlib import Path
 from types import TracebackType
 from typing import Final, Self
@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS functions (
     calling_convention TEXT NOT NULL,
     is_thunk INTEGER NOT NULL CHECK (is_thunk IN (0, 1)),
     thunk_target_address INTEGER
-        REFERENCES functions (address) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES functions (address),
     is_noreturn INTEGER NOT NULL CHECK (is_noreturn IN (0, 1)),
     is_variadic INTEGER NOT NULL CHECK (is_variadic IN (0, 1)),
     is_default_name INTEGER NOT NULL CHECK (is_default_name IN (0, 1)),
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS functions (
 
 CREATE TABLE IF NOT EXISTS pseudocode (
     function_address INTEGER PRIMARY KEY
-        REFERENCES functions (address) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES functions (address),
     status TEXT NOT NULL CHECK (status IN ('ok', 'timeout', 'error', 'skipped')),
     c_code TEXT,
     error_message TEXT,
@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS xrefs (
         ref_type IN ('call', 'jump', 'data_read', 'data_write', 'data_offset', 'other')
     ),
     from_function_address INTEGER
-        REFERENCES functions (address) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES functions (address),
     PRIMARY KEY (from_address, to_address, ref_type)
 ) STRICT;
 """
@@ -150,10 +150,10 @@ CREATE TABLE IF NOT EXISTS dwarf_types (
     qualified_name TEXT NOT NULL,
     byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
     target_type_id INTEGER
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     array_count INTEGER CHECK (array_count IS NULL OR array_count >= 0),
     containing_type_id INTEGER
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     vtable_symbol TEXT,
     vtable_address INTEGER,
     is_declaration INTEGER NOT NULL DEFAULT 0 CHECK (is_declaration IN (0, 1)),
@@ -173,11 +173,11 @@ CREATE INDEX IF NOT EXISTS idx_dwarf_types_qualified_name
 CREATE TABLE IF NOT EXISTS dwarf_members (
     member_id INTEGER PRIMARY KEY,
     parent_type_id INTEGER NOT NULL
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
     name TEXT NOT NULL,
     member_type_id INTEGER NOT NULL
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
     byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
     bit_offset INTEGER,
@@ -194,9 +194,9 @@ CREATE INDEX IF NOT EXISTS idx_dwarf_members_parent
 CREATE TABLE IF NOT EXISTS dwarf_inheritance (
     inheritance_id INTEGER PRIMARY KEY,
     derived_type_id INTEGER NOT NULL
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     base_type_id INTEGER NOT NULL
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     byte_offset INTEGER,
     vbase_vtable_offset INTEGER,
     is_virtual INTEGER NOT NULL DEFAULT 0 CHECK (is_virtual IN (0, 1)),
@@ -210,12 +210,12 @@ CREATE INDEX IF NOT EXISTS idx_dwarf_inheritance_derived
 
 CREATE TABLE IF NOT EXISTS dwarf_vtable_entries (
     class_type_id INTEGER NOT NULL
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     slot_index INTEGER NOT NULL CHECK (slot_index >= 0),
     method_name TEXT NOT NULL,
     linkage_name TEXT,
     function_id INTEGER
-        REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_functions (function_id),
     target_address INTEGER,
     is_pure_virtual INTEGER NOT NULL DEFAULT 0 CHECK (is_pure_virtual IN (0, 1)),
     PRIMARY KEY (class_type_id, slot_index)
@@ -223,7 +223,7 @@ CREATE TABLE IF NOT EXISTS dwarf_vtable_entries (
 
 CREATE TABLE IF NOT EXISTS dwarf_secondary_vtables (
     class_type_id INTEGER NOT NULL
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     vtable_address INTEGER NOT NULL,
     offset_to_top INTEGER NOT NULL,
     slot_index INTEGER NOT NULL CHECK (slot_index >= 0),
@@ -233,7 +233,7 @@ CREATE TABLE IF NOT EXISTS dwarf_secondary_vtables (
 
 CREATE TABLE IF NOT EXISTS dwarf_enumerators (
     enum_type_id INTEGER NOT NULL
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
     name TEXT NOT NULL,
     value INTEGER NOT NULL,
@@ -243,15 +243,15 @@ CREATE TABLE IF NOT EXISTS dwarf_enumerators (
 CREATE TABLE IF NOT EXISTS dwarf_functions (
     function_id INTEGER PRIMARY KEY,
     unit_id INTEGER NOT NULL
-        REFERENCES dwarf_units (unit_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_units (unit_id),
     address INTEGER,
     byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
     linkage_name TEXT,
     qualified_name TEXT NOT NULL,
     containing_type_id INTEGER
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     return_type_id INTEGER
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     vtable_slot_index INTEGER CHECK (vtable_slot_index IS NULL OR vtable_slot_index >= 0),
     virtuality INTEGER NOT NULL DEFAULT 0 CHECK (virtuality IN (0, 1, 2)),
     is_inline INTEGER NOT NULL DEFAULT 0 CHECK (is_inline IN (0, 1)),
@@ -269,11 +269,11 @@ CREATE INDEX IF NOT EXISTS idx_dwarf_functions_linkage_name
 
 CREATE TABLE IF NOT EXISTS dwarf_parameters (
     function_id INTEGER NOT NULL
-        REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_functions (function_id),
     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
     name TEXT,
     type_id INTEGER NOT NULL
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     is_artificial INTEGER NOT NULL DEFAULT 0 CHECK (is_artificial IN (0, 1)),
     is_object_pointer INTEGER NOT NULL DEFAULT 0 CHECK (is_object_pointer IN (0, 1)),
     storage_kind TEXT NOT NULL CHECK (
@@ -288,10 +288,10 @@ CREATE TABLE IF NOT EXISTS dwarf_parameters (
 CREATE TABLE IF NOT EXISTS dwarf_variables (
     variable_id INTEGER PRIMARY KEY,
     function_id INTEGER NOT NULL
-        REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_functions (function_id),
     name TEXT NOT NULL,
     type_id INTEGER NOT NULL
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     range_index INTEGER NOT NULL DEFAULT 0 CHECK (range_index >= 0),
     start_address INTEGER NOT NULL,
     end_address INTEGER NOT NULL,
@@ -310,9 +310,9 @@ CREATE INDEX IF NOT EXISTS idx_dwarf_variables_function
 CREATE TABLE IF NOT EXISTS dwarf_inlines (
     inline_id INTEGER PRIMARY KEY,
     caller_function_id INTEGER NOT NULL
-        REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_functions (function_id),
     callee_function_id INTEGER
-        REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_functions (function_id),
     callee_name TEXT NOT NULL,
     start_address INTEGER NOT NULL,
     end_address INTEGER NOT NULL,
@@ -328,12 +328,12 @@ CREATE INDEX IF NOT EXISTS idx_dwarf_inlines_start_address
 CREATE TABLE IF NOT EXISTS dwarf_globals (
     global_id INTEGER PRIMARY KEY,
     unit_id INTEGER NOT NULL
-        REFERENCES dwarf_units (unit_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_units (unit_id),
     address INTEGER NOT NULL UNIQUE,
     linkage_name TEXT,
     qualified_name TEXT NOT NULL,
     type_id INTEGER NOT NULL
-        REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+        REFERENCES dwarf_types (type_id),
     byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
     is_static_member INTEGER NOT NULL DEFAULT 0 CHECK (is_static_member IN (0, 1))
 ) STRICT;
@@ -361,7 +361,6 @@ def init_extract_staging_db(staging_path: Path, *, include_dwarf: bool = False) 
         conn.execute("PRAGMA page_size = 8192")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(CORE_EXTRACT_DDL)
         if include_dwarf:
             conn.executescript(DWARF_EXTRACT_DDL)
@@ -374,14 +373,11 @@ class ExtractStagingWriter:
     def __init__(self, staging_path: Path) -> None:
         self._staging_path = staging_path
         self._conn: sqlite3.Connection | None = None
-        self._in_transaction = False
 
     def __enter__(self) -> Self:
         conn = sqlite3.connect(self._staging_path)
-        conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = NORMAL")
         self._conn = conn
-        self._in_transaction = False
         return self
 
     def __exit__(
@@ -393,7 +389,6 @@ class ExtractStagingWriter:
         if self._conn is not None:
             self._conn.close()
             self._conn = None
-            self._in_transaction = False
 
     def _require_conn(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -401,181 +396,144 @@ class ExtractStagingWriter:
             raise RuntimeError(msg)
         return self._conn
 
-    def _commit_if_autocommit(self, conn: sqlite3.Connection) -> None:
-        if not self._in_transaction:
-            conn.commit()
-
-    @contextmanager
-    def transaction(self) -> Generator[None]:
-        """Group coarse bulk inserts in one transaction, verifying FKs before commit.
-
-        Disables per-row FK tracking (`PRAGMA foreign_keys = OFF`) for the duration of
-        the outermost transaction to avoid SQLite's O(N^2) deferred-FK full-table scans
-        on unindexed self-referencing FKs (e.g. `functions.thunk_target_address`), then
-        enforces all foreign keys atomically via `PRAGMA foreign_key_check` before
-        `COMMIT` and restores `PRAGMA foreign_keys = ON` on exit. Safe because the DDL
-        defines no `ON DELETE`/`ON UPDATE` actions; intended for coarse bulk loads, not
-        per-row loops.
-        """
-        conn = self._require_conn()
-        if self._in_transaction:
-            yield
-            return
-        if conn.in_transaction:
-            msg = "ExtractStagingWriter.transaction() entered with an active SQLite transaction"
-            raise RuntimeError(msg)
-        conn.execute("PRAGMA foreign_keys = OFF")
-        self._in_transaction = True
-        try:
-            yield
-            sample = conn.execute("PRAGMA foreign_key_check").fetchmany(5)
-            if sample:
-                msg = f"FOREIGN KEY constraint failed: {sample!r}"
-                raise sqlite3.IntegrityError(msg)
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            self._in_transaction = False
-            conn.execute("PRAGMA foreign_keys = ON")
-
     def insert_sections_batch(self, rows: Sequence[SectionRow]) -> None:
         if not rows:
             return
         conn = self._require_conn()
-        conn.executemany(
-            "INSERT INTO sections "
-            "(name, start_address, end_address, byte_size, is_read, is_write, is_exec, "
-            "is_initialized) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    r.name,
-                    int(r.start_address),
-                    int(r.end_address),
-                    r.byte_size,
-                    int(r.is_read),
-                    int(r.is_write),
-                    int(r.is_exec),
-                    int(r.is_initialized),
-                )
-                for r in rows
-            ],
-        )
-        self._commit_if_autocommit(conn)
+        with conn:
+            conn.executemany(
+                "INSERT INTO sections "
+                "(name, start_address, end_address, byte_size, is_read, is_write, is_exec, "
+                "is_initialized) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        r.name,
+                        int(r.start_address),
+                        int(r.end_address),
+                        r.byte_size,
+                        int(r.is_read),
+                        int(r.is_write),
+                        int(r.is_exec),
+                        int(r.is_initialized),
+                    )
+                    for r in rows
+                ],
+            )
 
     def insert_functions_batch(self, rows: Sequence[FunctionRow]) -> None:
         if not rows:
             return
         conn = self._require_conn()
-        conn.executemany(
-            "INSERT OR REPLACE INTO functions "
-            "(address, end_address, byte_size, name, namespace, signature, calling_convention, "
-            "is_thunk, thunk_target_address, is_noreturn, is_variadic, is_default_name) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    int(r.address),
-                    int(r.end_address),
-                    r.byte_size,
-                    r.name,
-                    r.namespace,
-                    r.signature,
-                    r.calling_convention,
-                    int(r.is_thunk),
-                    int(r.thunk_target_address) if r.thunk_target_address is not None else None,
-                    int(r.is_noreturn),
-                    int(r.is_variadic),
-                    int(r.is_default_name),
-                )
-                for r in rows
-            ],
-        )
-        self._commit_if_autocommit(conn)
+        with conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO functions "
+                "(address, end_address, byte_size, name, namespace, signature, "
+                "calling_convention, is_thunk, thunk_target_address, is_noreturn, is_variadic, "
+                "is_default_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        int(r.address),
+                        int(r.end_address),
+                        r.byte_size,
+                        r.name,
+                        r.namespace,
+                        r.signature,
+                        r.calling_convention,
+                        int(r.is_thunk),
+                        int(r.thunk_target_address) if r.thunk_target_address is not None else None,
+                        int(r.is_noreturn),
+                        int(r.is_variadic),
+                        int(r.is_default_name),
+                    )
+                    for r in rows
+                ],
+            )
 
     def insert_pseudocode_batch(self, rows: Sequence[PseudocodeRow]) -> None:
         if not rows:
             return
         conn = self._require_conn()
-        conn.executemany(
-            "INSERT OR REPLACE INTO pseudocode "
-            "(function_address, status, c_code, error_message, line_count, decompile_ms) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    int(r.function_address),
-                    r.status.value,
-                    r.c_code,
-                    r.error_message,
-                    r.line_count,
-                    r.decompile_ms,
-                )
-                for r in rows
-            ],
-        )
-        self._commit_if_autocommit(conn)
+        with conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO pseudocode "
+                "(function_address, status, c_code, error_message, line_count, decompile_ms) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        int(r.function_address),
+                        r.status.value,
+                        r.c_code,
+                        r.error_message,
+                        r.line_count,
+                        r.decompile_ms,
+                    )
+                    for r in rows
+                ],
+            )
 
     def insert_symbols_batch(self, rows: Sequence[SymbolRow]) -> None:
         if not rows:
             return
         conn = self._require_conn()
-        conn.executemany(
-            "INSERT INTO symbols "
-            "(address, name, namespace, kind, is_primary, is_external, external_library) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    int(r.address) if r.address is not None else None,
-                    r.name,
-                    r.namespace,
-                    r.kind.value,
-                    int(r.is_primary),
-                    int(r.is_external),
-                    r.external_library,
-                )
-                for r in rows
-            ],
-        )
-        self._commit_if_autocommit(conn)
+        with conn:
+            conn.executemany(
+                "INSERT INTO symbols "
+                "(address, name, namespace, kind, is_primary, is_external, external_library) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        int(r.address) if r.address is not None else None,
+                        r.name,
+                        r.namespace,
+                        r.kind.value,
+                        int(r.is_primary),
+                        int(r.is_external),
+                        r.external_library,
+                    )
+                    for r in rows
+                ],
+            )
 
     def insert_strings_batch(self, rows: Sequence[StringRow]) -> None:
         if not rows:
             return
         conn = self._require_conn()
-        conn.executemany(
-            "INSERT OR REPLACE INTO strings "
-            "(address, value, encoding, byte_length, section_name) VALUES (?, ?, ?, ?, ?)",
-            [
-                (
-                    int(r.address),
-                    r.value,
-                    r.encoding.value,
-                    r.byte_length,
-                    r.section_name,
-                )
-                for r in rows
-            ],
-        )
-        self._commit_if_autocommit(conn)
+        with conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO strings "
+                "(address, value, encoding, byte_length, section_name) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        int(r.address),
+                        r.value,
+                        r.encoding.value,
+                        r.byte_length,
+                        r.section_name,
+                    )
+                    for r in rows
+                ],
+            )
 
     def insert_xrefs_batch(self, rows: Sequence[XrefRow]) -> None:
         if not rows:
             return
         conn = self._require_conn()
-        conn.executemany(
-            "INSERT OR IGNORE INTO xrefs "
-            "(from_address, to_address, ref_type, from_function_address) VALUES (?, ?, ?, ?)",
-            [
-                (
-                    int(r.from_address),
-                    int(r.to_address),
-                    r.ref_type.value,
-                    int(r.from_function_address) if r.from_function_address is not None else None,
-                )
-                for r in rows
-            ],
-        )
-        self._commit_if_autocommit(conn)
+        with conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO xrefs "
+                "(from_address, to_address, ref_type, from_function_address) VALUES (?, ?, ?, ?)",
+                [
+                    (
+                        int(r.from_address),
+                        int(r.to_address),
+                        r.ref_type.value,
+                        int(r.from_function_address)
+                        if r.from_function_address is not None
+                        else None,
+                    )
+                    for r in rows
+                ],
+            )
 
     def load_function_addresses(self) -> tuple[Address, ...]:
         conn = self._require_conn()
@@ -627,7 +585,6 @@ def finalize_extract_staging_db(
         meta_rows.append(("dwarf_injection_report", meta.dwarf_injection_report))
 
     with closing(sqlite3.connect(staging_path)) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
         conn.executemany(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             meta_rows,

@@ -167,3 +167,14 @@ def test_has_dwarf_flag_and_analyze_meta_validation(tmp_path: Path) -> None:
     payload = to_dict(res)
     assert payload["binary"] == "attila_linux_64"
     assert payload["pseudocode_skipped"] == 0
+
+
+def test_ghidra_registries_cover_all_binaries() -> None:
+    """Per-binary profile and pass registries must cover every `BinaryName`."""
+    from twdll._ghidra import ANALYZE_PASSES, ANALYZER_PROFILES, ENRICH_PASSES, EXTRACT_PASSES
+
+    expected = set(BinaryName)
+    assert set(ANALYZER_PROFILES) == expected
+    assert set(ANALYZE_PASSES) == expected
+    assert set(ENRICH_PASSES) == expected
+    assert set(EXTRACT_PASSES) == expected

@@ -763,10 +763,10 @@ mod tests {
             qualified_name TEXT NOT NULL,
             byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
             target_type_id INTEGER
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             array_count INTEGER CHECK (array_count IS NULL OR array_count >= 0),
             containing_type_id INTEGER
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             vtable_symbol TEXT,
             vtable_address INTEGER,
             is_declaration INTEGER NOT NULL DEFAULT 0 CHECK (is_declaration IN (0, 1)),
@@ -783,11 +783,11 @@ mod tests {
         CREATE TABLE dwarf_members (
             member_id INTEGER PRIMARY KEY,
             parent_type_id INTEGER NOT NULL
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
             name TEXT NOT NULL,
             member_type_id INTEGER NOT NULL
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             byte_offset INTEGER NOT NULL CHECK (byte_offset >= 0),
             byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
             bit_offset INTEGER,
@@ -801,9 +801,9 @@ mod tests {
         CREATE TABLE dwarf_inheritance (
             inheritance_id INTEGER PRIMARY KEY,
             derived_type_id INTEGER NOT NULL
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             base_type_id INTEGER NOT NULL
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             byte_offset INTEGER,
             vbase_vtable_offset INTEGER,
             is_virtual INTEGER NOT NULL DEFAULT 0 CHECK (is_virtual IN (0, 1)),
@@ -814,19 +814,19 @@ mod tests {
         ) STRICT;
         CREATE TABLE dwarf_vtable_entries (
             class_type_id INTEGER NOT NULL
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             slot_index INTEGER NOT NULL CHECK (slot_index >= 0),
             method_name TEXT NOT NULL,
             linkage_name TEXT,
             function_id INTEGER
-                REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_functions (function_id),
             target_address INTEGER,
             is_pure_virtual INTEGER NOT NULL DEFAULT 0 CHECK (is_pure_virtual IN (0, 1)),
             PRIMARY KEY (class_type_id, slot_index)
         ) STRICT;
         CREATE TABLE dwarf_secondary_vtables (
             class_type_id INTEGER NOT NULL
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             vtable_address INTEGER NOT NULL,
             offset_to_top INTEGER NOT NULL,
             slot_index INTEGER NOT NULL CHECK (slot_index >= 0),
@@ -835,7 +835,7 @@ mod tests {
         ) STRICT;
         CREATE TABLE dwarf_enumerators (
             enum_type_id INTEGER NOT NULL
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
             name TEXT NOT NULL,
             value INTEGER NOT NULL,
@@ -844,15 +844,15 @@ mod tests {
         CREATE TABLE dwarf_functions (
             function_id INTEGER PRIMARY KEY,
             unit_id INTEGER NOT NULL
-                REFERENCES dwarf_units (unit_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_units (unit_id),
             address INTEGER,
             byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
             linkage_name TEXT,
             qualified_name TEXT NOT NULL,
             containing_type_id INTEGER
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             return_type_id INTEGER
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             vtable_slot_index INTEGER CHECK (vtable_slot_index IS NULL OR vtable_slot_index >= 0),
             virtuality INTEGER NOT NULL DEFAULT 0 CHECK (virtuality IN (0, 1, 2)),
             is_inline INTEGER NOT NULL DEFAULT 0 CHECK (is_inline IN (0, 1)),
@@ -865,11 +865,11 @@ mod tests {
         ) STRICT;
         CREATE TABLE dwarf_parameters (
             function_id INTEGER NOT NULL
-                REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_functions (function_id),
             ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
             name TEXT,
             type_id INTEGER NOT NULL
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             is_artificial INTEGER NOT NULL DEFAULT 0 CHECK (is_artificial IN (0, 1)),
             is_object_pointer INTEGER NOT NULL DEFAULT 0 CHECK (is_object_pointer IN (0, 1)),
             storage_kind TEXT NOT NULL CHECK (
@@ -883,10 +883,10 @@ mod tests {
         CREATE TABLE dwarf_variables (
             variable_id INTEGER PRIMARY KEY,
             function_id INTEGER NOT NULL
-                REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_functions (function_id),
             name TEXT NOT NULL,
             type_id INTEGER NOT NULL
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             range_index INTEGER NOT NULL DEFAULT 0 CHECK (range_index >= 0),
             start_address INTEGER NOT NULL,
             end_address INTEGER NOT NULL,
@@ -902,9 +902,9 @@ mod tests {
         CREATE TABLE dwarf_inlines (
             inline_id INTEGER PRIMARY KEY,
             caller_function_id INTEGER NOT NULL
-                REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_functions (function_id),
             callee_function_id INTEGER
-                REFERENCES dwarf_functions (function_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_functions (function_id),
             callee_name TEXT NOT NULL,
             start_address INTEGER NOT NULL,
             end_address INTEGER NOT NULL,
@@ -915,12 +915,12 @@ mod tests {
         CREATE TABLE dwarf_globals (
             global_id INTEGER PRIMARY KEY,
             unit_id INTEGER NOT NULL
-                REFERENCES dwarf_units (unit_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_units (unit_id),
             address INTEGER NOT NULL UNIQUE,
             linkage_name TEXT,
             qualified_name TEXT NOT NULL,
             type_id INTEGER NOT NULL
-                REFERENCES dwarf_types (type_id) DEFERRABLE INITIALLY DEFERRED,
+                REFERENCES dwarf_types (type_id),
             byte_size INTEGER CHECK (byte_size IS NULL OR byte_size >= 0),
             is_static_member INTEGER NOT NULL DEFAULT 0 CHECK (is_static_member IN (0, 1))
         ) STRICT;

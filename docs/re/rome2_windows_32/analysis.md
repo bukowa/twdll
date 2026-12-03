@@ -2,7 +2,7 @@
 
 - **Binary:** `rome2_windows_32.dll` (`28,708,352` B, `ImageBase = 0x10000000`)
 - **SHA256:** `07cb2215b80591224a5f8889963344d560492f09c4d22696c988b957ca49b2b7` (`2026-04-02 UTC`)
-- **Verification:** `pefile` (`./tools/check binaries --report`), Ghidra `x86win.cspec`, and prior empirical Rome II census (`aeterna-roma`, flagged under §4–§5 for re-verification on the `2026-04-02` build).
+- **Verification:** `pefile` (`./tools/check binaries --report`) and Ghidra `x86win.cspec`.
 
 ---
 
@@ -38,21 +38,6 @@
 
 ---
 
-## 4. Empirical Rome II Census (Prior Build Reference)
+## 4. To Settle
 
-Measured in `aeterna-roma` against a prior Rome II `empire.retail.dll` (`28` MiB, `ImageBase = 0x10000000`, `.msvcjmc` present):
-
-- **Default Ghidra Function Gap (`63,326 -> 81,280`, `+17,954` functions, `~22%`, `0` overlaps):**
-  - Default Ghidra left `18,643` undefined instruction runs (`~2.1` MiB of `.text`, up to `49,538` B per function) outside any function because stripped x86 PE32 has no `.symtab`/`.pdata` and virtual methods lack direct `E8 CALL` xrefs.
-  - Recovery breakdown: Wave 1 (`1,993`: `1,973` env-var registrars + `20` `app_init`), Wave 2 (`14,524` `.rdata`/`.data -> .text` `.reloc` targets, `13,335` preceded by `0xCC`), Wave 3 (`1,384` `5B` `JMP rel32` thunks), Wave 4 (`34` flow-decoded MSVC prologues); absorbed `1,393` bogus jump-table `data_symbols` (`4,143 -> 2,750`).
-- **Vtables vs. RTTI:** `9,639` real vtables (`123,569` slots, `3,698` families, max `265` slots: `8,934` `*obj = &PTR` stores, `466` `pe_data_vtable`, `138` `pe_reloc_table`, plus `2,892` x86 MI `this`-adjustor thunks and `201` ICF/purecall stubs) vs. `15` RTTI `CompleteObjectLocator`s.
-- **Calling Conventions (`81,280` functions):** `__thiscall` `50.47%`, custom/leaf `29.40%`, `__fastcall` `19.34%`, `__cdecl` `0.73%`, `__stdcall` `0.06%`.
-- **Function Exits:** `ret` (`C3`/`C2 imm16`) `92.13%`, `tail_jmp_rel32` `7.07%`, `tail_jmp_indirect` `0.46%`, `tail_jmp_iat` `0.26%`, `noreturn` `36`, `trap_int3` `3`.
-- **Indirect Calls (`59,079` sites):** Function recovery reduced orphaned indirect calls `5,898 -> 608` (`45,252` polymorphic virtual, `8,907` monomorphic internal, `4,147` IAT import, `476` callback).
-- **Decompiler Warnings:** `97.4%` (`1,081 / 1,110`) of `jumptable_failure` warnings were benign indirect tail jumps (`691` vtable `JMP [reg+off]`, `227` IAT `JMP [abs]`, `163` `JMP reg`); only `29` warnings in `16` functions were unrecovered `.reloc` switch tables (`JMP [reg*4+table]`). `6` `readonly_write` warnings were Ghidra SSA quirks on 16B `.rdata` SSE loads (`MOVAPS`/`PAND`).
-
----
-
-## 5. To Settle
-
-- **ASSUMPTION / To settle:** Re-measure default Ghidra function gap, recovered vtable count, calling-convention distribution, exit distribution, and decompiler warning breakdown directly on the staged `2026-04-02` `rome2_windows_32.dll` (`SHA256: 07cb2215b80591224a5f8889963344d560492f09c4d22696c988b957ca49b2b7`) via `./tools/check analyze --report rome2_windows_32` and `./tools/check extract`.
+- **ASSUMPTION / To settle:** Measure default Ghidra function gap, recovered vtable count, calling-convention distribution, exit distribution, and decompiler warning breakdown directly on the staged `2026-04-02` `rome2_windows_32.dll` (`SHA256: 07cb2215b80591224a5f8889963344d560492f09c4d22696c988b957ca49b2b7`) via `./tools/check analyze --report rome2_windows_32` and `./tools/check extract`.

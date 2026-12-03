@@ -14,7 +14,7 @@ disable-model-invocation: true
 1. **Generate and read the deterministic report first:**
    - Run `./tools/check analyze --report <binary>` (or without `<binary>` for all analyzed targets).
    - This writes a gitignored snapshot to `.twdll/analyze/<binary>.report.json` alongside `.meta.json`.
-   - Read the saved `.report.json`, `docs/re/binaries.md`, `docs/re/<binary>/analysis.md`, and `docs/plans/pipeline.md` so settled facts are not re-investigated.
+   - Read the saved `.report.json`, `docs/re/binaries.md`, `docs/re/<binary>/analysis.md`, and `PLAN.md` so settled facts are not re-investigated.
 
 2. **Isolate ONE falsifiable hypothesis or check claim:**
    - Pick a single anomaly from `.report.json` (e.g., `exec_mismatches`, `ram_outside_physical_exec`, `error_samples_in_physical_exec`, `undefined_non_pad_bytes`), an `ASSUMPTION / To settle` item, or an existing rule in `tools/check_analyze.py`.

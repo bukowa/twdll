@@ -48,6 +48,11 @@ def run_python() -> None:
     )
     _run([py, "-m", "pytest", "tests"], cwd=CLI_DIR)
 
+    import check_docs
+
+    if check_docs.run_check_docs(REPO_ROOT, ()) != 0:
+        raise SystemExit(1)
+
 
 def run_rust() -> None:
     rust_dir, env = _rust_env()
@@ -85,6 +90,10 @@ def main(argv: list[str]) -> int:
         run_python()
         run_rust()
         return 0
+    if target == "docs":
+        import check_docs
+
+        return check_docs.run_check_docs(REPO_ROOT, rest)
     if target == "binaries":
         import check_binaries
 
@@ -99,7 +108,8 @@ def main(argv: list[str]) -> int:
         return check_extract.run_check_extract(REPO_ROOT, rest)
 
     print(
-        f"Usage: {argv[0]} [all|py|rust|binaries [--report] [binary...]|analyze [--report] [binary...]|extract [binary_or_db...]]",
+        f"Usage: {argv[0]} [all|py|rust|docs|binaries [--report] [binary...]|"
+        "analyze [--report] [binary...]|extract [binary_or_db...]]",
         file=sys.stderr,
     )
     return 2

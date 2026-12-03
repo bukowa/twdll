@@ -38,6 +38,7 @@ _TOOLS_DIR = _REPO_ROOT / "tools"
 _CheckExtractFn = Callable[[WorkspaceContext, Path, BinarySpec | None], bool]
 _RunCheckBinariesFn = Callable[[Path, Sequence[str]], int]
 _RunCheckAnalyzeFn = Callable[[Path, Sequence[str]], int]
+_RunCheckDocsFn = Callable[[Path, Sequence[str]], int]
 
 
 def _load_tool_module(module_name: str) -> ModuleType:
@@ -245,3 +246,68 @@ def test_check_analyze_interval_helpers_preserve_byte_conservation() -> None:
         + check_analyze._interval_bytes(check_analyze._intersect_intervals([(0, 100)], merged))
         == 100
     )
+
+
+def _seed_valid_docs_layout(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+    (tmp_path / "PLAN.md").write_text(
+        "# Plan\n\n- [ ] **[A1]** Open task\n\nSee [derive](docs/plans/derive.md).\n",
+        encoding="utf-8",
+    )
+    plans_dir = tmp_path / "docs" / "plans"
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    (plans_dir / "derive.md").write_text(
+        "# Derive\n\n- **Status:** Shelved\n- [ ] Open item\n",
+        encoding="utf-8",
+    )
+    for binary in BinaryName:
+        analysis_path = tmp_path / "docs" / "re" / binary.value / "analysis.md"
+        analysis_path.parent.mkdir(parents=True, exist_ok=True)
+        analysis_path.write_text(f"# {binary.value}\n", encoding="utf-8")
+    rules_dir = tmp_path / ".agents" / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    (rules_dir / "bukdevice.md").write_text(
+        "```powershell\ntry { [void](Add-Type -MemberDefinition $s) } catch {}\n```\n",
+        encoding="utf-8",
+    )
+
+
+def test_check_docs_passes_valid_repo_layout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_docs = _load_tool_module("check_docs")
+    run_fn = cast("_RunCheckDocsFn", check_docs.run_check_docs)
+    _seed_valid_docs_layout(tmp_path)
+
+    rc = run_fn(tmp_path, ())
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    assert "[PASS] no_completed_plan_items" in out
+    assert "[PASS] link_and_plan_integrity" in out
+    assert "[PASS] re_binary_coverage" in out
+
+
+def test_check_docs_rejects_completed_checkbox_orphan_plan_and_broken_link(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_docs = _load_tool_module("check_docs")
+    run_fn = cast("_RunCheckDocsFn", check_docs.run_check_docs)
+    _seed_valid_docs_layout(tmp_path)
+
+    (tmp_path / "PLAN.md").write_text(
+        "# Plan\n\n- [x] **[A0]** Done item\n\nSee [derive](docs/plans/derive.md) "
+        "and [missing](nope.md).\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "plans" / "orphan.md").write_text("# Orphan\n", encoding="utf-8")
+
+    rc = run_fn(tmp_path, ())
+    out = capsys.readouterr().out
+
+    assert rc == 1
+    assert "[FAIL] no_completed_plan_items" in out
+    assert "[FAIL] link_and_plan_integrity" in out
+    assert "orphan.md" in out
+    assert "nope.md" in out
+    assert "[PASS] re_binary_coverage" in out
