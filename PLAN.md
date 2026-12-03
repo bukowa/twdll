@@ -18,7 +18,7 @@
 - [ ] **[B3]** Implement address-free PE32 function and `.reloc` `switch` jump-table recovery pass(es) in `_ghidra/analyze_passes/` passing `./tools/check analyze` across all 3 PE32 targets.
 - [ ] **[B4]** Implement single-binary PE32 physical extractors (`.reloc` vtables, `C2 imm16` `callee_pop_bytes`, function exit kinds) paired with `@extract_rule` gates.
 - [ ] **[B5]** Run full 3-game PE32 `analyze` + `extract` + `./tools/check` (`0` violations) and record `SHA256`-backed censuses in `docs/re/<binary>/analysis.md`.
-- [ ] **[C1]** Ship read-only `twdll sql` (CLI + MCP) attaching completed `.twdll/extract/<binary>.sqlite` files via `?mode=ro` with `PRAGMA query_only = ON`, `set_authorizer` SELECT-only allowlist, timeout, and row cap.
+- [ ] **[C1]** Ship read-only `twdll sql` (CLI) attaching completed `.twdll/extract/<binary>.sqlite` files via `?mode=ro` with `PRAGMA query_only = ON`, `set_authorizer` SELECT-only allowlist, timeout, and row cap.
 
 ## 3. Shelved Post-Extract Plans (`docs/plans/`)
 

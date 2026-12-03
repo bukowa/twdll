@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated
 
 import typer
 from rich.console import Console
@@ -787,20 +787,6 @@ def clean_command(
 
     for removed in result.removed_directories:
         _console.print(f"[green]Removed:[/] {removed}")
-
-
-@app.command("mcp")
-def mcp_command(cli_ctx: typer.Context) -> None:
-    """Run the twdll Model Context Protocol (MCP) server over stdio."""
-    from twdll.mcp import serve_mcp
-
-    raw_overrides = cli_ctx.meta.get("twdll_cli_overrides", ())
-    cli_overrides = (
-        tuple(str(item) for item in cast("tuple[object, ...]", raw_overrides))
-        if isinstance(raw_overrides, tuple)
-        else ()
-    )
-    serve_mcp(ctx=_get_context(cli_ctx), cli_overrides=cli_overrides)
 
 
 def main() -> None:

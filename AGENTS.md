@@ -45,6 +45,6 @@ starting new features or architectural changes.
   and wait for explicit approval. Never edit/delete live `.twdll/`, `twdll.toml`, add dependencies,
   or run `clean` / git commit / tag / push without explicit approval.
 - **Simplicity & cross-platform:** Never add `schema_version` or migration shims. Keep
-  `WorkspaceContext` (`domain.py`) as the single source of workspace paths/enums, keep `cli.py` and
-  `mcp.py` wrapping the same typed step functions, use no hardcoded machine paths or `shell=True`,
+  `WorkspaceContext` (`domain.py`) as the single source of workspace paths/enums, keep `cli.py`
+  wrapping the typed step functions, use no hardcoded machine paths or `shell=True`,
   keep English in all repo files/code/comments/CLI output, and run `./tools/check` before finishing.
