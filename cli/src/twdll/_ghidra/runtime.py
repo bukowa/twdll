@@ -148,20 +148,44 @@ class _WindowsMemoryStatusEx(ctypes.Structure):
     )
 
 
-def _detect_linux_ram_bytes(meminfo_path: Path) -> int | None:
+def _detect_linux_ram_bytes(meminfo_path: Path, *, available: bool = False) -> int | None:
     try:
         text = meminfo_path.read_text(encoding="utf-8")
     except OSError:
         return None
+    if not available:
+        for line in text.splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) * 1024
+        return None
+
+    mem_free = 0
+    buffers = 0
+    cached = 0
     for line in text.splitlines():
-        if line.startswith("MemTotal:"):
+        if line.startswith("MemAvailable:"):
             parts = line.split()
             if len(parts) >= 2 and parts[1].isdigit():
                 return int(parts[1]) * 1024
-    return None
+        elif line.startswith("MemFree:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                mem_free = int(parts[1]) * 1024
+        elif line.startswith("Buffers:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                buffers = int(parts[1]) * 1024
+        elif line.startswith("Cached:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                cached = int(parts[1]) * 1024
+    fallback = mem_free + buffers + cached
+    return fallback if fallback > 0 else None
 
 
-def _detect_windows_ram_bytes() -> int | None:
+def _detect_windows_ram_bytes(*, available: bool = False) -> int | None:
     windll = getattr(ctypes, "windll", None)
     if windll is None:
         return None
@@ -169,41 +193,76 @@ def _detect_windows_ram_bytes() -> int | None:
     status.dwLength = ctypes.sizeof(_WindowsMemoryStatusEx)
     if not windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
         return None
-    return int(status.ullTotalPhys)
+    return int(status.ullAvailPhys if available else status.ullTotalPhys)
 
 
 def detect_host_ram_bytes(
     host_os: HostOS,
     *,
+    available: bool = False,
     meminfo_path: Path | None = None,
 ) -> int | None:
-    """Detect total physical host RAM in bytes using stdlib only (None if unavailable)."""
+    """Detect host RAM in bytes (total or available) using stdlib only (None if unavailable)."""
     match host_os:
         case HostOS.LINUX:
-            return _detect_linux_ram_bytes(meminfo_path or Path("/proc/meminfo"))
+            return _detect_linux_ram_bytes(
+                meminfo_path or Path("/proc/meminfo"), available=available
+            )
         case HostOS.WINDOWS:
-            return _detect_windows_ram_bytes()
+            return _detect_windows_ram_bytes(available=available)
 
 
-def recommended_jvm_heap_gb(ram_bytes: int | None) -> int:
-    """Return conservative JVM `-Xmx` heap size in GiB based on total host RAM."""
-    if ram_bytes is None or ram_bytes <= _LOW_RAM_THRESHOLD_BYTES:
-        return 4
-    return 8
+def detect_available_ram_bytes(
+    host_os: HostOS,
+    *,
+    meminfo_path: Path | None = None,
+) -> int | None:
+    """Detect available physical host RAM in bytes via stdlib (None if unavailable)."""
+    return detect_host_ram_bytes(host_os, available=True, meminfo_path=meminfo_path)
+
+
+def recommended_jvm_heap_gb(avail_ram_bytes: int | None) -> int:
+    """Return bounded JVM `-Xmx` heap size in GiB based on available host RAM."""
+    env_override = os.environ.get("TWDLL_JVM_HEAP_GB")
+    if env_override:
+        try:
+            val = int(env_override)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    if avail_ram_bytes is None:
+        return 8
+    avail_gb = avail_ram_bytes // _GIB
+    # Retain 3 GiB headroom for OS, JVM Metaspace, and native decompiler processes.
+    # Empirical bounds: 4 GiB minimum safe for ELF64 Attila; 16 GiB peak throughput plateau.
+    return max(4, min(avail_gb - 3, 16))
 
 
 def recommended_worker_count(
     host_os: HostOS,
     cpu_count: int | None,
-    ram_bytes: int | None,
+    avail_ram_bytes: int | None,
 ) -> int:
-    """Return bounded decompiler worker count safe for host RAM and CPU cores."""
+    """Return bounded decompiler worker count safe for available RAM and CPU cores."""
+    env_override = os.environ.get("TWDLL_DECOMPILE_WORKERS")
+    if env_override:
+        try:
+            val = int(env_override)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
     _ = host_os
-    if ram_bytes is None or ram_bytes <= _LOW_RAM_THRESHOLD_BYTES:
-        return 1
-    ram_budget_workers = max(1, (ram_bytes - 12 * _GIB) // (3 * _GIB))
     cpu_workers = max(1, (cpu_count or 2) // 2)
-    return min(ram_budget_workers, cpu_workers, MAX_DECOMPILE_WORKERS)
+    if avail_ram_bytes is None:
+        return min(cpu_workers, MAX_DECOMPILE_WORKERS)
+    avail_gb = avail_ram_bytes // _GIB
+    heap_gb = recommended_jvm_heap_gb(avail_ram_bytes)
+    ram_headroom_gb = max(0, avail_gb - heap_gb)
+    # Allocate 512 MiB safe headroom per native decompiler process (2 workers per free GiB).
+    ram_workers = max(1, ram_headroom_gb * 2)
+    return min(ram_workers, cpu_workers, MAX_DECOMPILE_WORKERS)
 
 
 def redirect_java_stdout_to_stderr() -> None:
@@ -472,7 +531,7 @@ def start_ghidra(ctx: WorkspaceContext, *, redirect_stdout: bool = False) -> Pat
     started_fn = getattr(pyg, "started", None)
     already_started = bool(started_fn()) if callable(started_fn) else False
     if not already_started:
-        heap_gb = recommended_jvm_heap_gb(detect_host_ram_bytes(ctx.host_os))
+        heap_gb = recommended_jvm_heap_gb(detect_available_ram_bytes(ctx.host_os))
         launcher_cls = getattr(pyg, "HeadlessPyGhidraLauncher", None)
         if launcher_cls is not None:
             launcher = launcher_cls(install_dir=ghidra_dir)
