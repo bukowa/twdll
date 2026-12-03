@@ -266,7 +266,7 @@ def _seed_valid_docs_layout(tmp_path: Path) -> None:
         analysis_path.write_text(f"# {binary.value}\n", encoding="utf-8")
     rules_dir = tmp_path / ".agents" / "rules"
     rules_dir.mkdir(parents=True, exist_ok=True)
-    (rules_dir / "bukdevice.md").write_text(
+    (rules_dir / "remote.md").write_text(
         "```powershell\ntry { [void](Add-Type -MemberDefinition $s) } catch {}\n```\n",
         encoding="utf-8",
     )

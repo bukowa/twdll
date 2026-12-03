@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import subprocess
 import sys
@@ -137,6 +138,8 @@ def test_mcp_analyze_runs_worker_subprocess_with_cwd_and_explicit_overrides(
             captured["kwargs"] = kwargs
             self.pid = 12345
             self.returncode = 0
+            self.stdout = None
+            self.stderr = None
 
         def communicate(self, timeout: float | None = None) -> tuple[str, str]:
             captured["timeout"] = timeout
@@ -156,6 +159,8 @@ def test_mcp_analyze_runs_worker_subprocess_with_cwd_and_explicit_overrides(
         "twdll.cli",
         "--ghidra-dir",
         "/opt/ghidra",
+        "--progress",
+        "json",
         "analyze",
         BinaryName.ATTILA_LINUX_64.value,
         "--json",
@@ -194,6 +199,8 @@ def test_mcp_extract_runs_worker_subprocess_with_force_and_7200s_timeout(
             captured["kwargs"] = kwargs
             self.pid = 23456
             self.returncode = 0
+            self.stdout = None
+            self.stderr = None
 
         def communicate(self, timeout: float | None = None) -> tuple[str, str]:
             captured["timeout"] = timeout
@@ -213,6 +220,8 @@ def test_mcp_extract_runs_worker_subprocess_with_force_and_7200s_timeout(
         sys.executable,
         "-m",
         "twdll.cli",
+        "--progress",
+        "json",
         "extract",
         BinaryName.ATTILA_LINUX_64.value,
         "--force",
@@ -228,6 +237,8 @@ def test_mcp_analyze_surfaces_non_json_stderr_and_timeout_errors(
         def __init__(self, _cmd: list[str], **_kwargs: Any) -> None:
             self.pid = 12345
             self.returncode = 1
+            self.stdout = None
+            self.stderr = None
 
         def communicate(self, timeout: float | None = None) -> tuple[str, str]:
             return "", "fatal: boom"
@@ -246,6 +257,8 @@ def test_mcp_analyze_surfaces_non_json_stderr_and_timeout_errors(
             self.pid = 99999
             self.returncode = -15
             self._calls = 0
+            self.stdout = None
+            self.stderr = None
 
         def communicate(self, timeout: float | None = None) -> tuple[str, str]:
             self._calls += 1
@@ -263,3 +276,74 @@ def test_mcp_analyze_surfaces_non_json_stderr_and_timeout_errors(
         _call_tool(server, "twdll_analyze", {})
     assert "timed out" in str(timeout_exc.value.__cause__)
     assert killed == [99999]
+
+
+def test_mcp_streams_stderr_progress_and_excludes_context_from_schema(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server = build_mcp_server(WorkspaceContext.from_root(tmp_path))
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+    analyze_props = tools["twdll_analyze"].input_schema.get("properties", {})
+    assert "mcp_ctx" not in analyze_props
+    assert "Attila" not in (tools["twdll_analyze"].description or "")
+    assert "attila_linux_64" in (tools["twdll_analyze"].description or "")
+
+    reported: list[tuple[float, float | None, str]] = []
+
+    class _FakeContext:
+        async def report_progress(
+            self,
+            progress: float,
+            total: float | None = None,
+            message: str | None = None,
+        ) -> None:
+            reported.append((progress, total, message or ""))
+
+    progress_ndjson = "\n".join(
+        [
+            json.dumps(
+                {
+                    "kind": "step",
+                    "task_key": "analyze",
+                    "label": "attila_linux_64: Importing",
+                    "completed": 1,
+                    "total": 4,
+                }
+            ),
+            "ordinary non-json stderr diagnostic",
+            json.dumps(
+                {
+                    "kind": "step",
+                    "task_key": "analyze",
+                    "label": "attila_linux_64: Done",
+                    "completed": 4,
+                    "total": 4,
+                }
+            ),
+        ]
+    )
+
+    class _StreamingPopen:
+        def __init__(self, _cmd: list[str], **_kwargs: Any) -> None:
+            self.pid = 777
+            self.returncode = 0
+            self.stdout = io.StringIO(json.dumps({"targets": []}))
+            self.stderr = io.StringIO(progress_ndjson + "\n")
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self.returncode
+
+    monkeypatch.setattr(mcp_mod.subprocess, "Popen", _StreamingPopen)
+    payload = asyncio.run(
+        mcp_mod._run_worker_json(  # pyright: ignore[reportPrivateUsage]
+            WorkspaceContext.from_root(tmp_path),
+            ["twdll"],
+            mcp_ctx=cast(Any, _FakeContext()),
+        )
+    )
+    assert payload == {"targets": []}
+    assert reported == [
+        (1.0, 4.0, "attila_linux_64: Importing"),
+        (4.0, 4.0, "attila_linux_64: Done"),
+    ]

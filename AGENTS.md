@@ -18,7 +18,7 @@ starting new features or architectural changes.
 | Staged binary `SHA256`, headers, sections, exports, imports, `.reloc`, RTTI | [docs/re/binaries.md](docs/re/binaries.md) |
 | Per-binary analysis, compiler, ABI, DWARF, and Ghidra facts | `docs/re/<binary>/analysis.md` |
 | Per-binary subsystem RE fact sheets | `docs/re/<binary>/<topic>.md` (`attila_linux_64` first) |
-| Remote Windows host (`bukdevice`) | [.agents/rules/bukdevice.md](.agents/rules/bukdevice.md) |
+| Remote compute host (optional SSH offload) | [.agents/rules/remote.md](.agents/rules/remote.md) |
 
 ## Working Rules
 

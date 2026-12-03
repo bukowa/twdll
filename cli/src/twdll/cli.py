@@ -10,9 +10,11 @@ import json
 import queue
 import sys
 import threading
+import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
+from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -73,6 +75,16 @@ app = typer.Typer(
 )
 
 
+class ProgressMode(StrEnum):
+    """Progress reporting strategy for stderr output."""
+
+    AUTO = "auto"
+    RICH = "rich"
+    PLAIN = "plain"
+    JSON = "json"
+    NONE = "none"
+
+
 def _resolve_root() -> Path:
     return Path.cwd().resolve()
 
@@ -94,6 +106,13 @@ def main_callback(
         Path | None,
         typer.Option("--java-home", help="Override JDK installation directory (JAVA_HOME)."),
     ] = None,
+    progress: Annotated[
+        ProgressMode,
+        typer.Option(
+            "--progress",
+            help="Progress output mode on stderr (auto: rich on TTY, plain lines otherwise).",
+        ),
+    ] = ProgressMode.AUTO,
 ) -> None:
     """Build WorkspaceContext from twdll.toml and root CLI overrides."""
     ctx = WorkspaceContext.from_root(_resolve_root())
@@ -110,6 +129,7 @@ def main_callback(
     if java_home is not None:
         overrides.extend(["--java-home", str(java_home)])
     cli_ctx.meta["twdll_cli_overrides"] = tuple(overrides)
+    cli_ctx.meta["twdll_progress_mode"] = progress
 
 
 def _format_count(value: int) -> str:
@@ -132,10 +152,96 @@ def _format_progress_units(event: ProgressEvent) -> str:
     return ""
 
 
+def _resolve_progress_mode(cli_ctx: typer.Context, *, json_output: bool) -> ProgressMode:
+    configured = cli_ctx.meta.get("twdll_progress_mode", ProgressMode.AUTO)
+    mode = configured if isinstance(configured, ProgressMode) else ProgressMode.AUTO
+    if mode is not ProgressMode.AUTO:
+        return mode
+    if json_output:
+        return ProgressMode.NONE
+    return ProgressMode.RICH if sys.stderr.isatty() else ProgressMode.PLAIN
+
+
+def _format_elapsed(seconds: float) -> str:
+    whole = max(0, int(seconds))
+    hours, rem = divmod(whole, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _format_plain_progress(event: ProgressEvent, elapsed_seconds: float) -> str:
+    elapsed = _format_elapsed(elapsed_seconds)
+    units = _format_progress_units(event)
+    if event.total is not None and event.total > 0:
+        pct = min(100.0, (event.completed / event.total) * 100.0)
+        detail = f"{pct:5.1f}%, {units}" if units else f"{pct:5.1f}%"
+        return f"[{elapsed}] {event.label} ({detail})"
+    if units:
+        return f"[{elapsed}] {event.label} ({units})"
+    return f"[{elapsed}] {event.label}"
+
+
+def _should_emit_throttled(
+    state: dict[str, tuple[float, str, int, int | None]],
+    event: ProgressEvent,
+    now: float,
+    interval_seconds: float,
+) -> bool:
+    prev = state.get(event.task_key)
+    if prev is None:
+        state[event.task_key] = (now, event.label, event.completed, event.total)
+        return True
+    last_time, last_label, last_completed, last_total = prev
+    is_finished = (
+        event.total is not None
+        and event.total > 0
+        and event.completed >= event.total
+        and last_completed < event.total
+    )
+    label_changed = event.label != last_label
+    subpass_reset = event.completed < last_completed or event.total != last_total
+    due = (now - last_time) >= interval_seconds
+    if is_finished or label_changed or subpass_reset or due:
+        state[event.task_key] = (now, event.label, event.completed, event.total)
+        return True
+    return False
+
+
 @contextmanager
-def _cli_progress(enabled: bool) -> Generator[ProgressCallback]:
-    if not enabled:
+def _cli_progress(mode: ProgressMode) -> Generator[ProgressCallback]:
+    if mode is ProgressMode.NONE:
         yield noop_progress
+        return
+
+    if mode in (ProgressMode.PLAIN, ProgressMode.JSON):
+        started = time.monotonic()
+        state: dict[str, tuple[float, str, int, int | None]] = {}
+        interval = 5.0 if mode is ProgressMode.PLAIN else 0.5
+        lock = threading.Lock()
+
+        def emit_stream(event: ProgressEvent) -> None:
+            now = time.monotonic()
+            with lock:
+                if not _should_emit_throttled(state, event, now, interval):
+                    return
+            if mode is ProgressMode.PLAIN:
+                line = _format_plain_progress(event, now - started)
+            else:
+                line = json.dumps(
+                    {
+                        "kind": event.kind.value,
+                        "task_key": event.task_key,
+                        "label": event.label,
+                        "completed": event.completed,
+                        "total": event.total,
+                    },
+                    separators=(",", ":"),
+                )
+            print(line, file=sys.stderr, flush=True)
+
+        yield emit_stream
         return
 
     progress = Progress(
@@ -514,7 +620,7 @@ def init_command(
     if not json_output and _is_interactive_tty():
         ctx = _run_init_wizard(ctx, skip_binaries=no_binaries)
         persist_config = True
-    with _cli_progress(enabled=not json_output) as on_progress:
+    with _cli_progress(_resolve_progress_mode(cli_ctx, json_output=json_output)) as on_progress:
         result = init(
             ctx=ctx,
             persist_config=persist_config,
@@ -576,7 +682,7 @@ def analyze_command(
     """Run headless decompiler analysis on staged binaries into .twdll/analyze/."""
     ctx = _get_context(cli_ctx)
     targets = tuple(binaries) if binaries else ()
-    with _cli_progress(enabled=not json_output) as on_progress:
+    with _cli_progress(_resolve_progress_mode(cli_ctx, json_output=json_output)) as on_progress:
         result = analyze(ctx=ctx, binaries=targets, on_progress=on_progress)
     if json_output:
         typer.echo(json.dumps(result.to_dict(), indent=2))
@@ -627,7 +733,7 @@ def extract_command(
     ctx = _get_context(cli_ctx)
     targets = tuple(binaries) if binaries else ()
     try:
-        with _cli_progress(enabled=not json_output) as on_progress:
+        with _cli_progress(_resolve_progress_mode(cli_ctx, json_output=json_output)) as on_progress:
             result = extract(
                 ctx=ctx,
                 binaries=targets,

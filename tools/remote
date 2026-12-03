@@ -1,0 +1,8 @@
+#!/usr/bin/env sh
+set -eu
+REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+PY="$REPO_ROOT/.twdll/uv/venv/bin/python"
+if [ ! -x "$PY" ]; then
+    PY="${PYTHON:-python3}"
+fi
+exec "$PY" "$REPO_ROOT/tools/remote.py" "$@"

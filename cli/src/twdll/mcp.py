@@ -8,16 +8,20 @@ returns frozen `domain.py` dataclasses so `mcp` 2.x generates full schemas.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import IO, cast
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver import Context
 
 from twdll.domain import (
     AnalyzeResult,
@@ -59,7 +63,17 @@ def _build_worker_cmd(
     subcommand: str,
     args: tuple[str, ...],
 ) -> list[str]:
-    return [sys.executable, "-m", "twdll.cli", *cli_overrides, subcommand, *args, "--json"]
+    return [
+        sys.executable,
+        "-m",
+        "twdll.cli",
+        *cli_overrides,
+        "--progress",
+        "json",
+        subcommand,
+        *args,
+        "--json",
+    ]
 
 
 def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
@@ -83,10 +97,76 @@ def _terminate_process_tree(proc: subprocess.Popen[str]) -> None:
             return
 
 
-def _run_worker_json(
+def _parse_progress_line(line: str) -> tuple[float, float | None, str] | None:
+    stripped = line.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    label = parsed.get("label")
+    completed = parsed.get("completed")
+    total = parsed.get("total")
+    if (
+        not isinstance(label, str)
+        or not isinstance(completed, (int, float))
+        or isinstance(completed, bool)
+    ):
+        return None
+    total_val: float | None = None
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        total_val = float(total)
+    return float(completed), total_val, label
+
+
+def _pump_stdout(pipe: IO[str], chunks: list[str]) -> None:
+    try:
+        chunks.append(pipe.read())
+    finally:
+        pipe.close()
+
+
+def _pump_stderr(
+    pipe: IO[str],
+    loop: asyncio.AbstractEventLoop,
+    events: asyncio.Queue[tuple[float, float | None, str] | None],
+    error_lines: list[str],
+) -> None:
+    try:
+        for line in pipe:
+            parsed = _parse_progress_line(line)
+            if parsed is not None:
+                loop.call_soon_threadsafe(events.put_nowait, parsed)
+            elif line.strip():
+                error_lines.append(line.rstrip("\r\n"))
+    finally:
+        pipe.close()
+        loop.call_soon_threadsafe(events.put_nowait, None)
+
+
+async def _report_mcp_progress(
+    mcp_ctx: Context[object, object] | None,
+    completed: float,
+    total: float | None,
+    label: str,
+) -> None:
+    if mcp_ctx is None:
+        return
+    try:
+        await mcp_ctx.report_progress(completed, total, label)
+    except ValueError:
+        # Outside an active MCP request session (e.g., direct server.call_tool in unit tests).
+        return
+
+
+async def _run_worker_json(
     ctx: WorkspaceContext,
     cmd: list[str],
     timeout_seconds: float = _WORKER_TIMEOUT_SECONDS,
+    mcp_ctx: Context[object, object] | None = None,
 ) -> dict[str, object]:
     proc = subprocess.Popen(
         cmd,
@@ -98,14 +178,65 @@ def _run_worker_json(
         encoding="utf-8",
         start_new_session=(os.name != "nt"),
     )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired as exc:
-        _terminate_process_tree(proc)
-        proc.communicate()
-        raise RuntimeError(
-            f"Worker command timed out after {timeout_seconds:.0f}s: {' '.join(cmd)}"
-        ) from exc
+    loop = asyncio.get_running_loop()
+    events: asyncio.Queue[tuple[float, float | None, str] | None] = asyncio.Queue()
+    stdout_chunks: list[str] = []
+    error_lines: list[str] = []
+
+    if proc.stdout is None or proc.stderr is None:
+        try:
+            stdout, stderr = await asyncio.to_thread(proc.communicate, timeout=timeout_seconds)
+        except subprocess.TimeoutExpired as exc:
+            _terminate_process_tree(proc)
+            proc.communicate()
+            raise RuntimeError(
+                f"Worker command timed out after {timeout_seconds:.0f}s: {' '.join(cmd)}"
+            ) from exc
+        except asyncio.CancelledError:
+            _terminate_process_tree(proc)
+            raise
+    else:
+        stdout_thread = threading.Thread(
+            target=_pump_stdout,
+            args=(proc.stdout, stdout_chunks),
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=_pump_stderr,
+            args=(proc.stderr, loop, events, error_lines),
+            daemon=True,
+        )
+        stdout_thread.start()
+        stderr_thread.start()
+        deadline = time.monotonic() + timeout_seconds
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                event = await asyncio.wait_for(events.get(), timeout=remaining)
+                if event is None:
+                    break
+                await _report_mcp_progress(mcp_ctx, *event)
+
+            remaining = max(0.1, deadline - time.monotonic())
+            await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=remaining)
+        except TimeoutError as exc:
+            _terminate_process_tree(proc)
+            stdout_thread.join(timeout=2.0)
+            stderr_thread.join(timeout=2.0)
+            raise RuntimeError(
+                f"Worker command timed out after {timeout_seconds:.0f}s: {' '.join(cmd)}"
+            ) from exc
+        except asyncio.CancelledError:
+            _terminate_process_tree(proc)
+            stdout_thread.join(timeout=2.0)
+            stderr_thread.join(timeout=2.0)
+            raise
+        stdout_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
+        stdout = "".join(stdout_chunks)
+        stderr = "\n".join(error_lines)
 
     if proc.returncode != 0:
         detail = stderr.strip() or stdout.strip() or f"exit code {proc.returncode}"
@@ -217,33 +348,47 @@ def build_mcp_server(
         return clean(ctx=_refresh_context(ctx), target=target)
 
     @server.tool(structured_output=True)
-    def twdll_analyze(binaries: list[BinaryName] | None = None) -> AnalyzeResult:
+    async def twdll_analyze(
+        binaries: list[BinaryName] | None = None,
+        mcp_ctx: Context[object, object] | None = None,
+    ) -> AnalyzeResult:
         """Run headless decompiler analysis in an isolated worker subprocess.
 
-        Note: Full auto-analysis of large binaries can take several minutes.
-        Prefer passing a single binary at a time or instructing the user to
-        run `twdll analyze` in their terminal for a full multi-binary run.
+        Timing & client timeout warning: Full auto-analysis of `attila_linux_64` (~169k
+        functions) typically takes 15-25+ minutes (32-bit targets take several minutes each),
+        exceeding the ~60s call timeout of many MCP clients unless timeouts reset on
+        `notifications/progress`. When shell access is available, prefer running
+        `./twdll analyze` (or `./tools/remote run analyze`) in a background terminal session.
         """
         args = tuple(binary.value for binary in binaries) if binaries else ()
         cmd = _build_worker_cmd(cli_overrides, "analyze", args)
-        payload = _run_worker_json(ctx, cmd)
+        payload = await _run_worker_json(ctx, cmd, mcp_ctx=mcp_ctx)
         return _parse_analyze_result(payload)
 
     @server.tool(structured_output=True)
-    def twdll_extract(
+    async def twdll_extract(
         binaries: list[BinaryName] | None = None,
         force: bool = False,
+        mcp_ctx: Context[object, object] | None = None,
     ) -> ExtractResult:
         """Extract facts and decompiled pseudocode into `.twdll/extract/*.sqlite`.
 
-        Note: Full extraction of `attila_linux_64` (~169k functions) can take 15-25+ minutes.
-        Prefer running `./twdll extract` in a terminal for long full-binary runs.
+        Timing & client timeout warning: Full extraction of `attila_linux_64` (~169k functions)
+        typically takes 15-25+ minutes (32-bit targets also take several minutes each). Even with
+        `notifications/progress` updates, many MCP clients enforce a hard call timeout below 20
+        minutes. When shell access is available, prefer running `./twdll extract` (or
+        `./tools/remote run extract`) in a background terminal session.
         """
         args: list[str] = [binary.value for binary in binaries] if binaries else []
         if force:
             args.append("--force")
         cmd = _build_worker_cmd(cli_overrides, "extract", tuple(args))
-        payload = _run_worker_json(ctx, cmd, timeout_seconds=_EXTRACT_WORKER_TIMEOUT_SECONDS)
+        payload = await _run_worker_json(
+            ctx,
+            cmd,
+            timeout_seconds=_EXTRACT_WORKER_TIMEOUT_SECONDS,
+            mcp_ctx=mcp_ctx,
+        )
         return _parse_extract_result(payload)
 
     return server
