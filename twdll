@@ -36,6 +36,7 @@ fi
 export UV_CACHE_DIR="$UV_ROOT/cache"
 export UV_PYTHON="3.13"
 export UV_PYTHON_INSTALL_DIR="$UV_ROOT/python"
+export UV_PYTHON_PREFERENCE="only-managed"
 export UV_PROJECT_ENVIRONMENT="$UV_ROOT/venv"
 export UV_NO_CONFIG=1
 

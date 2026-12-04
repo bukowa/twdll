@@ -44,4 +44,5 @@ twdll.toml
 .ruff_cache/
 .import_linter_cache/
 tools/twdll-dwarf/target/
+tools/verify/.out/
 .agents/rules/*.local.md
