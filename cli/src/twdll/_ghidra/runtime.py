@@ -1,0 +1,677 @@
+"""Shared PyGhidra/JVM runtime, project staging, Java bridge, and pass telemetry helpers."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import shutil
+import tempfile
+import time
+from collections import Counter
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+from twdll.domain import (
+    Address,
+    BinaryName,
+    DwarfInjectionReport,
+    DwarfPassName,
+    DwarfTypeRow,
+    HostOS,
+    PassStats,
+    ProgressCallback,
+    ProgressEvent,
+    ProgressKind,
+    ToolName,
+    WorkspaceContext,
+    resolve_toolchain,
+)
+
+_MAX_DETERMINATE_TOTAL = 100_000_000
+_GIB = 1024 * 1024 * 1024
+_LOW_RAM_THRESHOLD_BYTES = 16 * _GIB
+MAX_DECOMPILE_WORKERS = 8
+
+_PROGRAM_DWARF_TYPES: dict[int, tuple[dict[int, Any], dict[int, DwarfTypeRow]]] = {}
+
+
+def set_program_dwarf_types(
+    program: Any,
+    type_map: dict[int, Any],
+    type_rows: dict[int, DwarfTypeRow],
+) -> None:
+    """Bind materialized DWARF `type_map` and `type_rows` to `program` for downstream passes."""
+    _PROGRAM_DWARF_TYPES[id(program)] = (type_map, type_rows)
+
+
+def get_program_dwarf_types(program: Any) -> tuple[dict[int, Any], dict[int, DwarfTypeRow]]:
+    """Retrieve materialized DWARF `type_map` and `type_rows` bound to `program`."""
+    cached = _PROGRAM_DWARF_TYPES.get(id(program))
+    if cached is None:
+        msg = "DWARF type shells have not been materialized for this ProgramDB instance."
+        raise RuntimeError(msg)
+    return cached
+
+
+def clear_program_dwarf_types(program: Any) -> None:
+    """Release any cached DWARF type dictionaries bound to `program`."""
+    _PROGRAM_DWARF_TYPES.pop(id(program), None)
+
+
+def split_cpp_namespace(qualified_name: str) -> tuple[tuple[str, ...], str]:
+    """Split a C++ qualified name at top-level `::` into `(namespace_parts, leaf)`."""
+    parts: list[str] = []
+    angle = 0
+    paren = 0
+    start = 0
+    i = 0
+    n = len(qualified_name)
+    while i < n:
+        ch = qualified_name[i]
+        if ch == "<":
+            angle += 1
+        elif ch == ">" and angle > 0:
+            angle -= 1
+        elif ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == ":" and angle == 0 and paren == 0 and qualified_name[i : i + 2] == "::":
+            seg = qualified_name[start:i].replace("/", "_")
+            if seg:
+                parts.append(seg)
+            i += 2
+            start = i
+            continue
+        i += 1
+    leaf = qualified_name[start:].replace("/", "_") or "unnamed"
+    return tuple(parts), leaf
+
+
+def make_category_path(category_path_cls: Any, ns_parts: tuple[str, ...]) -> Any:
+    """Build a Ghidra `/dwarf/...` `CategoryPath` from namespace segments."""
+    safe = [p[:120] for p in ns_parts if p]
+    if not safe:
+        return category_path_cls("/dwarf")
+    return category_path_cls("/dwarf/" + "/".join(safe))
+
+
+def unwrap_type_row(tid: int | None, type_rows: dict[int, DwarfTypeRow]) -> DwarfTypeRow | None:
+    """Follow `typedef`/`const`/`volatile` wrappers up to 8 hops."""
+    cur = tid
+    for _ in range(8):
+        if cur is None or cur not in type_rows:
+            return None
+        t = type_rows[cur]
+        if t.kind in ("typedef", "const", "volatile"):
+            cur = t.target_type_id
+            continue
+        return t
+    return None
+
+
+def is_ptr_to_member_func(t: DwarfTypeRow, type_rows: dict[int, DwarfTypeRow]) -> bool:
+    """Return True if a `ptr_to_member` targets a subroutine (16-byte Itanium ABI)."""
+    if t.target_type_id is not None:
+        target = unwrap_type_row(t.target_type_id, type_rows)
+        if target is not None:
+            return target.kind == "subroutine"
+    return t.byte_size == 16
+
+
+def unwrap_type_size(tid: int | None, type_rows: dict[int, DwarfTypeRow]) -> int | None:
+    """Return ABI byte size after unwrapping `typedef`/`const`/`volatile`."""
+    t = unwrap_type_row(tid, type_rows)
+    if t is None:
+        return None
+    if t.kind in ("pointer", "reference", "rvalue_reference"):
+        return 8
+    if t.kind == "ptr_to_member":
+        return 16 if is_ptr_to_member_func(t, type_rows) else 8
+    return t.byte_size
+
+
+class _WindowsMemoryStatusEx(ctypes.Structure):
+    _fields_ = (
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    )
+
+
+def _detect_linux_ram_bytes(meminfo_path: Path, *, available: bool = False) -> int | None:
+    try:
+        text = meminfo_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    if not available:
+        for line in text.splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return int(parts[1]) * 1024
+        return None
+
+    mem_free = 0
+    buffers = 0
+    cached = 0
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) * 1024
+        elif line.startswith("MemFree:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                mem_free = int(parts[1]) * 1024
+        elif line.startswith("Buffers:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                buffers = int(parts[1]) * 1024
+        elif line.startswith("Cached:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                cached = int(parts[1]) * 1024
+    fallback = mem_free + buffers + cached
+    return fallback if fallback > 0 else None
+
+
+def _detect_windows_ram_bytes(*, available: bool = False) -> int | None:
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    status = _WindowsMemoryStatusEx()
+    status.dwLength = ctypes.sizeof(_WindowsMemoryStatusEx)
+    if not windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return int(status.ullAvailPhys if available else status.ullTotalPhys)
+
+
+def detect_host_ram_bytes(
+    host_os: HostOS,
+    *,
+    available: bool = False,
+    meminfo_path: Path | None = None,
+) -> int | None:
+    """Detect host RAM in bytes (total or available) using stdlib only (None if unavailable)."""
+    match host_os:
+        case HostOS.LINUX:
+            return _detect_linux_ram_bytes(
+                meminfo_path or Path("/proc/meminfo"), available=available
+            )
+        case HostOS.WINDOWS:
+            return _detect_windows_ram_bytes(available=available)
+
+
+def detect_available_ram_bytes(
+    host_os: HostOS,
+    *,
+    meminfo_path: Path | None = None,
+) -> int | None:
+    """Detect available physical host RAM in bytes via stdlib (None if unavailable)."""
+    return detect_host_ram_bytes(host_os, available=True, meminfo_path=meminfo_path)
+
+
+def recommended_jvm_heap_gb(avail_ram_bytes: int | None) -> int:
+    """Return bounded JVM `-Xmx` heap size in GiB based on available host RAM."""
+    env_override = os.environ.get("TWDLL_JVM_HEAP_GB")
+    if env_override:
+        try:
+            val = int(env_override)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    if avail_ram_bytes is None:
+        return 8
+    avail_gb = avail_ram_bytes // _GIB
+    # Retain 3 GiB headroom for OS, JVM Metaspace, and native decompiler processes.
+    # Empirical bounds: 4 GiB minimum safe for ELF64 Attila; 16 GiB peak throughput plateau.
+    return max(4, min(avail_gb - 3, 16))
+
+
+def recommended_worker_count(
+    host_os: HostOS,
+    cpu_count: int | None,
+    avail_ram_bytes: int | None,
+) -> int:
+    """Return bounded decompiler worker count safe for available RAM and CPU cores."""
+    env_override = os.environ.get("TWDLL_DECOMPILE_WORKERS")
+    if env_override:
+        try:
+            val = int(env_override)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    _ = host_os
+    cpu_workers = max(1, (cpu_count or 2) // 2)
+    if avail_ram_bytes is None:
+        return min(cpu_workers, MAX_DECOMPILE_WORKERS)
+    avail_gb = avail_ram_bytes // _GIB
+    heap_gb = recommended_jvm_heap_gb(avail_ram_bytes)
+    ram_headroom_gb = max(0, avail_gb - heap_gb)
+    # Allocate 512 MiB safe headroom per native decompiler process (2 workers per free GiB).
+    ram_workers = max(1, ram_headroom_gb * 2)
+    return min(ram_workers, cpu_workers, MAX_DECOMPILE_WORKERS)
+
+
+def redirect_java_stdout_to_stderr() -> None:
+    """Redirect `java.lang.System.out` to `java.lang.System.err` for clean CLI `--json` output."""
+    java_system = jclass("java.lang.System")
+    java_system.setOut(java_system.err)
+
+
+class _GhidraProgressMonitor:
+    """Forwards Ghidra `TaskMonitor` updates to `ProgressCallback`."""
+
+    def __init__(
+        self,
+        binary: BinaryName,
+        on_progress: ProgressCallback,
+        task_key: str = "ghidra_detail",
+        on_message: Callable[[str], None] | None = None,
+    ) -> None:
+        self._binary = binary
+        self._on_progress = on_progress
+        self._task_key = task_key
+        self._on_message = on_message
+        self._message = "initializing..."
+        self._maximum = 0
+        self._progress = 0
+        self._indeterminate = False
+        self._cancelled = False
+        self._cancel_enabled = False
+        self._last_emit = 0.0
+
+    def _emit(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_emit) < 0.25:
+            return
+        self._last_emit = now
+        total = (
+            self._maximum
+            if (0 < self._maximum <= _MAX_DETERMINATE_TOTAL and not self._indeterminate)
+            else None
+        )
+        completed = min(self._progress, total) if total is not None else self._progress
+        self._on_progress(
+            ProgressEvent(
+                kind=ProgressKind.STEP,
+                task_key=self._task_key,
+                label=f"{self._binary.value}: {self._message}",
+                completed=completed,
+                total=total,
+            )
+        )
+
+    def isCancelled(self) -> bool:
+        return self._cancelled
+
+    def setShowProgressValue(self, _show: bool) -> None:
+        pass
+
+    def setMessage(self, message: object) -> None:
+        text = str(message).strip() if message is not None else ""
+        if text and text != self._message:
+            self._message = text
+            if self._on_message is not None:
+                self._on_message(text)
+            self._emit(force=True)
+
+    def getMessage(self) -> str:
+        return self._message
+
+    def initialize(self, max_value: int, message: object = None) -> None:
+        new_max = max(0, int(max_value))
+        same_max = new_max == self._maximum and new_max > 0
+        self._maximum = new_max
+        self._progress = 0
+        msg_changed = False
+        if message is not None:
+            text = str(message).strip()
+            if text and text != self._message:
+                self._message = text
+                msg_changed = True
+                if self._on_message is not None:
+                    self._on_message(text)
+        self._emit(force=msg_changed or not same_max)
+
+    def setMaximum(self, max_value: int) -> None:
+        self._maximum = max(0, int(max_value))
+        self._emit()
+
+    def getMaximum(self) -> int:
+        return self._maximum
+
+    def setIndeterminate(self, indeterminate: bool) -> None:
+        self._indeterminate = bool(indeterminate)
+        self._emit(force=True)
+
+    def isIndeterminate(self) -> bool:
+        return self._indeterminate
+
+    def setProgress(self, value: int) -> None:
+        self._progress = max(0, int(value))
+        self._emit()
+
+    def getProgress(self) -> int:
+        return self._progress
+
+    def incrementProgress(self, amount: int = 1) -> None:
+        self._progress += int(amount)
+        self._emit()
+
+    def increment(self, amount: int = 1) -> None:
+        self._progress += int(amount)
+        self._emit()
+
+    def checkCancelled(self) -> None:
+        pass
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def addCancelledListener(self, _listener: object) -> None:
+        pass
+
+    def removeCancelledListener(self, _listener: object) -> None:
+        pass
+
+    def setCancelEnabled(self, enabled: bool) -> None:
+        self._cancel_enabled = bool(enabled)
+
+    def isCancelEnabled(self) -> bool:
+        return self._cancel_enabled
+
+    def clearCancelled(self) -> None:
+        self._cancelled = False
+
+
+def make_task_monitor(
+    binary: BinaryName,
+    on_progress: ProgressCallback,
+    task_key: str = "ghidra_detail",
+    on_message: Callable[[str], None] | None = None,
+) -> Any:
+    """Create a Ghidra `TaskMonitor` proxy forwarding updates to `on_progress`."""
+    try:
+        import jpype
+
+        proxy = jpype.JProxy(
+            "ghidra.util.task.TaskMonitor",
+            inst=_GhidraProgressMonitor(
+                binary,
+                on_progress,
+                task_key=task_key,
+                on_message=on_message,
+            ),
+        )
+        return jpype.JObject(proxy, "ghidra.util.task.TaskMonitor")
+    except Exception:
+        import pyghidra
+
+        return cast("Any", pyghidra).task_monitor()
+
+
+def jclass(name: str) -> Any:
+    """Load a Java class by fully-qualified name via `jpype.JClass`."""
+    import jpype
+
+    return cast("Any", jpype).JClass(name)
+
+
+def jarray(cls_name: str, items: Sequence[Any]) -> Any:
+    """Construct a typed Java array from `items` via `jpype.JArray`."""
+    import jpype
+
+    jp = cast("Any", jpype)
+    return jp.JArray(jp.JClass(cls_name))(list(items))
+
+
+class StatsCollector:
+    """Mutable pass-local telemetry accumulator exporting frozen `PassStats`."""
+
+    def __init__(self, pass_name: str, max_samples: int = 10) -> None:
+        self._pass_name = str(pass_name)
+        self._max_samples = max_samples
+        self._counts: Counter[str] = Counter()
+        self._error_counts: Counter[str] = Counter()
+        self._sample_errors: list[str] = []
+        self._started = time.monotonic()
+
+    def inc(self, key: str, amount: int = 1) -> None:
+        self._counts[key] += amount
+
+    def record_error(self, key: str, context: str, exc: Exception) -> None:
+        self._error_counts[key] += 1
+        if len(self._sample_errors) < self._max_samples:
+            self._sample_errors.append(f"{context}: {type(exc).__name__}: {exc}")
+
+    def freeze(self) -> PassStats:
+        return PassStats(
+            pass_name=self._pass_name,
+            counts=tuple(sorted(self._counts.items())),
+            error_counts=tuple(sorted(self._error_counts.items())),
+            sample_errors=tuple(self._sample_errors),
+            duration_seconds=round(time.monotonic() - self._started, 3),
+        )
+
+
+def build_injection_report(
+    pass1: PassStats,
+    pass2: PassStats,
+    pass3: PassStats,
+    pass4: PassStats,
+) -> DwarfInjectionReport:
+    """Aggregate Pass 1-4 telemetry into an immutable `DwarfInjectionReport`."""
+    total_errors = sum(count for s in (pass1, pass2, pass3, pass4) for _, count in s.error_counts)
+    return DwarfInjectionReport(
+        pass1=pass1,
+        pass2=pass2,
+        pass3=pass3,
+        pass4=pass4,
+        total_errors=total_errors,
+    )
+
+
+def build_injection_report_from_passes(stats_seq: Sequence[PassStats]) -> DwarfInjectionReport:
+    """Build `DwarfInjectionReport` from a sequence of DWARF enrich `PassStats`."""
+    by_name = {s.pass_name: s for s in stats_seq}
+    p1 = by_name.get(DwarfPassName.PASS1_TYPES.value, PassStats(DwarfPassName.PASS1_TYPES))
+    p2 = by_name.get(DwarfPassName.PASS2_LAYOUTS.value, PassStats(DwarfPassName.PASS2_LAYOUTS))
+    p3 = by_name.get(
+        DwarfPassName.PASS3_SIGNATURES.value, PassStats(DwarfPassName.PASS3_SIGNATURES)
+    )
+    p4 = by_name.get(DwarfPassName.PASS4_LOCALS.value, PassStats(DwarfPassName.PASS4_LOCALS))
+    return build_injection_report(p1, p2, p3, p4)
+
+
+def collect_program_function_addresses(program: Any) -> tuple[Address, ...]:
+    """Return non-external memory function entry addresses from `program`."""
+    addrs: list[Address] = []
+    for fn in program.getFunctionManager().getFunctions(True):
+        entry = fn.getEntryPoint()
+        if bool(entry.isMemoryAddress()):
+            addrs.append(Address(int(entry.getOffset())))
+    return tuple(addrs)
+
+
+def require_ghidra_toolchain(ctx: WorkspaceContext) -> tuple[Path, Path]:
+    """Resolve and validate the Ghidra and JDK directories for `ctx`."""
+    tools = {tool.name: tool.path for tool in resolve_toolchain(ctx).tools}
+    ghidra_dir = tools.get(ToolName.GHIDRA)
+    if ghidra_dir is None or not ghidra_dir.is_dir():
+        raise FileNotFoundError(
+            "Ghidra installation not found; run 'twdll init' or set ghidra_dir."
+        )
+    java_home = tools.get(ToolName.JAVA)
+    if java_home is None or not java_home.is_dir():
+        raise FileNotFoundError("JDK installation not found; run 'twdll init' or set java_home.")
+    return ghidra_dir, java_home
+
+
+def start_ghidra(ctx: WorkspaceContext, *, redirect_stdout: bool = False) -> Path:
+    """Configure JVM environment variables and start `pyghidra` idempotently."""
+    ghidra_dir, java_home = require_ghidra_toolchain(ctx)
+    os.environ["JAVA_HOME"] = str(java_home)
+    os.environ["JAVA_HOME_OVERRIDE"] = str(java_home)
+    import pyghidra
+
+    pyg = cast("Any", pyghidra)
+    started_fn = getattr(pyg, "started", None)
+    already_started = bool(started_fn()) if callable(started_fn) else False
+    if not already_started:
+        heap_gb = recommended_jvm_heap_gb(detect_available_ram_bytes(ctx.host_os))
+        launcher_cls = getattr(pyg, "HeadlessPyGhidraLauncher", None)
+        if launcher_cls is not None:
+            launcher = launcher_cls(install_dir=ghidra_dir)
+            launcher.add_vmargs(f"-Xmx{heap_gb}G")
+            launcher.start()
+        else:
+            pyg.start(install_dir=ghidra_dir)
+    if redirect_stdout:
+        redirect_java_stdout_to_stderr()
+    return ghidra_dir
+
+
+def remove_ghidra_project(gpr_path: Path, rep_dir: Path) -> None:
+    """Remove `.gpr` and `.rep/` artifacts if they exist."""
+    gpr_path.unlink(missing_ok=True)
+    if rep_dir.exists():
+        shutil.rmtree(rep_dir)
+
+
+@contextmanager
+def ghidra_temp_dir(host_os: HostOS) -> Generator[Path]:
+    """Yield a dot-free temporary directory for Ghidra project staging."""
+    base_dir: Path | None = None
+    match host_os:
+        case HostOS.LINUX:
+            var_tmp = Path("/var/tmp")
+            if var_tmp.is_dir() and os.access(var_tmp, os.W_OK):
+                base_dir = var_tmp
+        case HostOS.WINDOWS:
+            base_dir = None
+    with tempfile.TemporaryDirectory(prefix="twdll_ghidra_", dir=base_dir) as tmp_str:
+        yield Path(tmp_str)
+
+
+@dataclass(frozen=True, slots=True)
+class AnalyzeSessionOptions:
+    loader_args: tuple[tuple[str, str], ...] = ()
+    configure_program: Callable[[Any], None] | None = None
+    passes: tuple[Callable[[Any], PassStats], ...] = ()
+
+
+def analyze_and_save_project(
+    tmp_dir: Path,
+    staged_path: Path,
+    project_name: str,
+    monitor: Any,
+    options: AnalyzeSessionOptions | None = None,
+) -> tuple[PassStats, ...]:
+    """Create, load, configure, analyze, run passes, and save a Ghidra project inside `tmp_dir`."""
+    import pyghidra
+
+    opts = options or AnalyzeSessionOptions()
+    pyg = cast("Any", pyghidra)
+    pass_stats: list[PassStats] = []
+    with pyg.open_project(tmp_dir, project_name, create=True) as project:
+        loader = pyg.program_loader().project(project).source(str(staged_path))
+        for arg_name, arg_value in opts.loader_args:
+            loader = loader.addLoaderArg(arg_name, arg_value)
+        with loader.load() as load_results:
+            load_results.save(monitor)
+        with pyg.program_context(project, f"/{staged_path.name}") as program:
+            if opts.configure_program is not None:
+                opts.configure_program(program)
+            pyg.analyze(program, monitor=monitor)
+            for pass_fn in opts.passes:
+                pass_stats.append(pass_fn(program))
+            monitor.setMessage("Saving project...")
+            program.save("twdll initial analysis", monitor)
+    return tuple(pass_stats)
+
+
+def _link_or_copy_readonly_project(tmp_dir: Path, gpr_path: Path, rep_dir: Path) -> None:
+    """Expose `.gpr`/`.rep` in a dot-free temp dir via zero-copy symlinks (copy fallback)."""
+    dst_gpr = tmp_dir / gpr_path.name
+    dst_rep = tmp_dir / rep_dir.name
+    try:
+        dst_gpr.symlink_to(gpr_path.resolve())
+        dst_rep.symlink_to(rep_dir.resolve(), target_is_directory=True)
+    except OSError:
+        dst_gpr.unlink(missing_ok=True)
+        if dst_rep.is_symlink():
+            dst_rep.unlink()
+        shutil.copy2(gpr_path, dst_gpr)
+        shutil.copytree(rep_dir, dst_rep)
+
+
+@contextmanager
+def open_ghidra_program_readonly(
+    gpr_path: Path,
+    rep_dir: Path,
+    program_name: str,
+    host_os: HostOS,
+) -> Generator[Any]:
+    """Open a `.gpr`/`.rep` program read-only with zero-copy symlinks and no project `.lock`."""
+    default_project_data_cls = jclass("ghidra.framework.data.DefaultProjectData")
+    domain_file_cls = jclass("ghidra.framework.model.DomainFile")
+    project_locator_cls = jclass("ghidra.framework.model.ProjectLocator")
+    task_monitor_cls = jclass("ghidra.util.task.TaskMonitor")
+    java_object_cls = jclass("java.lang.Object")
+
+    with ghidra_temp_dir(host_os) as tmp_dir:
+        _link_or_copy_readonly_project(tmp_dir, gpr_path, rep_dir)
+        locator = project_locator_cls(str(tmp_dir), gpr_path.stem)
+        project_data = default_project_data_cls(locator, False, False)
+        try:
+            domain_file = project_data.getFile(f"/{program_name}")
+            if domain_file is None:
+                msg = f"Program '/{program_name}' not found in Ghidra project '{gpr_path}'."
+                raise FileNotFoundError(msg)
+            consumer = java_object_cls()
+            program = domain_file.getImmutableDomainObject(
+                consumer, domain_file_cls.DEFAULT_VERSION, task_monitor_cls.DUMMY
+            )
+            try:
+                yield program
+            finally:
+                program.release(consumer)
+        finally:
+            project_data.close()
+
+
+@contextmanager
+def open_ghidra_program_copy(
+    gpr_path: Path,
+    rep_dir: Path,
+    program_name: str,
+    host_os: HostOS,
+) -> Generator[Any]:
+    """Copy a `.gpr`/`.rep` project into `ghidra_temp_dir` and yield its open `ProgramDB`."""
+    import pyghidra
+
+    pyg = cast("Any", pyghidra)
+    with ghidra_temp_dir(host_os) as tmp_dir:
+        shutil.copy2(gpr_path, tmp_dir / gpr_path.name)
+        shutil.copytree(rep_dir, tmp_dir / rep_dir.name)
+        with (
+            pyg.open_project(tmp_dir, gpr_path.stem, create=False) as project,
+            pyg.program_context(project, f"/{program_name}") as program,
+        ):
+            try:
+                yield program
+            finally:
+                clear_program_dwarf_types(program)

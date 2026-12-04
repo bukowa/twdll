@@ -38,3 +38,11 @@ config.ld.*.generated
 todo.md
 __pycache__/
 *.pyc
+.twdll/
+twdll.toml
+.pytest_cache/
+.ruff_cache/
+.import_linter_cache/
+tools/twdll-dwarf/target/
+tools/verify/.out/
+.agents/rules/*.local.md

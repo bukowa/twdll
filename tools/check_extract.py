@@ -1,0 +1,677 @@
+"""Binary-physics, ABI, and relational invariants for `.twdll/extract/` SQLite databases."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from collections.abc import Callable, Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO
+
+from elftools.elf.constants import SH_FLAGS
+from elftools.elf.elffile import ELFFile
+from twdll.domain import (
+    BINARY_SPECS,
+    BinaryArch,
+    BinaryName,
+    BinarySpec,
+    WorkspaceContext,
+    active_binaries,
+)
+
+_VALID_ABI_CLASSES = frozenset(
+    {"int", "sse", "int,int", "sse,sse", "sse,int", "int,sse", "memory"}
+)
+_DWARF_TABLES = (
+    "dwarf_units",
+    "dwarf_types",
+    "dwarf_members",
+    "dwarf_inheritance",
+    "dwarf_vtable_entries",
+    "dwarf_secondary_vtables",
+    "dwarf_enumerators",
+    "dwarf_functions",
+    "dwarf_parameters",
+    "dwarf_variables",
+    "dwarf_inlines",
+    "dwarf_globals",
+)
+_STATIC_NORETURN_NAMES = (
+    "__throw_bad_alloc",
+    "luaG_runerror",
+    "luaL_error",
+    "png_error",
+    "abort",
+)
+
+
+@dataclass(frozen=True)
+class ElfSectionSlice:
+    name: str
+    vaddr: int
+    size: int
+    file_offset: int
+    flags: int
+    sh_type: str
+
+
+@dataclass(frozen=True)
+class ExtractCheckContext:
+    spec: BinarySpec
+    db_path: Path
+    conn: sqlite3.Connection
+    binary_path: Path | None
+    tables: frozenset[str]
+    has_extract: bool
+
+    @property
+    def has_dwarf(self) -> bool:
+        return "dwarf_functions" in self.tables
+
+
+@dataclass(frozen=True)
+class ExtractRule:
+    name: str
+    fn: Callable[[ExtractCheckContext], list[str]]
+    arch: BinaryArch | None = None
+    binaries: tuple[BinaryName, ...] | None = None
+    requires_dwarf: bool = False
+    requires_extract: bool = False
+    requires_binary: bool = False
+
+
+_RULES: list[ExtractRule] = []
+
+
+def extract_rule(
+    name: str,
+    *,
+    arch: BinaryArch | None = None,
+    binaries: tuple[BinaryName, ...] | None = None,
+    requires_dwarf: bool = False,
+    requires_extract: bool = False,
+    requires_binary: bool = False,
+) -> Callable[
+    [Callable[[ExtractCheckContext], list[str]]],
+    Callable[[ExtractCheckContext], list[str]],
+]:
+    def _register(
+        fn: Callable[[ExtractCheckContext], list[str]],
+    ) -> Callable[[ExtractCheckContext], list[str]]:
+        _RULES.append(
+            ExtractRule(
+                name=name,
+                fn=fn,
+                arch=arch,
+                binaries=binaries,
+                requires_dwarf=requires_dwarf,
+                requires_extract=requires_extract,
+                requires_binary=requires_binary,
+            )
+        )
+        return fn
+
+    return _register
+
+
+def parse_elf64_sections(stream: BinaryIO) -> tuple[ElfSectionSlice, ...]:
+    elf = ELFFile(stream)
+    if elf.elfclass != 64:
+        raise ValueError("Not a valid 64-bit ELF binary")
+    return tuple(
+        ElfSectionSlice(
+            name=sec.name,
+            vaddr=int(sec["sh_addr"]),
+            size=int(sec["sh_size"]),
+            file_offset=int(sec["sh_offset"]),
+            flags=int(sec["sh_flags"]),
+            sh_type=str(sec["sh_type"]),
+        )
+        for sec in elf.iter_sections()
+    )
+
+
+def _read_elf_i64_at_va(
+    stream: BinaryIO, sections: Sequence[ElfSectionSlice], va: int
+) -> int | None:
+    for sec in sections:
+        if not (sec.flags & SH_FLAGS.SHF_ALLOC) or sec.sh_type == "SHT_NOBITS":
+            continue
+        if sec.vaddr <= va and va + 8 <= sec.vaddr + sec.size:
+            stream.seek(sec.file_offset + (va - sec.vaddr))
+            data = stream.read(8)
+            if len(data) == 8:
+                return int.from_bytes(data, "little", signed=True)
+            return None
+    return None
+
+
+@extract_rule("schema_strict_and_foreign_keys")
+def _rule_schema_strict_and_foreign_keys(rctx: ExtractCheckContext) -> list[str]:
+    failures: list[str] = []
+    fk_rows = rctx.conn.execute("PRAGMA foreign_key_check").fetchmany(10)
+    if fk_rows:
+        sample = [tuple(r) for r in fk_rows[:5]]
+        failures.append(
+            f"PRAGMA foreign_key_check found violations (first 5): {sample}"
+        )
+
+    non_strict = [
+        str(row[1])
+        for row in rctx.conn.execute("PRAGMA table_list").fetchall()
+        if str(row[2]) == "table"
+        and not str(row[1]).startswith("sqlite_")
+        and int(row[5]) != 1
+    ]
+    if non_strict:
+        failures.append(f"non-STRICT tables found: {non_strict}")
+    return failures
+
+
+@extract_rule("extract_health", requires_extract=True)
+def _rule_extract_health(rctx: ExtractCheckContext) -> list[str]:
+    failures: list[str] = []
+    meta = dict(rctx.conn.execute("SELECT key, value FROM meta").fetchall())
+    if meta.get("completed") != "true":
+        failures.append(f"meta.completed={meta.get('completed')!r} (expected 'true')")
+
+    for tbl in ("sections", "functions", "pseudocode"):
+        cnt = int(rctx.conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+        if cnt == 0:
+            failures.append(f"table '{tbl}' is empty")
+
+    baddata_cnt = int(
+        rctx.conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM pseudocode AS p
+            INNER JOIN sections AS s ON p.function_address BETWEEN s.start_address AND s.end_address
+            WHERE s.is_exec = 1 AND s.is_initialized = 1
+              AND p.c_code LIKE '%halt_baddata%'
+            """
+        ).fetchone()[0]
+    )
+    if baddata_cnt > 0:
+        failures.append(
+            f"{baddata_cnt} functions in initialized executable sections contain halt_baddata"
+        )
+
+    buf_err_cnt = int(
+        rctx.conn.execute(
+            "SELECT COUNT(*) FROM pseudocode WHERE error_message LIKE '%Response buffer size exceeded%'"
+        ).fetchone()[0]
+    )
+    if buf_err_cnt > 0:
+        failures.append(
+            f"{buf_err_cnt} functions failed with 'Response buffer size exceeded'"
+        )
+
+    merge_warn_cnt = int(
+        rctx.conn.execute(
+            "SELECT COUNT(*) FROM pseudocode WHERE c_code LIKE '%Unable to merge symbol%'"
+        ).fetchone()[0]
+    )
+    if merge_warn_cnt > 0:
+        failures.append(
+            f"{merge_warn_cnt} functions contain 'Unable to merge symbol' warnings"
+        )
+    return failures
+
+
+@extract_rule("function_section_bounds", requires_extract=True)
+def _rule_function_section_bounds(rctx: ExtractCheckContext) -> list[str]:
+    failures: list[str] = []
+    bad_sizes = int(
+        rctx.conn.execute(
+            "SELECT COUNT(*) FROM functions WHERE namespace IS NOT '<EXTERNAL>' "
+            "AND (byte_size <= 0 OR end_address < address)"
+        ).fetchone()[0]
+    )
+    if bad_sizes > 0:
+        failures.append(
+            f"{bad_sizes} non-external functions have invalid byte_size or end_address"
+        )
+
+    outside_sec = int(
+        rctx.conn.execute(
+            """
+            SELECT COUNT(*) FROM functions AS f
+            WHERE NOT EXISTS (
+                SELECT 1 FROM sections AS s
+                WHERE f.address BETWEEN s.start_address AND s.end_address
+            )
+            """
+        ).fetchone()[0]
+    )
+    if outside_sec > 0:
+        failures.append(f"{outside_sec} functions lie outside all recorded sections")
+    return failures
+
+
+@extract_rule(
+    "dwarf_completeness_and_injection",
+    binaries=(BinaryName.ATTILA_LINUX_64,),
+    requires_dwarf=True,
+)
+def _rule_dwarf_completeness_and_injection(rctx: ExtractCheckContext) -> list[str]:
+    failures: list[str] = []
+    for tbl in _DWARF_TABLES:
+        cnt = int(rctx.conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+        if cnt == 0:
+            failures.append(f"DWARF table '{tbl}' is empty")
+
+    if not rctx.has_extract:
+        return failures
+
+    missing_funcs = int(
+        rctx.conn.execute(
+            """
+            SELECT COUNT(DISTINCT df.address)
+            FROM dwarf_functions AS df
+            LEFT JOIN functions AS f ON f.address = df.address
+            WHERE df.address IS NOT NULL AND df.is_declaration = 0 AND f.address IS NULL
+            """
+        ).fetchone()[0]
+    )
+    if missing_funcs > 0:
+        failures.append(
+            f"{missing_funcs} concrete DWARF functions missing from Ghidra functions table"
+        )
+
+    meta = dict(rctx.conn.execute("SELECT key, value FROM meta").fetchall())
+    if "dwarf_injection_report" in meta:
+        rep = json.loads(str(meta["dwarf_injection_report"]))
+        p1_errs = sum(int(v) for v in rep["pass1"].get("error_counts", {}).values())
+        if p1_errs > 0:
+            failures.append(f"pass1 error total={p1_errs} (expected 0)")
+        zero_keys = (
+            ("pass2", "vtbl_stamp_err"),
+            ("pass2", "global_stamp_err"),
+            ("pass3", "unthunk_err"),
+            ("pass3", "sig_apply_err"),
+            ("pass4", "local_err"),
+        )
+        for pkey, ename in zero_keys:
+            actual = int(rep[pkey].get("error_counts", {}).get(ename, 0))
+            if actual > 0:
+                failures.append(f"{pkey}.{ename}={actual} (expected 0)")
+
+    placeholders = ",".join("?" for _ in _STATIC_NORETURN_NAMES)
+    missed_noreturn = rctx.conn.execute(
+        f"""
+        SELECT f.name, hex(f.address)
+        FROM functions AS f
+        INNER JOIN sections AS s ON f.address BETWEEN s.start_address AND s.end_address
+        WHERE s.is_exec = 1 AND s.is_initialized = 1
+          AND f.name IN ({placeholders}) AND f.is_noreturn = 0
+        """,
+        _STATIC_NORETURN_NAMES,
+    ).fetchall()
+    if missed_noreturn:
+        failures.append(
+            f"static noreturn functions missing is_noreturn=1: {missed_noreturn[:5]}"
+        )
+
+    bad_thunk_this = int(
+        rctx.conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM dwarf_functions AS df
+            INNER JOIN functions AS f ON f.address = df.address
+            WHERE (df.linkage_name LIKE '_ZThn%' OR df.linkage_name LIKE '_ZTvn%')
+              AND df.has_object_pointer = 1
+              AND f.signature NOT LIKE '%void *%'
+            """
+        ).fetchone()[0]
+    )
+    if bad_thunk_this > 0:
+        failures.append(
+            f"{bad_thunk_this} adjusting thunks do not use 'void *' this parameter"
+        )
+    return failures
+
+
+@extract_rule(
+    "elf_vtable_physics",
+    binaries=(BinaryName.ATTILA_LINUX_64,),
+    requires_dwarf=True,
+    requires_binary=True,
+)
+def _rule_elf_vtable_physics(rctx: ExtractCheckContext) -> list[str]:
+    assert rctx.binary_path is not None
+    failures: list[str] = []
+    with rctx.binary_path.open("rb") as stream:
+        sections = parse_elf64_sections(stream)
+        exec_ranges = [
+            (s.vaddr, s.vaddr + s.size)
+            for s in sections
+            if s.flags & SH_FLAGS.SHF_EXECINSTR
+        ]
+
+        def _in_exec(addr: int) -> bool:
+            return addr >= 0x1000 and any(lo <= addr < hi for lo, hi in exec_ranges)
+
+        primary_rows = rctx.conn.execute(
+            "SELECT qualified_name, vtable_address FROM dwarf_types WHERE vtable_address IS NOT NULL"
+        ).fetchall()
+        bad_primary = []
+        for qname, vt_addr in primary_rows:
+            va = int(vt_addr)
+            off_to_top = _read_elf_i64_at_va(stream, sections, va - 16)
+            if off_to_top != 0:
+                bad_primary.append((qname, hex(va), off_to_top))
+        if bad_primary:
+            failures.append(
+                f"{len(bad_primary)} primary vtables have word[-2] (offset_to_top) != 0: {bad_primary[:5]}"
+            )
+
+        dup_vt = rctx.conn.execute(
+            "SELECT hex(vtable_address), COUNT(*) FROM dwarf_types "
+            "WHERE vtable_address IS NOT NULL GROUP BY vtable_address HAVING COUNT(*) > 1"
+        ).fetchall()
+        if dup_vt:
+            failures.append(
+                f"{len(dup_vt)} duplicate vtable_address values in dwarf_types: {dup_vt[:5]}"
+            )
+
+        non_cls_vt = rctx.conn.execute(
+            "SELECT kind, qualified_name, hex(vtable_address) FROM dwarf_types "
+            "WHERE vtable_address IS NOT NULL AND kind NOT IN ('struct', 'class')"
+        ).fetchall()
+        if non_cls_vt:
+            failures.append(
+                f"{len(non_cls_vt)} non-struct/class rows have vtable_address: {non_cls_vt[:5]}"
+            )
+
+        sec_rows = rctx.conn.execute(
+            "SELECT DISTINCT class_type_id, vtable_address, offset_to_top FROM dwarf_secondary_vtables"
+        ).fetchall()
+        bad_sec = []
+        for ctid, vt_addr, sub_off in sec_rows:
+            va = int(vt_addr)
+            off_to_top = _read_elf_i64_at_va(stream, sections, va - 16)
+            if off_to_top != int(sub_off):
+                bad_sec.append((ctid, hex(va), off_to_top, int(sub_off)))
+        if bad_sec:
+            failures.append(
+                f"{len(bad_sec)} secondary vtables mismatch offset_to_top at word[-2]: {bad_sec[:5]}"
+            )
+
+        slot_rows = rctx.conn.execute(
+            "SELECT class_type_id, slot_index, method_name, target_address "
+            "FROM dwarf_vtable_entries WHERE target_address IS NOT NULL"
+        ).fetchall()
+        bad_slots = [
+            (ctid, slot, mname, hex(int(taddr)))
+            for ctid, slot, mname, taddr in slot_rows
+            if not _in_exec(int(taddr))
+        ]
+        if bad_slots:
+            failures.append(
+                f"{len(bad_slots)} vtable slot targets point outside executable sections: {bad_slots[:5]}"
+            )
+    return failures
+
+
+@extract_rule(
+    "sysv_abi_consistency",
+    binaries=(BinaryName.ATTILA_LINUX_64,),
+    requires_dwarf=True,
+)
+def _rule_sysv_abi_consistency(rctx: ExtractCheckContext) -> list[str]:
+    failures: list[str] = []
+    invalid_abi = [
+        r
+        for r in rctx.conn.execute(
+            "SELECT type_id, qualified_name, abi_class FROM dwarf_types WHERE abi_class IS NOT NULL"
+        ).fetchall()
+        if str(r[2]) not in _VALID_ABI_CLASSES
+    ]
+    if invalid_abi:
+        failures.append(f"invalid abi_class values: {invalid_abi[:5]}")
+
+    non_sret_mem = rctx.conn.execute(
+        """
+        SELECT f.function_id, f.qualified_name, t.qualified_name
+        FROM dwarf_functions AS f
+        INNER JOIN dwarf_types AS t ON t.type_id = f.return_type_id
+        WHERE f.address IS NOT NULL AND f.is_declaration = 0
+          AND f.is_sret = 0 AND t.abi_class = 'memory'
+        """
+    ).fetchall()
+    if non_sret_mem:
+        failures.append(
+            f"{len(non_sret_mem)} non-sret functions return abi_class='memory': {non_sret_mem[:5]}"
+        )
+
+    types_by_id = {
+        int(tid): (
+            str(kind),
+            int(bsz) if bsz is not None else None,
+            int(tt) if tt is not None else None,
+        )
+        for tid, kind, bsz, tt in rctx.conn.execute(
+            "SELECT type_id, kind, byte_size, target_type_id FROM dwarf_types"
+        ).fetchall()
+    }
+
+    def _unwrap_size(tid: int | None) -> int | None:
+        cur = tid
+        for _ in range(12):
+            if cur is None or cur not in types_by_id:
+                return None
+            kind, bsz, tt = types_by_id[cur]
+            if kind in ("typedef", "const", "volatile"):
+                cur = tt
+                continue
+            return bsz
+        return None
+
+    sret_rdi = [
+        (fid, hex(int(addr)), qn)
+        for fid, addr, qn, rtid in rctx.conn.execute(
+            """
+            SELECT f.function_id, f.address, f.qualified_name, f.return_type_id
+            FROM dwarf_functions AS f
+            INNER JOIN dwarf_parameters AS p ON p.function_id = f.function_id AND p.ordinal = 0
+            WHERE f.address IS NOT NULL AND f.is_declaration = 0
+              AND f.is_sret = 1 AND p.dwarf_reg = 5
+            """
+        ).fetchall()
+        if (_sz := _unwrap_size(int(rtid) if rtid is not None else None)) is not None
+        and _sz <= 16
+    ]
+    if sret_rdi:
+        failures.append(
+            f"{len(sret_rdi)} <=16B RDI-param0 functions marked is_sret=1: {sret_rdi[:5]}"
+        )
+
+    missed_nt = rctx.conn.execute(
+        """
+        SELECT t.type_id, t.qualified_name
+        FROM dwarf_functions AS f
+        INNER JOIN dwarf_types AS t ON f.return_type_id = t.type_id
+        LEFT JOIN dwarf_parameters AS p ON p.function_id = f.function_id AND p.ordinal = 0
+        WHERE f.address IS NOT NULL AND f.is_declaration = 0
+          AND t.kind IN ('struct', 'class', 'union')
+          AND t.byte_size IS NOT NULL AND t.byte_size <= 16
+          AND t.is_non_trivial_for_calls = 0
+        GROUP BY t.type_id
+        HAVING SUM(CASE WHEN p.dwarf_reg = 4 THEN 1 ELSE 0 END) > 0
+           AND SUM(CASE WHEN p.dwarf_reg = 5 THEN 1 ELSE 0 END) = 0
+        """
+    ).fetchall()
+    if missed_nt:
+        failures.append(
+            f"{len(missed_nt)} <=16B RSI-only structs left trivial: {missed_nt[:5]}"
+        )
+
+    missed_thunks = rctx.conn.execute(
+        """
+        SELECT f.function_id, f.linkage_name
+        FROM dwarf_functions AS f
+        INNER JOIN dwarf_parameters AS p ON p.function_id = f.function_id AND p.ordinal = 0
+        WHERE (f.linkage_name LIKE '_ZThn%' OR f.linkage_name LIKE '_ZTvn%')
+          AND p.dwarf_reg = 4 AND f.is_sret = 0
+        """
+    ).fetchall()
+    if missed_thunks:
+        failures.append(
+            f"{len(missed_thunks)} sret adjusting thunks missing is_sret=1: {missed_thunks[:5]}"
+        )
+    return failures
+
+
+@extract_rule(
+    "struct_member_bounds",
+    binaries=(BinaryName.ATTILA_LINUX_64,),
+    requires_dwarf=True,
+)
+def _rule_struct_member_bounds(rctx: ExtractCheckContext) -> list[str]:
+    oob = rctx.conn.execute(
+        """
+        SELECT t.qualified_name, m.name, m.byte_offset, m.byte_size, t.byte_size
+        FROM dwarf_members AS m
+        INNER JOIN dwarf_types AS t ON t.type_id = m.parent_type_id
+        WHERE m.is_layout_conflict = 0
+          AND t.byte_size IS NOT NULL AND t.byte_size > 0
+          AND (m.byte_offset < 0 OR m.byte_offset + m.byte_size > t.byte_size)
+        """
+    ).fetchall()
+    if oob:
+        return [
+            f"{len(oob)} non-conflict struct members exceed parent byte_size: {oob[:5]}"
+        ]
+    return []
+
+
+def _infer_spec_for_db(
+    ctx: WorkspaceContext, db_path: Path, conn: sqlite3.Connection
+) -> BinarySpec:
+    tables = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+    }
+    if "meta" in tables:
+        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        if "binary" in meta:
+            return BINARY_SPECS[BinaryName(str(meta["binary"]))]
+    for bname in BinaryName:
+        if bname.value in db_path.name:
+            return BINARY_SPECS[bname]
+    if "dwarf_functions" in tables:
+        return BINARY_SPECS[BinaryName.ATTILA_LINUX_64]
+    raise ValueError(
+        f"Cannot infer target binary for {db_path}; pass binary name or ensure meta.binary is set."
+    )
+
+
+def check_single_extract_db(
+    ctx: WorkspaceContext, db_path: Path, spec: BinarySpec | None = None
+) -> bool:
+    if not db_path.is_file():
+        print(f"[FAIL] Extract DB not found: {db_path}")
+        return False
+
+    started = time.monotonic()
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        resolved_spec = spec or _infer_spec_for_db(ctx, db_path, conn)
+        tables = frozenset(
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        )
+        staged_bin = ctx.paths.staged_binary_path(resolved_spec.name)
+        binary_path = staged_bin if staged_bin.is_file() else None
+        is_workspace_extract = (
+            db_path.resolve().parent == ctx.paths.extract_dir.resolve()
+        )
+        has_core_tables = (
+            "functions" in tables and "pseudocode" in tables and "meta" in tables
+        )
+        has_populated_extract = False
+        if has_core_tables:
+            meta_cnt = int(conn.execute("SELECT COUNT(*) FROM meta").fetchone()[0])
+            fn_cnt = int(conn.execute("SELECT COUNT(*) FROM functions").fetchone()[0])
+            has_populated_extract = is_workspace_extract or meta_cnt > 0 or fn_cnt > 0
+        rctx = ExtractCheckContext(
+            spec=resolved_spec,
+            db_path=db_path,
+            conn=conn,
+            binary_path=binary_path,
+            tables=tables,
+            has_extract=has_populated_extract,
+        )
+
+        print(
+            f"==> Checking extract DB: {db_path} ({resolved_spec.name.value}, {resolved_spec.arch.value})"
+        )
+        all_passed = True
+        ran = 0
+        for rule in _RULES:
+            if rule.arch is not None and rule.arch is not resolved_spec.arch:
+                continue
+            if rule.binaries is not None and resolved_spec.name not in rule.binaries:
+                continue
+            if rule.requires_dwarf and not rctx.has_dwarf:
+                continue
+            if rule.requires_extract and not rctx.has_extract:
+                continue
+            if rule.requires_binary and rctx.binary_path is None:
+                print(f"  [SKIP] {rule.name} (staged binary not found)")
+                continue
+
+            t0 = time.monotonic()
+            violations = rule.fn(rctx)
+            dt = time.monotonic() - t0
+            ran += 1
+            if violations:
+                all_passed = False
+                print(f"  [FAIL] {rule.name} ({dt:.2f}s)")
+                for v in violations:
+                    print(f"         - {v}")
+            else:
+                print(f"  [PASS] {rule.name} ({dt:.2f}s)")
+
+        total_dt = time.monotonic() - started
+        state = "PASS" if all_passed and ran > 0 else "FAIL"
+        print(f"Result [{state}]: {ran} rules checked in {total_dt:.2f}s")
+        return all_passed and ran > 0
+
+
+def run_check_extract(repo_root: Path, args: Sequence[str]) -> int:
+    ctx = WorkspaceContext.from_root(repo_root)
+    targets: list[tuple[Path, BinarySpec | None]] = []
+    if not args:
+        for bname in active_binaries(ctx.config):
+            cand = ctx.paths.extract_db_path(bname)
+            if cand.is_file():
+                targets.append((cand, BINARY_SPECS[bname]))
+        if not targets:
+            print(f"No extracted SQLite databases found in {ctx.paths.extract_dir}")
+            return 1
+    else:
+        for raw in args:
+            if raw in BinaryName._value2member_map_:
+                bname = BinaryName(raw)
+                targets.append(
+                    (
+                        ctx.paths.extract_db_path(bname),
+                        BINARY_SPECS[bname],
+                    )
+                )
+            else:
+                targets.append((Path(raw), None))
+
+    ok = True
+    for db_path, spec in targets:
+        if not check_single_extract_db(ctx, db_path, spec):
+            ok = False
+    return 0 if ok else 1
