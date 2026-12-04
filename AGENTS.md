@@ -19,6 +19,7 @@ starting new features or architectural changes.
 | Per-binary analysis, compiler, ABI, DWARF, and Ghidra facts | `docs/re/<binary>/analysis.md` |
 | Per-binary subsystem RE fact sheets | `docs/re/<binary>/<topic>.md` (`attila_linux_64` first) |
 | Remote compute host (optional SSH offload) | [.agents/rules/remote.md](.agents/rules/remote.md) |
+| Auditing `analyze` / `extract` anomalies & RE claims | [.agents/skills/improve-analyze-extract/SKILL.md](.agents/skills/improve-analyze-extract/SKILL.md) |
 
 ## Working Rules
 

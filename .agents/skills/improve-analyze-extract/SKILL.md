@@ -1,0 +1,49 @@
+---
+name: improve-analyze-extract
+description: >-
+  Use when auditing `.twdll/analyze/` or `.twdll/extract/` outputs, triaging
+  `./tools/check analyze --report` or `./tools/check extract` anomalies, or
+  proving ELF64/PE32 binary-physics claims via adversarial Prover and Falsifier
+  subagents to drive verified improvements to `analyze` and `extract`.
+disable-model-invocation: true
+---
+
+# Improve `analyze` & `extract` via Verified Claims
+
+## End Goal
+
+Stage 2.5 converges when deterministic `./tools/check analyze` and `./tools/check extract` (`0` violations, zero LLM tokens) are exhaustive enough to **guarantee** that `.twdll/extract/<binary>.sqlite` faithfully captures every binary's sections, reachable functions, boundaries, vtables/jump tables, ABI/stack conventions, xrefs, and pseudocode — ready for cross-binary `twdll derive` and the 3-game Windows PE32 C/Lua SDK (`rome2_windows_32`, `attila_windows_32`, `tob_windows_32`, using DWARF-rich `attila_linux_64` as the semantic/topological reference).
+
+Each run of this skill closes **one** unverified blind spot or anomaly across `analyze`, `extract`, or `tools/check_{analyze,extract}.py`: `.twdll/analyze/<binary>.{gpr,rep}` matters solely insofar as it affects `.sqlite`, and **truth beats closure** — exposing an unguarded defect or refuting a weak assumption is a win, never a failure to hide.
+
+## Orchestrator Boundaries
+
+1. **Thin Orchestrator Only:** Hold repository context (`PLAN.md`, `docs/re/`, `.report.json`) and talk to the user. **Never write or run scratch verification scripts in the main agent** — delegate all empirical probing and byte verification to the `Prover` and `Hostile Falsifier` subagents so main context stays clean and unbiased.
+2. **Zero Pipeline Code Edits:** Never edit `cli/` or `tools/twdll-dwarf/` in this skill. Sessions produce falsifier-audited facts, `tools/check_{analyze,extract}.py` gates, or `PLAN.md` task specs — never pass or profile implementations.
+3. **Upstream-First (`analyze` -> `extract`):** Because `extract` copies `.gpr`/`.rep` read-only, resolve upstream `analyze` corruption on a binary before chasing downstream `extract` symptoms, and assign every defect to the **earliest pipeline slot** where state diverges from binary physics.
+
+## Workflow
+
+1. **Inspect existing state and triage ONE falsifiable claim (Main Agent):**
+   - **Local vs. Remote PC (`.agents/rules/remote.md`):** Remote offload is active when `TWDLL_REMOTE_HOST`, `.twdll/remote.toml`, or `~/.config/twdll/remote.toml` is set (note: SSH and reading `~/.config/` require `BypassSandbox: true`). If `<binary>` lacks `.twdll/analyze/` or `.twdll/extract/` outputs — or they predate pipeline code changes — **do not run heavy `twdll analyze` or `twdll extract` automatically**; stop, ask the user, and recommend running `./tools/remote run analyze|extract <binary>` on the remote PC rather than the local notebook.
+   - **Read deterministic checks:** Reuse `.twdll/analyze/<binary>.report.json` when newer than `.meta.json` and `tools/check_analyze.py`; otherwise run `check analyze --report <binary>` (via `./tools/remote check` when remote holds the DB, reading `.report.json` over SSH without pulling `.gpr`/`.rep`; or locally with `BypassSandbox: true` if JVM/Ghidra hits sandbox limits — never redirect `XDG_*` env vars). When `.sqlite` exists, also run `check extract <binary>`.
+   - Read `PLAN.md`, `docs/re/binaries.md`, `docs/re/<binary>/analysis.md`, and `cli/src/twdll/_ghidra/profiles.py` to skip already-queued `[ID]` tasks and deliberate analyzer settings.
+   - Unless the user named a target claim, pick **one** falsifiable claim with the highest downstream impact on `.sqlite` integrity (or ask the user if multiple candidates tie).
+
+2. **Build executable proof (`Prover` Subagent):**
+   - Invoke `self` subagent (`Role: "Empirical Claim Prover"`) with: target `<binary>`, exact falsifiable claim, this conversation's `<artifact-dir>/scratch/` path, and instructions to read and follow [references/prover.md](references/prover.md).
+   - Require `Prover` to keep `<artifact-dir>/scratch/verify_<topic>.py` and its JSON summary on disk for audit.
+
+3. **Attempt falsification (`Hostile Falsifier` Subagent — max 1 revision):**
+   - Invoke a fresh `self` subagent (`Role: "Hostile Proof Falsifier"`) with: the claim, `Prover`'s output, `<artifact-dir>/scratch/verify_<topic>.py`, and instructions to read and follow [references/falsifier.md](references/falsifier.md).
+   - If `Falsifier` reports `SCRIPT_FLAW`, message `Prover` for **at most 1 revision** and re-run `Falsifier` once.
+   - If `Falsifier` reports `FALSIFIED_BY_BINARY`, **never force 100% consensus** — partition the claim into proven sub-populations + proven counterexamples/defects.
+
+4. **Present verdict and wait for approval before any repo edits (Main Agent):**
+   - Report: *(1)* Claim & Target `<binary>` (`SHA256`), *(2)* Independent Oracle Used, *(3)* Exact Population Partition (`N == sum(buckets)`), *(4)* `Falsifier` Verdict, and *(5)* Exact Proposed File Edits. **Stop and wait for explicit user approval.**
+   - After user approval, apply strictly non-overlapping side effects:
+     - **Real pipeline defect:** Add/refine one `- [ ] **[ID]**` in `PLAN.md` holding **transient pre-fix counts**, target `<binary>`, earliest owning slot (`_ghidra/profiles.py`, `_ghidra/analyze_passes/<name>.py`, `tools/twdll-dwarf/`, `_ghidra/enrich_passes/<name>.py`, or `_ghidra/extract_passes/<name>.py`), and target `@analyze_rule` / `@extract_rule` (`0` violations). Link `docs/plans/<topic>.md` from `PLAN.md` only if multi-pass design choices remain. In `docs/re/<binary>/analysis.md`, record **only durable binary/ABI/Ghidra causal mechanics** (`SHA256` + oracle method) — **never write transient pre-fix defect counts** into `analysis.md`.
+     - **Benign binary / ABI / deliberate-profile physics:** Record the durable fact (`SHA256` + oracle method) in `docs/re/<binary>/analysis.md`, remove any settled `ASSUMPTION / To settle`, and (when regression-worthy) promote `scratch/verify_<topic>.py` logic into an `@analyze_rule` or `@extract_rule`.
+     - **Check or `--report` blindspot only:** Update `tools/check_analyze.py` or `tools/check_extract.py` directly without creating `PLAN.md` churn.
+     - **Binary bytes contradict existing `docs/re/` or check rules:** Hard **STOP** and report `(binary, SHA256, address, raw bytes)`.
+   - Clean up temporary dumps once finished and run `./tools/check` plus the affected `check analyze|extract <binary>` gate (via `./tools/remote check` when the DB lives on the remote PC).
