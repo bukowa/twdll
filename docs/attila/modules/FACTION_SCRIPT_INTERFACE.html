@@ -82,6 +82,10 @@
 	<td class="summary">Creates and spawns a new agent character on the campaign map for this faction in the current tick.</td>
 	</tr>
 	<tr>
+	<td class="name" nowrap><a href="#GetFlagPath">GetFlagPath ()</a></td>
+	<td class="summary">Returns the faction's flag folder path, as the engine stores it.</td>
+	</tr>
+	<tr>
 	<td class="name" nowrap><a href="#GetMemoryAddress">GetMemoryAddress ()</a></td>
 	<td class="summary">Memory address of the faction object in hexadecimal format.</td>
 	</tr>
@@ -121,6 +125,11 @@ game's own internal path for finishing a technology.</td>
 	<tr>
 	<td class="name" nowrap><a href="#SetFactionLeader">SetFactionLeader (new_character[, old_character[, heir_coming_of_age=false]])</a></td>
 	<td class="summary">Sets a new leader for the faction.</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#SetFlagPath">SetFlagPath (path)</a></td>
+	<td class="summary">Sets the faction's flag: every flag the game draws for the faction uses the folder at <code>path</code>
+(<code>mon_24.png</code>, <code>mon_64.png</code>, <code>mon_256.png</code> and the banner textures inside it).</td>
 	</tr>
 	<tr>
 	<td class="name" nowrap><a href="#SetTechnologyStatus">SetTechnologyStatus (technology_key, status)</a></td>
@@ -186,6 +195,30 @@ faction:<span class="function-name">CreateAgent</span>(<span class="string">"cha
 
 <span class="comment">-- Example 2: Spawn a dignitary at specific map coordinates (x, y)
 </span>faction:<span class="function-name">CreateAgent</span>(<span class="string">"dignitary"</span>, <span class="number">516</span>, <span class="number">381</span>)</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "GetFlagPath"></a>
+    <strong>GetFlagPath ()</strong>
+    </dt>
+    <dd>
+    Returns the faction's flag folder path, as the engine stores it.
+
+
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
+        flag folder path, e.g. <code>&quot;data\ui\flags\rom_gondor&quot;</code>
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="keyword">local</span> path = faction:<span class="function-name">GetFlagPath</span>()</pre>
     </ul>
 
 </dd>
@@ -520,6 +553,45 @@ faction:<span class="function-name">SetFactionLeader</span>(new_general, old_lea
 
 <span class="comment">-- Mode 3: Heir coming of age succession:
 </span>faction:<span class="function-name">SetFactionLeader</span>(heir_general, old_leader, <span class="keyword">true</span>)</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "SetFlagPath"></a>
+    <strong>SetFlagPath (path)</strong>
+    </dt>
+    <dd>
+    Sets the faction's flag: every flag the game draws for the faction uses the folder at <code>path</code>
+(<code>mon_24.png</code>, <code>mon_64.png</code>, <code>mon_256.png</code> and the banner textures inside it). </p>
+
+<p>Panels show the new flag the next time they are opened, the HUD faction button (when it is the
+local player's faction) at once, and army banners on the campaign map from the next end of turn.
+The path is part of the faction's saved state, so it is kept in saves and is not undone when
+the Lua state closes. It changes campaign state: in multiplayer call it from a campaign event
+that every player runs, never from a UI event. A folder without flag images shows an empty flag.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">path</span>
+            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
+         flag folder in the engine's form, e.g. <code>&quot;data\ui\flags\rom_arnor&quot;</code>
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span></span>
+        true if the path was set
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="keyword">local</span> gondor = cm:<span class="function-name">model</span>():<span class="function-name">world</span>():<span class="function-name">faction_by_key</span>(<span class="string">"rom_fact_gondor"</span>)
+gondor:<span class="function-name">SetFlagPath</span>(<span class="string">"data\\ui\\flags\\rom_arnor"</span>)</pre>
     </ul>
 
 </dd>

@@ -179,6 +179,83 @@ void uninstall_settlement_slots_hook() {
     g_settlement_max_slots_override_minor = 0;
 }
 
+// ---- HUD faction button (button_clan) --------------------------------------
+// HudClanButton sets its flag image once, in Initialise; nothing refreshes it later.
+// The live callback is recorded here so faction:SetFlagPath can re-run the image setter.
+// No destructor hook (its byte pattern is shared by other callbacks): the HUD does not
+// outlive the campaign Lua state, so the pointer is cleared on uninstall, and the vtable
+// recorded at Initialise is checked again before every call.
+static twdll::TW_HudClanButton* g_hud_clan_button = nullptr;
+static void* g_hud_clan_button_vtable = nullptr;
+static void* orig_hud_clan_button_init = nullptr;
+static uintptr_t hud_clan_button_init_addr = 0;
+
+static void RecordHudClanButton(void* callback) {
+    g_hud_clan_button = static_cast<twdll::TW_HudClanButton*>(callback);
+    g_hud_clan_button_vtable = g_hud_clan_button->m_vtable;
+    Log("[twdll] HudClanButton initialised - 0x%08X", reinterpret_cast<uintptr_t>(callback));
+}
+
+__declspec(naked) static void HookedHudClanButtonInit() {
+    __asm {
+        pushad
+        push ecx
+        call RecordHudClanButton
+        add esp, 4
+        popad
+        jmp dword ptr [orig_hud_clan_button_init]
+    }
+}
+
+void install_hud_clan_button_hook() {
+    const char* label = "HUD_CLAN_BUTTON";
+
+    if (!g_hud_clan_button_init_addr) {
+        Log("[twdll] [%s] signature not resolved", label);
+        return;
+    }
+    hud_clan_button_init_addr = g_hud_clan_button_init_addr;
+
+    MH_STATUS mhs = MH_CreateHook(reinterpret_cast<void*>(hud_clan_button_init_addr),
+                                  reinterpret_cast<void*>(HookedHudClanButtonInit),
+                                  reinterpret_cast<void**>(&orig_hud_clan_button_init));
+    if (mhs != MH_OK) {
+        Log("[twdll] [%s] MH_CreateHook failed (%d)", label, mhs);
+        hud_clan_button_init_addr = 0;
+        return;
+    }
+
+    mhs = MH_EnableHook(reinterpret_cast<void*>(hud_clan_button_init_addr));
+    if (mhs != MH_OK) {
+        Log("[twdll] [%s] MH_EnableHook failed (%d)", label, mhs);
+        return;
+    }
+
+    Log("[twdll] [%s] hook installed OK at 0x%08X", label, static_cast<unsigned int>(hud_clan_button_init_addr));
+}
+
+void uninstall_hud_clan_button_hook() {
+    if (hud_clan_button_init_addr) {
+        MH_DisableHook(reinterpret_cast<void*>(hud_clan_button_init_addr));
+        MH_RemoveHook(reinterpret_cast<void*>(hud_clan_button_init_addr));
+        hud_clan_button_init_addr = 0;
+    }
+    orig_hud_clan_button_init = nullptr;
+    g_hud_clan_button = nullptr;
+    g_hud_clan_button_vtable = nullptr;
+}
+
+bool refresh_hud_faction_flag() {
+    if (!g_hud_clan_button || !g_hud_faction_flag_set_image) return false;
+    if (g_hud_clan_button->m_vtable != g_hud_clan_button_vtable || !g_hud_clan_button->m_component) {
+        Log("[twdll] refresh_hud_faction_flag: recorded HudClanButton is no longer valid");
+        g_hud_clan_button = nullptr;
+        return false;
+    }
+    g_hud_faction_flag_set_image(g_hud_clan_button);
+    return true;
+}
+
 /***
 Returns the memory address of the CAMPAIGN_UI singleton as a hexadecimal string.
 @function GetMemoryAddress

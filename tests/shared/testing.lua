@@ -631,6 +631,33 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 12b: faction:GetFlagPath / faction:SetFlagPath
+        -- ======================================================
+        test("Test 12b: faction:GetFlagPath / SetFlagPath", function(t)
+            local fl = game:model():world():faction_list()
+            local f = fl ~= nil and fl:num_items() > 0 and fl:item_at(0) or nil
+            if not f or f:is_null_interface() then
+                return t:skip("no faction found")
+            end
+            if type(f.GetFlagPath) ~= "function" or type(f.SetFlagPath) ~= "function" then
+                return t:skip("GetFlagPath/SetFlagPath not registered")
+            end
+
+            local orig = f:GetFlagPath()
+            t:assert(type(orig) == "string" and string.find(orig, "flags") ~= nil,
+                "GetFlagPath returns the flag folder (got " .. tostring(orig) .. ")")
+
+            local test_path = "data\\ui\\flags\\twdll_test_flag_path"
+            t:assert(f:SetFlagPath(test_path) == true, "SetFlagPath returns true")
+            t:assert(f:GetFlagPath() == test_path, "GetFlagPath returns the new path")
+            t:assert(f:SetFlagPath("") == false, "SetFlagPath rejects an empty path")
+            t:assert(f:GetFlagPath() == test_path, "empty path leaves the flag unchanged")
+
+            f:SetFlagPath(orig)
+            t:assert(f:GetFlagPath() == orig, "SetFlagPath restores the original path")
+        end)
+
+        -- ======================================================
         -- TEST 13: faction:InstantlyResearchTechnology
         -- ======================================================
         test("Test 13: faction:InstantlyResearchTechnology", function(t)

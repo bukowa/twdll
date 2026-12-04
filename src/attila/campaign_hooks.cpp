@@ -8,12 +8,14 @@
 extern void install_world_hook(uintptr_t base, size_t size);
 extern void install_campaign_ui_hook(uintptr_t base, size_t size);
 extern void install_settlement_slots_hook(uintptr_t base, size_t size);
+extern void install_hud_clan_button_hook();
 extern void install_model_hook(uintptr_t base, size_t size);
 extern void install_battle_hook();
 extern void install_cai_hooks(uintptr_t base, size_t size);
 extern void uninstall_world_hook();
 extern void uninstall_campaign_ui_hook();
 extern void uninstall_settlement_slots_hook();
+extern void uninstall_hud_clan_button_hook();
 extern void uninstall_model_hook();
 extern void uninstall_battle_hook();
 extern void uninstall_cai_hooks();
@@ -47,6 +49,7 @@ void install_campaign_hooks() {
     install_world_hook(base, size);
     install_campaign_ui_hook(base, size);
     install_settlement_slots_hook(base, size);
+    install_hud_clan_button_hook();
     install_model_hook(base, size);
     install_battle_hook();
     install_cai_hooks(base, size);
@@ -60,6 +63,7 @@ void uninstall_campaign_hooks() {
     uninstall_world_hook();
     uninstall_campaign_ui_hook();
     uninstall_settlement_slots_hook();
+    uninstall_hud_clan_button_hook();
     uninstall_model_hook();
     uninstall_battle_hook();
     uninstall_cai_hooks();

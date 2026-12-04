@@ -170,6 +170,13 @@ extern uintptr_t g_settlement_pre_change_hands_addr;
 extern uintptr_t g_character_kill_instant_addr;
 // CAI recruitment location search: province -> region step (world.EnableAiRecruitInArmyRegion)
 extern uintptr_t g_ai_recruit_region_pick_addr;
+// UIDLL::HudClanButton (campaign HUD faction button): Initialise entry point and the
+// faction-flag image setter it calls (thiscall, callback in ecx, no arguments).
+extern uintptr_t g_hud_clan_button_init_addr;
+using FnHudFactionFlagSetImage = void(__thiscall*)(void* hud_clan_button);
+extern FnHudFactionFlagSetImage g_hud_faction_flag_set_image;
+// Re-applies the local faction's flag to the HUD faction button (campaign_ui.cpp).
+bool refresh_hud_faction_flag();
 
 int* get_max_units_in_army();
 int* get_max_units_in_navy();

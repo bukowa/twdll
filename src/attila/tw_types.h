@@ -205,6 +205,13 @@ struct TW_FactionRecord {
     TW_CAString m_key; // 0x00
 };
 
+// EMPIRECAMPAIGN::FACTION_FLAG_AND_COLOURS (32-bit, size 0x30). Saved as the
+// FACTION_FLAG_AND_COLOURS block; the UI builds "<path>\mon_64.png" etc. from m_flag_path.
+struct TW_FactionFlagAndColours {
+    TW_CAString m_flag_path;   // 0x00  e.g. "data\ui\flags\rom_gondor"
+    uint32_t    m_colours[9];  // 0x0C
+};
+
 struct TW_Faction {
     char pad_00[0x7DC];
     int  treasury;                  // 0x7DC
@@ -218,7 +225,10 @@ struct TW_Faction {
     void* m_home_theatre;           // 0x898
     char  pad_89C[0x98];
     void* m_faction_technology_manager;  // 0x934
-    char  pad_938[0x5A8];
+    char  pad_938[0x6C];
+    TW_FactionFlagAndColours m_flag_and_colours;      // 0x9A4
+    TW_FactionFlagAndColours m_alt_flag_and_colours;  // 0x9D4 (path "data\ui\flags\" in TDD saves)
+    char  pad_A04[0x4DC];
     void* m_character_recruitment_pool;  // 0xEE0  (CHARACTER_RECRUITMENT_POOL_MANAGER*)
     char  pad_EE4[0x248];
     TW_CampaignPolitics m_politics;      // 0x112C
@@ -682,6 +692,13 @@ struct TW_Battle {
 struct TW_CampaignUi {
 };
 
+// UIDLL::HudClanButton: component callback of the campaign HUD faction button
+// ("button_clan"); its init sets the button image to the local faction's flag.
+struct TW_HudClanButton {
+    void* m_vtable;     // 0x00
+    void* m_component;  // 0x04  (UIComponent* the callback is attached to)
+};
+
 // EMPIRECAMPAIGN::CampaignSettlementCallback — UI slot rendering callback.
 struct TW_SettlementCallback {
     char  pad_00[0x40];
@@ -858,7 +875,11 @@ TW_ASSERT_OFFSET(TW_Faction,       m_home_region,            0x890);
 TW_ASSERT_OFFSET(TW_Faction,       m_original_home_region,   0x894);
 TW_ASSERT_OFFSET(TW_Faction,       m_home_theatre,           0x898);
 TW_ASSERT_OFFSET(TW_Faction,       m_faction_technology_manager, 0x934);
+static_assert(sizeof(TW_FactionFlagAndColours) == 0x30, "TW_FactionFlagAndColours size must be 0x30");
+TW_ASSERT_OFFSET(TW_Faction,       m_flag_and_colours,       0x9A4);
+TW_ASSERT_OFFSET(TW_Faction,       m_alt_flag_and_colours,   0x9D4);
 TW_ASSERT_OFFSET(TW_Faction,       m_character_recruitment_pool, 0xEE0);
+TW_ASSERT_OFFSET(TW_HudClanButton, m_component,              0x04);
 TW_ASSERT_OFFSET(TW_Faction,       m_politics,               0x112C);
 
 TW_ASSERT_OFFSET(TW_CampaignTechnology, m_technology_node_record, 0x00);

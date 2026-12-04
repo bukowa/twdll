@@ -4,6 +4,7 @@
 #include "../common/tw.h"
 #include "game_api.h"
 #include "tw_types.h"
+#include <string>
 #include <vector>
 
 using twdll::TW_Faction;
@@ -84,6 +85,55 @@ static int SetCapital(lua_State* L) {
     if (!faction->m_home_theatre && region->m_region_data)
         faction->m_home_theatre = region->m_region_data->m_theatre;
     return 0;
+}
+
+/***
+Returns the faction's flag folder path, as the engine stores it.
+@function GetFlagPath
+@treturn string flag folder path, e.g. `"data\\ui\\flags\\rom_gondor"`
+@usage
+local path = faction:GetFlagPath()
+*/
+static int GetFlagPath(lua_State* L) {
+    auto* faction = twdll::tw_unwrap<TW_Faction>(L, 1);
+    if (!faction) { l_pushnil(L); return 1; }
+    const auto& s = faction->m_flag_and_colours.m_flag_path;
+    std::string path = s.m_data ? std::string(s.m_data, s.m_len) : std::string();
+    l_pushstring(L, path.c_str());
+    return 1;
+}
+
+/***
+Sets the faction's flag: every flag the game draws for the faction uses the folder at `path`
+(`mon_24.png`, `mon_64.png`, `mon_256.png` and the banner textures inside it).
+
+Panels show the new flag the next time they are opened, the HUD faction button (when it is the
+local player's faction) at once, and army banners on the campaign map from the next end of turn.
+The path is part of the faction's saved state, so it is kept in saves and is not undone when
+the Lua state closes. It changes campaign state: in multiplayer call it from a campaign event
+that every player runs, never from a UI event. A folder without flag images shows an empty flag.
+@function SetFlagPath
+@tparam string path flag folder in the engine's form, e.g. `"data\\ui\\flags\\rom_arnor"`
+@treturn boolean true if the path was set
+@usage
+local gondor = cm:model():world():faction_by_key("rom_fact_gondor")
+gondor:SetFlagPath("data\\ui\\flags\\rom_arnor")
+*/
+static int SetFlagPath(lua_State* L) {
+    auto* faction = twdll::tw_unwrap<TW_Faction>(L, 1);
+    size_t len = 0;
+    const char* path = (l_type(L, 2) == LUA_TSTRING) ? l_checklstring(L, 2, &len) : nullptr;
+    if (!faction || !path || len == 0 || !g_ca_string_assign) {
+        Log("[twdll] faction:SetFlagPath: invalid faction or path");
+        l_pushboolean(L, 0);
+        return 1;
+    }
+    g_ca_string_assign(&faction->m_flag_and_colours.m_flag_path, path);
+    bool hud = refresh_hud_faction_flag();
+    Log("[twdll] faction:SetFlagPath: 0x%08X -> '%s' (HUD button %s)",
+        reinterpret_cast<uintptr_t>(faction), path, hud ? "refreshed" : "not captured");
+    l_pushboolean(L, 1);
+    return 1;
 }
 
 /***
@@ -525,6 +575,8 @@ static const luaL_Reg faction_methods[] = {
     {"SetTreasury",       SetTreasury},
     {"SetFactionLeader",  SetFactionLeader},
     {"SetCapital",        SetCapital},
+    {"GetFlagPath",       GetFlagPath},
+    {"SetFlagPath",       SetFlagPath},
     {"InstantlyResearchTechnology", InstantlyResearchTechnology},
     {"GetTechnologyStatus", GetTechnologyStatus},
     {"SetTechnologyStatus", SetTechnologyStatus},

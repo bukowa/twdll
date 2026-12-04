@@ -90,6 +90,12 @@
 #define AI_RECRUIT_REGION_PICK_SIG "FF 74 24 44 FF 36 E8 ? ? ? ? 83 C4 08 8B C8 E8 ? ? ? ? 8B 4E 04 89 4C 24 18 8B 4E 0C 89 4C 24 4C 8B 4E 08 89 4C 24 48 8B 8C 24 88 00 00 00"
 // EMPIREBATTLE::UNIT::calculate_engine_hit_points(card32& current, card32& max) (thiscall):
 // current = surviving artillery pieces' hit points, max = initial pieces x full hit points.
+// UIDLL::HudClanButton::Initialise (vtable slot 1): clears the cached image path (+0x30),
+// resets +0x3C and calls the faction-flag image setter below.
+#define HUD_CLAN_BUTTON_INIT_SIG "56 8B F1 68 ? ? ? ? 8D 4E 30 E8 ? ? ? ? 8B CE C6 46 3C 00 E8"
+// Faction-flag button image setter (thiscall, no args): builds "<local faction flag>\mon_64.png"
+// from FACTION+0x9A4 and sets it as image 2 of the callback's component.
+#define HUD_FACTION_FLAG_SET_IMAGE_SIG "83 EC 18 53 56 57 8B 3D ? ? ? ? 8B D9 85 FF 74 ? 8B CF E8 ? ? ? ? 68 ? ? ? ? 8D 4C 24 10"
 #define UNIT_CALC_ENGINE_HIT_POINTS_SIG "53 8B 5C 24 08 56 8B F1 8B 46 20 8B 80 88 00 00 00 C7 03 00 00 00 00 85 C0 75 0F 8B 44 24 10 5E 5B C7 00 00 00 00 00 C2 08 00 8B 46 20 55 57 33 FF 8B 80 88 00 00 00 8B 40 44 8B 68 68 E8"
 
 FnNewFactionLeader g_new_faction_leader = nullptr;
@@ -128,6 +134,8 @@ uintptr_t          g_region_trade_apply_addr = 0;
 uintptr_t          g_settlement_pre_change_hands_addr = 0;
 uintptr_t          g_character_kill_instant_addr = 0;
 uintptr_t          g_ai_recruit_region_pick_addr = 0;
+uintptr_t          g_hud_clan_button_init_addr = 0;
+FnHudFactionFlagSetImage g_hud_faction_flag_set_image = nullptr;
 static uintptr_t   g_max_units_init_insn_addr = 0;
 static int*        g_max_units_in_army = nullptr;
 static int*        g_max_units_in_navy = nullptr;
@@ -244,5 +252,7 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"EMPIREBATTLE::BUILDING setup (world matrix set)",    (void**)&g_building_world_matrix_set_addr, BUILDING_WORLD_MATRIX_SET_SIG},
     {"EMPIREBATTLE::BUILDING_LITE ctor (world matrix set)", (void**)&g_building_lite_world_matrix_set_addr, BUILDING_LITE_WORLD_MATRIX_SET_SIG},
     {"SHADOW_MAP_VIEW::update_shadow_near_far_distances",  (void**)&g_shadow_near_far_update_addr, SHADOW_NEAR_FAR_UPDATE_SIG},
+    {"UIDLL::HudClanButton::Initialise",                   (void**)&g_hud_clan_button_init_addr, HUD_CLAN_BUTTON_INIT_SIG},
+    {"UIDLL::HudClanButton faction flag set image",        (void**)&g_hud_faction_flag_set_image, HUD_FACTION_FLAG_SET_IMAGE_SIG},
     {nullptr, nullptr, nullptr}
 };
