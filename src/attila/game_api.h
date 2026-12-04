@@ -175,8 +175,9 @@ extern uintptr_t g_ai_recruit_region_pick_addr;
 extern uintptr_t g_hud_clan_button_init_addr;
 using FnHudFactionFlagSetImage = void(__thiscall*)(void* hud_clan_button);
 extern FnHudFactionFlagSetImage g_hud_faction_flag_set_image;
-// Re-applies the local faction's flag to the HUD faction button (campaign_ui.cpp).
-bool refresh_hud_faction_flag();
+// Re-applies the local faction's flag to every live HUD faction button (campaign_ui.cpp).
+// Returns how many buttons were refreshed.
+int refresh_hud_faction_flag();
 
 int* get_max_units_in_army();
 int* get_max_units_in_navy();

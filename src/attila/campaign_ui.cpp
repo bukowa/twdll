@@ -8,8 +8,10 @@
 #include "../common/signature_scanner.h"
 #include <MinHook.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
+#include <vector>
 #include <windows.h>
 
 using twdll::TW_CampaignUi;
@@ -181,19 +183,29 @@ void uninstall_settlement_slots_hook() {
 
 // ---- HUD faction button (button_clan) --------------------------------------
 // HudClanButton sets its flag image once, in Initialise; nothing refreshes it later.
-// The live callback is recorded here so faction:SetFlagPath can re-run the image setter.
-// No destructor hook (its byte pattern is shared by other callbacks): the HUD does not
-// outlive the campaign Lua state, so the pointer is cleared on uninstall, and the vtable
-// recorded at Initialise is checked again before every call.
-static twdll::TW_HudClanButton* g_hud_clan_button = nullptr;
-static void* g_hud_clan_button_vtable = nullptr;
+// The game creates more than one instance (the HUD button plus short-lived ones around
+// end turn), so every live instance is tracked: added in Initialise, removed in the
+// destructor. The destructor has no unique byte pattern; it is vtable slot 0, and the
+// vtable is the only pointer to Initialise (slot 1, signature-resolved) in the module.
+static std::vector<twdll::TW_HudClanButton*> g_hud_clan_buttons;
+static void** g_hud_clan_button_vtable = nullptr;   // resolved once per process
 static void* orig_hud_clan_button_init = nullptr;
+static void* orig_hud_clan_button_dtor = nullptr;
 static uintptr_t hud_clan_button_init_addr = 0;
+static uintptr_t hud_clan_button_dtor_addr = 0;
 
 static void RecordHudClanButton(void* callback) {
-    g_hud_clan_button = static_cast<twdll::TW_HudClanButton*>(callback);
-    g_hud_clan_button_vtable = g_hud_clan_button->m_vtable;
-    Log("[twdll] HudClanButton initialised - 0x%08X", reinterpret_cast<uintptr_t>(callback));
+    auto* button = static_cast<twdll::TW_HudClanButton*>(callback);
+    if (std::find(g_hud_clan_buttons.begin(), g_hud_clan_buttons.end(), button) == g_hud_clan_buttons.end())
+        g_hud_clan_buttons.push_back(button);
+    Log("[twdll] HudClanButton initialised - 0x%08X (%u live)",
+        reinterpret_cast<uintptr_t>(callback), static_cast<unsigned int>(g_hud_clan_buttons.size()));
+}
+
+static void ForgetHudClanButton(void* callback) {
+    auto it = std::find(g_hud_clan_buttons.begin(), g_hud_clan_buttons.end(),
+                        static_cast<twdll::TW_HudClanButton*>(callback));
+    if (it != g_hud_clan_buttons.end()) g_hud_clan_buttons.erase(it);
 }
 
 __declspec(naked) static void HookedHudClanButtonInit() {
@@ -207,53 +219,104 @@ __declspec(naked) static void HookedHudClanButtonInit() {
     }
 }
 
-void install_hud_clan_button_hook() {
+__declspec(naked) static void HookedHudClanButtonDtor() {
+    __asm {
+        pushad
+        push ecx
+        call ForgetHudClanButton
+        add esp, 4
+        popad
+        jmp dword ptr [orig_hud_clan_button_dtor]
+    }
+}
+
+// The HudClanButton vtable: the only 4-aligned pointer to Initialise in the module
+// (Initialise is slot 1). Returns nullptr if there is none or more than one.
+static void** find_hud_clan_button_vtable(uintptr_t base, size_t size, uintptr_t init_addr) {
+    void** found = nullptr;
+    for (uintptr_t p = base; p + sizeof(uint32_t) <= base + size; p += sizeof(uint32_t)) {
+        if (*reinterpret_cast<const uint32_t*>(p) != static_cast<uint32_t>(init_addr)) continue;
+        if (found) return nullptr;
+        found = reinterpret_cast<void**>(p - sizeof(void*));
+    }
+    return found;
+}
+
+static void remove_hud_clan_button_hook_at(uintptr_t& addr) {
+    if (!addr) return;
+    MH_DisableHook(reinterpret_cast<void*>(addr));
+    MH_RemoveHook(reinterpret_cast<void*>(addr));
+    addr = 0;
+}
+
+void install_hud_clan_button_hook(uintptr_t base, size_t size) {
     const char* label = "HUD_CLAN_BUTTON";
 
     if (!g_hud_clan_button_init_addr) {
         Log("[twdll] [%s] signature not resolved", label);
         return;
     }
-    hud_clan_button_init_addr = g_hud_clan_button_init_addr;
+    if (!g_hud_clan_button_vtable)
+        g_hud_clan_button_vtable = find_hud_clan_button_vtable(base, size, g_hud_clan_button_init_addr);
+    if (!g_hud_clan_button_vtable || !g_hud_clan_button_vtable[0]) {
+        Log("[twdll] [%s] vtable not found (no single pointer to Initialise); HUD flag refresh disabled", label);
+        g_hud_clan_button_vtable = nullptr;
+        return;
+    }
 
-    MH_STATUS mhs = MH_CreateHook(reinterpret_cast<void*>(hud_clan_button_init_addr),
+    uintptr_t init_addr = g_hud_clan_button_init_addr;
+    uintptr_t dtor_addr = reinterpret_cast<uintptr_t>(g_hud_clan_button_vtable[0]);
+
+    MH_STATUS mhs = MH_CreateHook(reinterpret_cast<void*>(init_addr),
                                   reinterpret_cast<void*>(HookedHudClanButtonInit),
                                   reinterpret_cast<void**>(&orig_hud_clan_button_init));
     if (mhs != MH_OK) {
-        Log("[twdll] [%s] MH_CreateHook failed (%d)", label, mhs);
-        hud_clan_button_init_addr = 0;
+        Log("[twdll] [%s] MH_CreateHook (Initialise) failed (%d)", label, mhs);
         return;
     }
+    hud_clan_button_init_addr = init_addr;
 
-    mhs = MH_EnableHook(reinterpret_cast<void*>(hud_clan_button_init_addr));
+    mhs = MH_CreateHook(reinterpret_cast<void*>(dtor_addr),
+                        reinterpret_cast<void*>(HookedHudClanButtonDtor),
+                        reinterpret_cast<void**>(&orig_hud_clan_button_dtor));
     if (mhs != MH_OK) {
-        Log("[twdll] [%s] MH_EnableHook failed (%d)", label, mhs);
+        Log("[twdll] [%s] MH_CreateHook (destructor) failed (%d)", label, mhs);
+        remove_hud_clan_button_hook_at(hud_clan_button_init_addr);
+        return;
+    }
+    hud_clan_button_dtor_addr = dtor_addr;
+
+    // Destructor first, so no instance can be recorded without its removal being tracked.
+    if (MH_EnableHook(reinterpret_cast<void*>(dtor_addr)) != MH_OK ||
+        MH_EnableHook(reinterpret_cast<void*>(init_addr)) != MH_OK) {
+        Log("[twdll] [%s] MH_EnableHook failed", label);
+        remove_hud_clan_button_hook_at(hud_clan_button_init_addr);
+        remove_hud_clan_button_hook_at(hud_clan_button_dtor_addr);
         return;
     }
 
-    Log("[twdll] [%s] hook installed OK at 0x%08X", label, static_cast<unsigned int>(hud_clan_button_init_addr));
+    Log("[twdll] [%s] hooks installed OK: Initialise 0x%08X, destructor 0x%08X (vtable 0x%08X)", label,
+        static_cast<unsigned int>(init_addr), static_cast<unsigned int>(dtor_addr),
+        reinterpret_cast<uintptr_t>(g_hud_clan_button_vtable));
 }
 
 void uninstall_hud_clan_button_hook() {
-    if (hud_clan_button_init_addr) {
-        MH_DisableHook(reinterpret_cast<void*>(hud_clan_button_init_addr));
-        MH_RemoveHook(reinterpret_cast<void*>(hud_clan_button_init_addr));
-        hud_clan_button_init_addr = 0;
-    }
+    remove_hud_clan_button_hook_at(hud_clan_button_init_addr);
+    remove_hud_clan_button_hook_at(hud_clan_button_dtor_addr);
     orig_hud_clan_button_init = nullptr;
-    g_hud_clan_button = nullptr;
-    g_hud_clan_button_vtable = nullptr;
+    orig_hud_clan_button_dtor = nullptr;
+    g_hud_clan_buttons.clear();
 }
 
-bool refresh_hud_faction_flag() {
-    if (!g_hud_clan_button || !g_hud_faction_flag_set_image) return false;
-    if (g_hud_clan_button->m_vtable != g_hud_clan_button_vtable || !g_hud_clan_button->m_component) {
-        Log("[twdll] refresh_hud_faction_flag: recorded HudClanButton is no longer valid");
-        g_hud_clan_button = nullptr;
-        return false;
+int refresh_hud_faction_flag() {
+    if (!g_hud_faction_flag_set_image || !g_hud_clan_button_vtable) return 0;
+    int refreshed = 0;
+    for (auto* button : g_hud_clan_buttons) {
+        if (button->m_vtable != static_cast<void*>(g_hud_clan_button_vtable) || !button->m_component) continue;
+        g_hud_faction_flag_set_image(button);
+        ++refreshed;
     }
-    g_hud_faction_flag_set_image(g_hud_clan_button);
-    return true;
+    return refreshed;
 }
 
 /***

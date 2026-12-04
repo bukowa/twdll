@@ -129,9 +129,9 @@ static int SetFlagPath(lua_State* L) {
         return 1;
     }
     g_ca_string_assign(&faction->m_flag_and_colours.m_flag_path, path);
-    bool hud = refresh_hud_faction_flag();
-    Log("[twdll] faction:SetFlagPath: 0x%08X -> '%s' (HUD button %s)",
-        reinterpret_cast<uintptr_t>(faction), path, hud ? "refreshed" : "not captured");
+    int hud = refresh_hud_faction_flag();
+    Log("[twdll] faction:SetFlagPath: 0x%08X -> '%s' (%d HUD faction button(s) refreshed)",
+        reinterpret_cast<uintptr_t>(faction), path, hud);
     l_pushboolean(L, 1);
     return 1;
 }
