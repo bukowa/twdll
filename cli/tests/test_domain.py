@@ -178,3 +178,27 @@ def test_ghidra_registries_cover_all_binaries() -> None:
     assert set(ANALYZE_PASSES) == expected
     assert set(ENRICH_PASSES) == expected
     assert set(EXTRACT_PASSES) == expected
+
+
+def test_save_ghidra_projects_config_and_extract_paths(tmp_path: Path) -> None:
+    ctx = WorkspaceContext.from_root(tmp_path)
+    assert ctx.config.save_ghidra_projects is False
+    assert ctx.paths.extract_ghidra_gpr_path(BinaryName.ATTILA_LINUX_64) == (
+        ctx.paths.extract_dir / "attila_linux_64.gpr"
+    )
+    assert ctx.paths.extract_ghidra_rep_dir(BinaryName.ATTILA_LINUX_64) == (
+        ctx.paths.extract_dir / "attila_linux_64.rep"
+    )
+
+    ctx.paths.config_file.write_text(
+        'targets = ["attila_windows_32"]\nsave_ghidra_projects = true\n',
+        encoding="utf-8",
+    )
+    assert WorkspaceContext.from_root(tmp_path).config.save_ghidra_projects is True
+
+    ctx.paths.config_file.write_text(
+        'targets = ["attila_windows_32"]\nsave_ghidra_projects = "yes"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="save_ghidra_projects"):
+        WorkspaceContext.from_root(tmp_path)

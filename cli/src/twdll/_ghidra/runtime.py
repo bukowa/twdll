@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from collections import Counter
@@ -653,25 +654,60 @@ def open_ghidra_program_readonly(
             project_data.close()
 
 
+def launch_ghidra_gui(ctx: WorkspaceContext, gpr_path: Path) -> Path:
+    """Launch the configured Ghidra GUI (`ghidraRun`) on `gpr_path` in a detached process."""
+    ghidra_dir, java_home = require_ghidra_toolchain(ctx)
+    launcher_name = "ghidraRun.bat" if ctx.host_os is HostOS.WINDOWS else "ghidraRun"
+    launcher = ghidra_dir / launcher_name
+    if not launcher.is_file():
+        msg = f"Ghidra GUI launcher not found: {launcher}"
+        raise FileNotFoundError(msg)
+    env = os.environ.copy()
+    env["JAVA_HOME"] = str(java_home)
+    env["JAVA_HOME_OVERRIDE"] = str(java_home)
+    subprocess.Popen(
+        [str(launcher), str(gpr_path.resolve())],
+        env=env,
+        start_new_session=True,
+    )
+    return launcher
+
+
 @contextmanager
 def open_ghidra_program_copy(
     gpr_path: Path,
     rep_dir: Path,
     program_name: str,
     host_os: HostOS,
+    *,
+    save_to: tuple[Path, Path] | None = None,
+    save_comment: str = "twdll enriched analysis",
 ) -> Generator[Any]:
     """Copy a `.gpr`/`.rep` project into `ghidra_temp_dir` and yield its open `ProgramDB`."""
     import pyghidra
 
     pyg = cast("Any", pyghidra)
+    saved = False
     with ghidra_temp_dir(host_os) as tmp_dir:
-        shutil.copy2(gpr_path, tmp_dir / gpr_path.name)
-        shutil.copytree(rep_dir, tmp_dir / rep_dir.name)
+        tmp_gpr = tmp_dir / gpr_path.name
+        tmp_rep = tmp_dir / rep_dir.name
+        shutil.copy2(gpr_path, tmp_gpr)
+        shutil.copytree(rep_dir, tmp_rep)
         with (
             pyg.open_project(tmp_dir, gpr_path.stem, create=False) as project,
             pyg.program_context(project, f"/{program_name}") as program,
         ):
             try:
                 yield program
+                if save_to is not None:
+                    monitor = jclass("ghidra.util.task.TaskMonitor").DUMMY
+                    program.save(save_comment, monitor)
+                    saved = True
             finally:
                 clear_program_dwarf_types(program)
+        if saved and save_to is not None:
+            dst_gpr, dst_rep = save_to
+            dst_gpr.parent.mkdir(parents=True, exist_ok=True)
+            remove_ghidra_project(dst_gpr, dst_rep)
+            shutil.move(str(tmp_gpr), str(dst_gpr))
+            shutil.move(str(tmp_rep), str(dst_rep))

@@ -84,9 +84,13 @@ def _escape_toml_path(path: Path | None) -> str:
 def format_config_toml(config: WorkspaceConfig) -> str:
     """Serialize `WorkspaceConfig` to deterministic TOML."""
     targets_toml = ", ".join(f'"{t.value}"' for t in config.targets)
+    save_ghidra_toml = "true" if config.save_ghidra_projects else "false"
     lines = [
         "# Selected 32-bit target binaries (attila_linux_64 reference is always included)",
         f"targets = [{targets_toml}]",
+        "# Save enriched Ghidra projects during extract for manual GUI browsing (~5 GB for",
+        "# attila_linux_64); leave false if you do not plan to browse databases manually in Ghidra",
+        f"save_ghidra_projects = {save_ghidra_toml}",
         "",
         "[binaries]",
         "# Optional explicit file paths (auto-discovered from Steam if empty)",

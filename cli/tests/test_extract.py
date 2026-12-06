@@ -230,7 +230,7 @@ def _install_extract_fakes(
     pseudocode_status: DecompileStatus = DecompileStatus.OK,
     dwarf_func_addr: int | None = 0x401000,
 ) -> dict[str, int]:
-    calls = {"start": 0, "dwarf_passes": 0}
+    calls = {"start": 0, "dwarf_passes": 0, "save_to": 0, "launch": 0}
 
     def _fake_start(_ctx: WorkspaceContext, *, redirect_stdout: bool = False) -> Path:
         _ = redirect_stdout
@@ -239,9 +239,26 @@ def _install_extract_fakes(
 
     @contextmanager
     def _fake_open_copy(
-        _gpr: Path, _rep: Path, _name: str, _host_os: HostOS
+        _gpr: Path,
+        _rep: Path,
+        _name: str,
+        _host_os: HostOS,
+        *,
+        save_to: tuple[Path, Path] | None = None,
+        save_comment: str = "twdll enriched analysis",
     ) -> Generator[_FakeProgram]:
+        _ = save_comment
         yield _FakeProgram(image_base=image_base, pointer_size=pointer_size)
+        if save_to is not None:
+            calls["save_to"] += 1
+            dst_gpr, dst_rep = save_to
+            dst_gpr.parent.mkdir(parents=True, exist_ok=True)
+            dst_gpr.write_text("enriched-gpr", encoding="utf-8")
+            dst_rep.mkdir(parents=True, exist_ok=True)
+
+    def _fake_launch(_ctx: WorkspaceContext, gpr_path: Path) -> Path:
+        calls["launch"] += 1
+        return gpr_path
 
     def _fake_enrich_p1(_prog: Any, _db: Path) -> PassStats:
         calls["dwarf_passes"] += 1
@@ -250,6 +267,7 @@ def _install_extract_fakes(
     extract_tuple = (_fake_core_tables_pass, _make_fake_pseudocode_pass(pseudocode_status))
     monkeypatch.setattr(extract_mod, "start_ghidra", _fake_start)
     monkeypatch.setattr(extract_mod, "open_ghidra_program_copy", _fake_open_copy)
+    monkeypatch.setattr(extract_mod, "launch_ghidra_gui", _fake_launch)
     monkeypatch.setattr(extract_mod, "collect_program_function_addresses", _fake_collect_addrs)
     monkeypatch.setattr(
         extract_mod,
@@ -389,3 +407,140 @@ def test_cli_extract_json_and_error_handling(
     )
     assert bad.exit_code == 1
     assert "Error:" in bad.output
+
+
+def test_extract_save_ghidra_project_from_config_and_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    _stage_analyzed_binary(ctx, BinaryName.ATTILA_LINUX_64)
+    _stage_fake_dwarf_exporter(ctx)
+    calls = _install_extract_fakes(monkeypatch, pointer_size=8, dwarf_func_addr=0x401000)
+
+    # Default config has save_ghidra_projects=False -> no enriched project saved.
+    first = extract_mod.extract(ctx, (BinaryName.ATTILA_LINUX_64,))
+    assert first.targets[0].ghidra_project_path is None
+    assert calls["save_to"] == 0
+    assert not ctx.paths.extract_ghidra_gpr_path(BinaryName.ATTILA_LINUX_64).exists()
+
+    # Explicitly enabling save_ghidra_project on already-extracted DB builds only the Ghidra copy.
+    second = extract_mod.extract(ctx, (BinaryName.ATTILA_LINUX_64,), save_ghidra_project=True)
+    assert second.targets[0].skipped is True
+    assert second.targets[0].ghidra_project_path == ctx.paths.extract_ghidra_gpr_path(
+        BinaryName.ATTILA_LINUX_64
+    )
+    assert calls["save_to"] == 1
+    assert calls["dwarf_passes"] == 2
+
+    # Config save_ghidra_projects=True saves on forced extract; False override skips saving.
+    ctx_save = replace(ctx, config=replace(ctx.config, save_ghidra_projects=True))
+    forced = extract_mod.extract(ctx_save, (BinaryName.ATTILA_LINUX_64,), force=True)
+    assert forced.targets[0].ghidra_project_path is not None
+    assert calls["save_to"] == 2
+
+    skipped_save = extract_mod.extract(
+        ctx_save, (BinaryName.ATTILA_LINUX_64,), force=True, save_ghidra_project=False
+    )
+    assert skipped_save.targets[0].ghidra_project_path is None
+    assert calls["save_to"] == 2
+
+
+@pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
+def test_open_ghidra_builds_on_demand_and_launches(
+    tmp_path: Path,
+    host_os: HostOS,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(tmp_path, host_os=host_os)
+    _stage_analyzed_binary(ctx, BinaryName.ATTILA_LINUX_64)
+    _stage_fake_dwarf_exporter(ctx)
+    calls = _install_extract_fakes(monkeypatch, pointer_size=8, dwarf_func_addr=0x401000)
+
+    first = extract_mod.open_ghidra(ctx, BinaryName.ATTILA_LINUX_64)
+    assert first.built is True
+    assert first.project_path == ctx.paths.extract_ghidra_gpr_path(BinaryName.ATTILA_LINUX_64)
+    assert calls["start"] == 1
+    assert calls["dwarf_passes"] == 1
+    assert calls["save_to"] == 1
+    assert calls["launch"] == 1
+
+    # Second open reuses existing enriched project without starting headless JVM.
+    second = extract_mod.open_ghidra(ctx, BinaryName.ATTILA_LINUX_64)
+    assert second.built is False
+    assert calls["start"] == 1
+    assert calls["launch"] == 2
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    cli_res = runner.invoke(
+        app,
+        [
+            "--ghidra-dir",
+            str(ctx.config.toolchain.ghidra_dir),
+            "--java-home",
+            str(ctx.config.toolchain.java_home),
+            "open",
+            BinaryName.ATTILA_LINUX_64.value,
+            "--json",
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    payload = json.loads(cli_res.stdout)
+    assert payload["binary"] == BinaryName.ATTILA_LINUX_64.value
+    assert payload["built"] is False
+
+
+def test_pass4_inline_comments_use_post_comment_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    from twdll._ghidra.enrich_passes.dwarf_locals import _apply_inline_comments
+    from twdll._ghidra.runtime import StatsCollector
+    from twdll.domain import DwarfInlineRow
+
+    recorded: list[tuple[str, str]] = []
+
+    class _FakeCommentType:
+        PRE = "PRE"
+        POST = "POST"
+
+    class _FakeCodeUnit:
+        def setComment(self, ctype: str, text: str) -> None:
+            recorded.append((ctype, text))
+
+    class _FakeListing:
+        def getCodeUnitAt(self, _addr: int) -> _FakeCodeUnit:
+            return _FakeCodeUnit()
+
+    class _FakeSpace:
+        def getAddress(self, val: int) -> int:
+            return val
+
+    class _FakeAddrFactory:
+        def getDefaultAddressSpace(self) -> _FakeSpace:
+            return _FakeSpace()
+
+    class _FakeProgram:
+        def getListing(self) -> _FakeListing:
+            return _FakeListing()
+
+        def getAddressFactory(self) -> _FakeAddrFactory:
+            return _FakeAddrFactory()
+
+    monkeypatch.setattr(
+        "twdll._ghidra.runtime.jclass",
+        lambda _name: _FakeCommentType,
+    )
+    stats = StatsCollector(DwarfPassName.PASS4_LOCALS)
+    inlines = (
+        DwarfInlineRow(
+            inline_id=1,
+            caller_function_id=1,
+            callee_function_id=2,
+            callee_name="EMPIREBATTLE::UNIT::centre",
+            start_address=0x401000,
+            end_address=0x401010,
+            call_file="/TW/Source/Unit.h",
+            call_line=42,
+        ),
+    )
+    _apply_inline_comments(_FakeProgram(), inlines, stats)
+    assert recorded == [("POST", "inline EMPIREBATTLE::UNIT::centre @ /TW/Source/Unit.h:42")]

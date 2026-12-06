@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
+import tempfile
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from twdll import database
 from twdll._ghidra import (
@@ -15,7 +18,9 @@ from twdll._ghidra import (
     EXTRACT_PASSES,
     build_injection_report_from_passes,
     collect_program_function_addresses,
+    launch_ghidra_gui,
     open_ghidra_program_copy,
+    remove_ghidra_project,
     require_ghidra_toolchain,
     start_ghidra,
 )
@@ -28,6 +33,7 @@ from twdll.domain import (
     ExtractPassName,
     ExtractResult,
     ExtractTargetResult,
+    OpenGhidraResult,
     PassStats,
     ProgressCallback,
     ProgressEvent,
@@ -40,7 +46,7 @@ from twdll.domain import (
     resolve_dwarf_exporter,
 )
 
-__all__ = ["extract"]
+__all__ = ["extract", "open_ghidra"]
 
 
 def _emit(
@@ -77,6 +83,13 @@ def _is_analyze_ready(ctx: WorkspaceContext, binary: BinaryName, expected_sha256
         gpr_path.is_file()
         and rep_dir.is_dir()
         and is_analyze_meta_valid(meta_path, binary, expected_sha256)
+    )
+
+
+def _is_enriched_ghidra_ready(ctx: WorkspaceContext, binary: BinaryName) -> bool:
+    return (
+        ctx.paths.extract_ghidra_gpr_path(binary).is_file()
+        and ctx.paths.extract_ghidra_rep_dir(binary).is_dir()
     )
 
 
@@ -122,6 +135,53 @@ def _pseudocode_counts(extract_stats: Sequence[PassStats]) -> tuple[int, int, in
     return 0, 0, 0, 0, 0
 
 
+def _run_dwarf_exporter(
+    ctx: WorkspaceContext,
+    binary: BinaryName,
+    db_path: Path,
+    prefix: str,
+    on_progress: ProgressCallback,
+) -> None:
+    exporter = resolve_dwarf_exporter(ctx)
+    _emit(
+        on_progress,
+        f"{prefix}: exporting DWARF via {exporter.name}...",
+        task_key="extract_detail",
+    )
+    subprocess.run(
+        [str(exporter), str(ctx.paths.staged_binary_path(binary)), str(db_path)],
+        check=True,
+    )
+
+
+def _run_enrich_passes(
+    program: Any,
+    binary: BinaryName,
+    dwarf_db_path: Path,
+    prefix: str,
+    on_progress: ProgressCallback,
+) -> list[PassStats]:
+    spec = BINARY_SPECS[binary]
+    if spec.has_dwarf:
+        initial_addrs = collect_program_function_addresses(program)
+        if database.count_function_dwarf_overlap(dwarf_db_path, initial_addrs) == 0:
+            image_base = Address(int(program.getImageBase().getOffset()))
+            msg = (
+                f"Zero address overlap between Ghidra functions and DWARF symbols for "
+                f"{binary.value} (image_base=0x{int(image_base):x})."
+            )
+            raise RuntimeError(msg)
+    enrich_stats: list[PassStats] = []
+    for enrich_fn in ENRICH_PASSES[binary]:
+        _emit(
+            on_progress,
+            f"{prefix}: {enrich_fn.__name__}...",
+            task_key="extract_detail",
+        )
+        enrich_stats.append(enrich_fn(program, dwarf_db_path))
+    return enrich_stats
+
+
 def _run_program_passes(
     ctx: WorkspaceContext,
     binary: BinaryName,
@@ -130,32 +190,34 @@ def _run_program_passes(
     on_progress: ProgressCallback,
     max_payload_mb: int = 512,
     decompile_timeout: int = 30,
+    save_ghidra_project: bool = False,
 ) -> tuple[Address, int, str | None, tuple[int, int, int, int, int]]:
     spec = BINARY_SPECS[binary]
     staged_path = ctx.paths.staged_binary_path(binary)
     gpr_path = ctx.paths.ghidra_gpr_path(binary)
     rep_dir = ctx.paths.ghidra_rep_dir(binary)
-    enrich_stats: list[PassStats] = []
     extract_stats: list[PassStats] = []
+    save_to = (
+        (ctx.paths.extract_ghidra_gpr_path(binary), ctx.paths.extract_ghidra_rep_dir(binary))
+        if save_ghidra_project
+        else None
+    )
 
-    with open_ghidra_program_copy(gpr_path, rep_dir, staged_path.name, ctx.host_os) as program:
+    copy_cm = (
+        open_ghidra_program_copy(
+            gpr_path,
+            rep_dir,
+            staged_path.name,
+            ctx.host_os,
+            save_to=save_to,
+        )
+        if save_to is not None
+        else open_ghidra_program_copy(gpr_path, rep_dir, staged_path.name, ctx.host_os)
+    )
+    with copy_cm as program:
         image_base = Address(int(program.getImageBase().getOffset()))
         pointer_size = int(program.getDefaultPointerSize())
-        if spec.has_dwarf:
-            initial_addrs = collect_program_function_addresses(program)
-            if database.count_function_dwarf_overlap(staging_path, initial_addrs) == 0:
-                msg = (
-                    f"Zero address overlap between Ghidra functions and DWARF symbols for "
-                    f"{binary.value} (image_base=0x{int(image_base):x})."
-                )
-                raise RuntimeError(msg)
-        for enrich_fn in ENRICH_PASSES[binary]:
-            _emit(
-                on_progress,
-                f"{prefix}: {enrich_fn.__name__}...",
-                task_key="extract_detail",
-            )
-            enrich_stats.append(enrich_fn(program, staging_path))
+        enrich_stats = _run_enrich_passes(program, binary, staging_path, prefix, on_progress)
         with database.ExtractStagingWriter(staging_path) as writer:
             for extract_fn in EXTRACT_PASSES[binary]:
                 extract_stats.append(
@@ -178,6 +240,56 @@ def _run_program_passes(
     return image_base, pointer_size, dwarf_report, _pseudocode_counts(extract_stats)
 
 
+def _build_enriched_ghidra_project(
+    ctx: WorkspaceContext,
+    binary: BinaryName,
+    expected_sha256: str,
+    prefix: str,
+    on_progress: ProgressCallback,
+) -> Path:
+    """Create `.twdll/extract/<binary>.gpr`/`.rep` from `.twdll/analyze/` plus `ENRICH_PASSES`."""
+    dst_gpr = ctx.paths.extract_ghidra_gpr_path(binary)
+    dst_rep = ctx.paths.extract_ghidra_rep_dir(binary)
+    src_gpr = ctx.paths.ghidra_gpr_path(binary)
+    src_rep = ctx.paths.ghidra_rep_dir(binary)
+    spec = BINARY_SPECS[binary]
+
+    if not ENRICH_PASSES[binary]:
+        dst_gpr.parent.mkdir(parents=True, exist_ok=True)
+        remove_ghidra_project(dst_gpr, dst_rep)
+        shutil.copy2(src_gpr, dst_gpr)
+        shutil.copytree(src_rep, dst_rep)
+        return dst_gpr
+
+    existing_db = ctx.paths.extract_db_path(binary)
+    staged_path = ctx.paths.staged_binary_path(binary)
+    if database.is_extract_db_complete(existing_db, expected_sha256):
+        with open_ghidra_program_copy(
+            src_gpr,
+            src_rep,
+            staged_path.name,
+            ctx.host_os,
+            save_to=(dst_gpr, dst_rep),
+        ) as program:
+            _run_enrich_passes(program, binary, existing_db, prefix, on_progress)
+        return dst_gpr
+
+    with tempfile.TemporaryDirectory(prefix="twdll_dwarf_enrich_") as tmp_str:
+        tmp_db = Path(tmp_str) / f"{binary.value}.sqlite"
+        database.init_extract_staging_db(tmp_db, include_dwarf=spec.has_dwarf)
+        if spec.has_dwarf:
+            _run_dwarf_exporter(ctx, binary, tmp_db, prefix, on_progress)
+        with open_ghidra_program_copy(
+            src_gpr,
+            src_rep,
+            staged_path.name,
+            ctx.host_os,
+            save_to=(dst_gpr, dst_rep),
+        ) as program:
+            _run_enrich_passes(program, binary, tmp_db, prefix, on_progress)
+    return dst_gpr
+
+
 def _extract_single_binary(
     ctx: WorkspaceContext,
     binary: BinaryName,
@@ -186,6 +298,7 @@ def _extract_single_binary(
     on_progress: ProgressCallback,
     max_payload_mb: int = 512,
     decompile_timeout: int = 30,
+    save_ghidra_project: bool = False,
 ) -> ExtractTargetResult:
     index, total = progress_pos
     prefix = f"[{index}/{total}] {binary.value}"
@@ -197,16 +310,7 @@ def _extract_single_binary(
     _emit(on_progress, f"{prefix}: extracting...", completed=index - 1, total=total)
     database.init_extract_staging_db(staging_path, include_dwarf=spec.has_dwarf)
     if spec.has_dwarf:
-        exporter = resolve_dwarf_exporter(ctx)
-        _emit(
-            on_progress,
-            f"{prefix}: exporting DWARF via {exporter.name}...",
-            task_key="extract_detail",
-        )
-        subprocess.run(
-            [str(exporter), str(ctx.paths.staged_binary_path(binary)), str(staging_path)],
-            check=True,
-        )
+        _run_dwarf_exporter(ctx, binary, staging_path, prefix, on_progress)
 
     image_base, pointer_size, dwarf_report_json, counts = _run_program_passes(
         ctx,
@@ -216,6 +320,7 @@ def _extract_single_binary(
         on_progress,
         max_payload_mb=max_payload_mb,
         decompile_timeout=decompile_timeout,
+        save_ghidra_project=save_ghidra_project,
     )
     funcs_total, ok_cnt, timeout_cnt, err_cnt, skip_cnt = counts
     if funcs_total > 0 and ok_cnt == 0:
@@ -251,15 +356,25 @@ def _extract_single_binary(
         pseudocode_timeout=timeout_cnt,
         pseudocode_error=err_cnt,
         pseudocode_skipped=skip_cnt,
+        ghidra_project_path=(
+            ctx.paths.extract_ghidra_gpr_path(binary) if save_ghidra_project else None
+        ),
     )
 
 
-def _skipped_result(ctx: WorkspaceContext, binary: BinaryName) -> ExtractTargetResult:
+def _skipped_result(
+    ctx: WorkspaceContext,
+    binary: BinaryName,
+    *,
+    ghidra_project_path: Path | None = None,
+    duration_seconds: float = 0.0,
+) -> ExtractTargetResult:
     return ExtractTargetResult(
         binary=binary,
         db_path=ctx.paths.extract_db_path(binary),
         skipped=True,
-        duration_seconds=0.0,
+        duration_seconds=duration_seconds,
+        ghidra_project_path=ghidra_project_path,
     )
 
 
@@ -268,6 +383,7 @@ def extract(
     binaries: tuple[BinaryName, ...] = (),
     *,
     force: bool = False,
+    save_ghidra_project: bool | None = None,
     redirect_java_stdout: bool = False,
     on_progress: ProgressCallback = noop_progress,
     max_payload_mb: int = 512,
@@ -288,6 +404,9 @@ def extract(
                 f"run 'twdll analyze {binary.value}' first."
             )
 
+    should_save_ghidra = (
+        ctx.config.save_ghidra_projects if save_ghidra_project is None else save_ghidra_project
+    )
     skippable = {
         binary: (
             not force
@@ -295,7 +414,16 @@ def extract(
         )
         for binary in targets
     }
-    if not all(skippable.values()):
+    needs_ghidra_only = {
+        binary: (
+            skippable[binary] and should_save_ghidra and not _is_enriched_ghidra_ready(ctx, binary)
+        )
+        for binary in targets
+    }
+    needs_jvm = any(not skippable[b] for b in targets) or any(
+        needs_ghidra_only[b] and bool(ENRICH_PASSES[b]) for b in targets
+    )
+    if needs_jvm:
         ghidra_dir = start_ghidra(ctx, redirect_stdout=redirect_java_stdout)
         _emit(on_progress, f"Starting Ghidra ({ghidra_dir})...")
 
@@ -303,13 +431,43 @@ def extract(
     results: list[ExtractTargetResult] = []
     for idx, binary in enumerate(targets, start=1):
         if skippable[binary]:
+            if needs_ghidra_only[binary]:
+                started = time.monotonic()
+                prefix = f"[{idx}/{total}] {binary.value}"
+                _emit(
+                    on_progress,
+                    f"{prefix}: saving enriched Ghidra project...",
+                    completed=idx - 1,
+                    total=total,
+                )
+                proj_path = _build_enriched_ghidra_project(
+                    ctx, binary, hashes[binary], prefix, on_progress
+                )
+                dur = round(time.monotonic() - started, 2)
+                _emit(
+                    on_progress,
+                    f"{prefix}: saved Ghidra project ({dur:.2f}s)",
+                    completed=idx,
+                    total=total,
+                )
+                results.append(
+                    _skipped_result(
+                        ctx, binary, ghidra_project_path=proj_path, duration_seconds=dur
+                    )
+                )
+                continue
             _emit(
                 on_progress,
                 f"[{idx}/{total}] {binary.value}: skipped (already extracted)",
                 completed=idx,
                 total=total,
             )
-            results.append(_skipped_result(ctx, binary))
+            existing_proj = (
+                ctx.paths.extract_ghidra_gpr_path(binary)
+                if _is_enriched_ghidra_ready(ctx, binary)
+                else None
+            )
+            results.append(_skipped_result(ctx, binary, ghidra_project_path=existing_proj))
             continue
         results.append(
             _extract_single_binary(
@@ -320,6 +478,50 @@ def extract(
                 on_progress,
                 max_payload_mb=max_payload_mb,
                 decompile_timeout=decompile_timeout,
+                save_ghidra_project=should_save_ghidra,
             )
         )
     return ExtractResult(targets=tuple(results))
+
+
+def open_ghidra(
+    ctx: WorkspaceContext,
+    binary: BinaryName,
+    *,
+    redirect_java_stdout: bool = False,
+    on_progress: ProgressCallback = noop_progress,
+) -> OpenGhidraResult:
+    """Open `.twdll/extract/<binary>.gpr` in Ghidra GUI, building it from analyze if needed."""
+    require_ghidra_toolchain(ctx)
+    started = time.monotonic()
+    gpr_path = ctx.paths.extract_ghidra_gpr_path(binary)
+    built = False
+
+    if not _is_enriched_ghidra_ready(ctx, binary):
+        staged = ctx.paths.staged_binary_path(binary)
+        if not staged.is_file():
+            raise FileNotFoundError(f"Staged binary not found for {binary.value}: {staged}")
+        expected_sha256 = _require_sha256(staged)
+        if not _is_analyze_ready(ctx, binary, expected_sha256):
+            raise FileNotFoundError(
+                f"Analyzed Ghidra project not found or stale for {binary.value}; "
+                f"run 'twdll analyze {binary.value}' first."
+            )
+        if ENRICH_PASSES[binary]:
+            ghidra_dir = start_ghidra(ctx, redirect_stdout=redirect_java_stdout)
+            _emit(on_progress, f"Starting Ghidra ({ghidra_dir})...")
+        _emit(on_progress, f"{binary.value}: building enriched Ghidra project...")
+        gpr_path = _build_enriched_ghidra_project(
+            ctx, binary, expected_sha256, binary.value, on_progress
+        )
+        built = True
+
+    _emit(on_progress, f"{binary.value}: launching Ghidra GUI...")
+    launch_ghidra_gui(ctx, gpr_path)
+    duration = round(time.monotonic() - started, 2)
+    return OpenGhidraResult(
+        binary=binary,
+        project_path=gpr_path,
+        built=built,
+        duration_seconds=duration,
+    )

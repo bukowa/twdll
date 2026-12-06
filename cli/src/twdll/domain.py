@@ -361,6 +361,12 @@ class WorkspacePaths:
     def extract_staging_db_path(self, binary: BinaryName) -> Path:
         return self.extract_dir / f"{binary.value}{FileSuffix.SQLITE_STAGING.value}"
 
+    def extract_ghidra_gpr_path(self, binary: BinaryName) -> Path:
+        return self.extract_dir / f"{binary.value}{FileSuffix.GHIDRA_GPR.value}"
+
+    def extract_ghidra_rep_dir(self, binary: BinaryName) -> Path:
+        return self.extract_dir / f"{binary.value}{FileSuffix.GHIDRA_REP.value}"
+
 
 def serialize_value(value: object) -> object:
     """Convert domain objects (`Path`, `StrEnum`, dataclasses, tuples) to JSON-ready primitives."""
@@ -405,6 +411,7 @@ def _default_binary_paths() -> dict[BinaryName, Path | None]:
 @dataclass(frozen=True, slots=True)
 class WorkspaceConfig:
     targets: tuple[BinaryName, ...] = SELECTABLE_TARGETS
+    save_ghidra_projects: bool = False
     binaries: dict[BinaryName, Path | None] = field(default_factory=_default_binary_paths)
     toolchain: ToolchainConfig = field(default_factory=ToolchainConfig)
 
@@ -668,6 +675,18 @@ class ExtractTargetResult:
     pseudocode_timeout: int = 0
     pseudocode_error: int = 0
     pseudocode_skipped: int = 0
+    ghidra_project_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class OpenGhidraResult:
+    binary: BinaryName
+    project_path: Path
+    built: bool = False
+    duration_seconds: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        return to_dict(self)
 
 
 def is_analyze_meta_valid(
@@ -987,6 +1006,16 @@ def _parse_targets(raw: dict[str, object], config_file: Path) -> tuple[BinaryNam
     return normalize_targets(parsed)
 
 
+def _parse_save_ghidra_projects(raw: dict[str, object], config_file: Path) -> bool:
+    value = raw.get("save_ghidra_projects")
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        msg = f"Invalid 'save_ghidra_projects' in {config_file}; expected a boolean"
+        raise ValueError(msg)
+    return value
+
+
 def _load_config(root: Path) -> WorkspaceConfig:
     """Load `twdll.toml` from `root`, or return defaults if it does not exist."""
     paths = WorkspacePaths(root)
@@ -995,6 +1024,7 @@ def _load_config(root: Path) -> WorkspaceConfig:
     raw = tomllib.loads(paths.config_file.read_text(encoding="utf-8"))
     return WorkspaceConfig(
         targets=_parse_targets(raw, paths.config_file),
+        save_ghidra_projects=_parse_save_ghidra_projects(raw, paths.config_file),
         binaries=_parse_binaries_section(raw),
         toolchain=_parse_toolchain_section(raw),
     )

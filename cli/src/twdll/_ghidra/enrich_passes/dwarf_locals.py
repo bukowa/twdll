@@ -1,4 +1,4 @@
-"""Pass 4: stack local variables and inlined subroutine pre-comments."""
+"""Pass 4: stack local variables and inlined subroutine post-comments."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ def _apply_inline_comments(
 ) -> None:
     listing = program.getListing()
     addr_space = program.getAddressFactory().getDefaultAddressSpace()
-    comment_pre = runtime.jclass("ghidra.program.model.listing.CommentType").PRE
+    comment_post = runtime.jclass("ghidra.program.model.listing.CommentType").POST
     inlines_by_start: dict[int, list[str]] = defaultdict(list)
     for inl in inlines:
         loc = f" @ {inl.call_file}:{inl.call_line}" if inl.call_file and inl.call_line else ""
@@ -111,7 +111,7 @@ def _apply_inline_comments(
         try:
             cu = listing.getCodeUnitAt(addr_space.getAddress(saddr))
             if cu is not None:
-                cu.setComment(comment_pre, "\n".join(lines))
+                cu.setComment(comment_post, "\n".join(lines))
                 stats.inc("inline_comments_set")
         except Exception as exc:
             stats.record_error("inline_comment_err", f"0x{saddr:x}", exc)
@@ -140,7 +140,7 @@ def pass4_locals_and_inlines(program: Any, inputs: DwarfLocalInputs) -> PassStat
     for v in inputs.variables:
         vars_by_fid[v.function_id].append(v)
 
-    tx = int(program.startTransaction("Pass 4: locals & inline pre-comments"))
+    tx = int(program.startTransaction("Pass 4: locals & inline post-comments"))
     try:
         for fid, vlist in vars_by_fid.items():
             faddr = func_addr_by_id.get(fid)

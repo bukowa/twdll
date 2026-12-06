@@ -31,7 +31,7 @@ from rich.progress import (
     TimeElapsedColumn,
     TimeRemainingColumn,
 )
-from rich.prompt import Prompt
+from rich.prompt import Confirm, Prompt
 from rich.table import Column, Table
 
 from twdll.analyze import analyze
@@ -55,7 +55,7 @@ from twdll.domain import (
     normalize_targets,
     verify_binary_header,
 )
-from twdll.extract import extract
+from twdll.extract import extract, open_ghidra
 from twdll.init import (
     clean,
     discover_steam_binaries,
@@ -587,11 +587,28 @@ def _resolve_missing_binaries(ctx: WorkspaceContext) -> dict[BinaryName, Path | 
     return updated
 
 
+def _prompt_save_ghidra_projects(ctx: WorkspaceContext) -> bool:
+    _console.print(
+        "[dim]Optional: save enriched Ghidra projects during extract for manual GUI inspection "
+        "(~5 GB for attila_linux_64). If you do not plan to open and browse databases manually "
+        "in Ghidra, leave this false.[/]"
+    )
+    return Confirm.ask(
+        "[bold]Save enriched Ghidra projects during extract?[/]",
+        default=ctx.config.save_ghidra_projects,
+        console=_console,
+    )
+
+
 def _run_init_wizard(ctx: WorkspaceContext, *, skip_binaries: bool) -> WorkspaceContext:
     _console.print(Panel.fit("[bold cyan]twdll init[/] — Workspace Setup", border_style="cyan"))
     steam_binaries = discover_steam_binaries(ctx.host_os)
     targets = _prompt_targets(ctx, steam_binaries)
-    updated_ctx = replace(ctx, config=replace(ctx.config, targets=targets))
+    save_ghidra_projects = _prompt_save_ghidra_projects(ctx)
+    updated_ctx = replace(
+        ctx,
+        config=replace(ctx.config, targets=targets, save_ghidra_projects=save_ghidra_projects),
+    )
     if skip_binaries:
         return updated_ctx
     binaries = _resolve_missing_binaries(updated_ctx)
@@ -708,6 +725,13 @@ def extract_command(
         bool,
         typer.Option("--force", help="Re-extract even if a completed SQLite DB already exists."),
     ] = False,
+    save_ghidra_project: Annotated[
+        bool | None,
+        typer.Option(
+            "--save-ghidra-project/--skip-ghidra-project",
+            help="Save enriched Ghidra project in .twdll/extract/ (defaults to twdll.toml).",
+        ),
+    ] = None,
     max_payload_mb: Annotated[
         int,
         typer.Option(
@@ -738,6 +762,7 @@ def extract_command(
                 ctx=ctx,
                 binaries=targets,
                 force=force,
+                save_ghidra_project=save_ghidra_project,
                 redirect_java_stdout=json_output,
                 on_progress=on_progress,
                 max_payload_mb=max_payload_mb,
@@ -760,7 +785,46 @@ def extract_command(
                 f"ok={item.pseudocode_ok}/{item.functions_total}, "
                 f"err={item.pseudocode_error}, timeout={item.pseudocode_timeout})"
             )
-        _console.print(f"{item.binary.value}: {state} -> {item.db_path}")
+        suffix = f" | ghidra -> {item.ghidra_project_path}" if item.ghidra_project_path else ""
+        _console.print(f"{item.binary.value}: {state} -> {item.db_path}{suffix}")
+
+
+@app.command("open")
+def open_command(
+    cli_ctx: typer.Context,
+    binary: Annotated[
+        BinaryName,
+        typer.Argument(help="Binary whose enriched Ghidra project to open in Ghidra GUI."),
+    ],
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Open an enriched Ghidra project in Ghidra GUI (building it from analyze if needed)."""
+    ctx = _get_context(cli_ctx)
+    try:
+        with _cli_progress(_resolve_progress_mode(cli_ctx, json_output=json_output)) as on_progress:
+            result = open_ghidra(
+                ctx=ctx,
+                binary=binary,
+                redirect_java_stdout=json_output,
+                on_progress=on_progress,
+            )
+    except (FileNotFoundError, RuntimeError, ValueError, NotImplementedError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(result.to_dict(), indent=2))
+        return
+
+    action = (
+        f"[green]built & opened[/] ({result.duration_seconds:.2f}s)"
+        if result.built
+        else "[green]opened[/]"
+    )
+    _console.print(f"{result.binary.value}: {action} -> {result.project_path}")
 
 
 @app.command("clean")
