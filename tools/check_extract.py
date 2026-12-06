@@ -307,6 +307,10 @@ def _rule_dwarf_completeness_and_injection(rctx: ExtractCheckContext) -> list[st
     meta = dict(rctx.conn.execute("SELECT key, value FROM meta").fetchall())
     if "dwarf_injection_report" in meta:
         rep = json.loads(str(meta["dwarf_injection_report"]))
+        if int(rep.get("total_errors", 0)) > 0:
+            failures.append(
+                f"dwarf_injection_report.total_errors={rep['total_errors']} (expected 0)"
+            )
         p1_errs = sum(int(v) for v in rep["pass1"].get("error_counts", {}).values())
         if p1_errs > 0:
             failures.append(f"pass1 error total={p1_errs} (expected 0)")
@@ -321,6 +325,33 @@ def _rule_dwarf_completeness_and_injection(rctx: ExtractCheckContext) -> list[st
             actual = int(rep[pkey].get("error_counts", {}).get(ename, 0))
             if actual > 0:
                 failures.append(f"{pkey}.{ename}={actual} (expected 0)")
+        zero_counters = (
+            ("pass1", "unresolved_fallback"),
+            ("pass2", "globals_skipped_block"),
+        )
+        for pkey, cname in zero_counters:
+            actual = int(rep[pkey].get("counts", {}).get(cname, 0))
+            if actual > 0:
+                failures.append(f"{pkey}.{cname}={actual} (expected 0)")
+
+    badspace_cnt = int(
+        rctx.conn.execute(
+            "SELECT COUNT(*) FROM pseudocode WHERE c_code LIKE '%BADSPACEBASE%'"
+        ).fetchone()[0]
+    )
+    if badspace_cnt > 0:
+        failures.append(f"{badspace_cnt} functions contain BADSPACEBASE warnings")
+
+    active_total, ok_total = rctx.conn.execute(
+        "SELECT SUM(CASE WHEN status != 'skipped' THEN 1 ELSE 0 END), "
+        "SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) FROM pseudocode"
+    ).fetchone()
+    if active_total and int(active_total) > 0:
+        ok_ratio = int(ok_total or 0) / int(active_total)
+        if ok_ratio < 0.9998:
+            failures.append(
+                f"pseudocode ok rate {ok_total}/{active_total} ({ok_ratio:.5%}) below 99.98%"
+            )
 
     placeholders = ",".join("?" for _ in _STATIC_NORETURN_NAMES)
     missed_noreturn = rctx.conn.execute(
@@ -436,6 +467,31 @@ def _rule_elf_vtable_physics(rctx: ExtractCheckContext) -> list[str]:
             failures.append(
                 f"{len(bad_slots)} vtable slot targets point outside executable sections: {bad_slots[:5]}"
             )
+
+        stream.seek(0)
+        elf = ELFFile(stream)
+        symtab = elf.get_section_by_name(".symtab")
+        if symtab is not None:
+            nobits_idxs = {
+                idx
+                for idx, sec in enumerate(elf.iter_sections())
+                if str(sec["sh_type"]) == "SHT_NOBITS"
+            }
+            readable_ztv = sum(
+                1
+                for sym in symtab.iter_symbols()
+                if sym.name.startswith("_ZTV")
+                and int(sym["st_size"]) >= 24
+                and isinstance(sym["st_shndx"], int)
+                and int(sym["st_shndx"]) not in nobits_idxs
+            )
+            if readable_ztv > 0:
+                link_ratio = len(primary_rows) / readable_ztv
+                if link_ratio < 0.995:
+                    failures.append(
+                        f"linked primary vtables {len(primary_rows)}/{readable_ztv} "
+                        f"({link_ratio:.2%}) below 99.5%"
+                    )
     return failures
 
 

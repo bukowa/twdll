@@ -10,9 +10,6 @@
 
 ## 2. Active Stage 2.5 Queue
 
-- [ ] **[A1]** Inspect fresh `attila_linux_64.sqlite` and enforce conservation accounting in `tools/check_extract.py` (`COUNT(pseudocode) == COUNT(functions)`, `skipped` only on `is_initialized = 0`, `0` unallowlisted `timeout`/`error`, full accounting of remaining unlinked `_ZTV*`, `null_vt_poly`, and Pass 1–4 counters).
-- [ ] **[A2]** Audit existing 64-bit enrich passes 1-by-1 (`dwarf_types`, `dwarf_signatures`, `dwarf_layouts`, `dwarf_locals`) to eliminate heuristic fallbacks and benchmark Ghidra 12.2 options.
-- [ ] **[A3]** Pass `./tools/check`, `./tools/check analyze attila_linux_64`, and `./tools/check extract attila_linux_64` with `0` violations.
 - [ ] **[B1]** Measure raw PE32 Ghidra baseline and harden `tools/check_analyze.py` across all 3 physical reachability channels (exports/entry/TLS, data + `.text` `IMAGE_REL_BASED_HIGHLOW` `.reloc` targets landing on function entry points, transitive `CALL`/`JMP` closure, `0` overlaps, and `.text` byte accounting).
 - [ ] **[B2]** Empirically benchmark Windows 32-bit `ANALYZER_PROFILES`.
 - [ ] **[B3]** Implement address-free PE32 function and `.reloc` `switch` jump-table recovery pass(es) in `_ghidra/analyze_passes/` passing `./tools/check analyze` across all 3 PE32 targets.
