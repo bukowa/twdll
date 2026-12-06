@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from collections import Counter
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
@@ -555,16 +557,22 @@ def remove_ghidra_project(gpr_path: Path, rep_dir: Path) -> None:
 @contextmanager
 def ghidra_temp_dir(host_os: HostOS) -> Generator[Path]:
     """Yield a dot-free temporary directory for Ghidra project staging."""
-    base_dir: Path | None = None
     match host_os:
         case HostOS.LINUX:
             var_tmp = Path("/var/tmp")
-            if var_tmp.is_dir() and os.access(var_tmp, os.W_OK):
-                base_dir = var_tmp
+            base_dir = var_tmp if var_tmp.is_dir() and os.access(var_tmp, os.W_OK) else None
+            with tempfile.TemporaryDirectory(prefix="twdll_ghidra_", dir=base_dir) as tmp_str:
+                yield Path(tmp_str)
         case HostOS.WINDOWS:
-            base_dir = None
-    with tempfile.TemporaryDirectory(prefix="twdll_ghidra_", dir=base_dir) as tmp_str:
-        yield Path(tmp_str)
+            # Python 3.12+ `TemporaryDirectory` applies a protected `0o700` DACL (`OWNER RIGHTS`
+            # only), locking out non-elevated desktop sessions when projects built over elevated
+            # SSH are moved into `.twdll/`. Create with default inherited ACLs from `%TEMP%`.
+            tmp_dir = Path(tempfile.gettempdir()) / f"twdll_ghidra_{uuid.uuid4().hex}"
+            tmp_dir.mkdir(parents=True, exist_ok=False)
+            try:
+                yield tmp_dir
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -654,6 +662,103 @@ def open_ghidra_program_readonly(
             project_data.close()
 
 
+def _has_dot_path_segment(path: Path) -> bool:
+    return any(part.startswith(".") for part in path.parts)
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return callable(is_junction) and bool(is_junction())
+
+
+def _dot_free_gui_link_root(host_os: HostOS) -> Path:
+    """Return a persistent, dot-free directory root for Ghidra GUI project links."""
+    candidates: list[Path] = []
+    match host_os:
+        case HostOS.LINUX:
+            getuid = getattr(os, "getuid", None)
+            dir_name = (
+                f"twdll_ghidra_projects_{getuid()}" if callable(getuid) else "twdll_ghidra_projects"
+            )
+            var_tmp = Path("/var/tmp")
+            if var_tmp.is_dir() and os.access(var_tmp, os.W_OK):
+                candidates.append(var_tmp / dir_name)
+            candidates.append(Path(tempfile.gettempdir()) / dir_name)
+        case HostOS.WINDOWS:
+            local_app_data = os.environ.get("LOCALAPPDATA")
+            if local_app_data:
+                candidates.append(Path(local_app_data) / "twdll" / "projects")
+            candidates.append(Path(tempfile.gettempdir()) / "twdll_ghidra_projects")
+    for candidate in candidates:
+        probe = candidate.resolve() if candidate.exists() else candidate
+        if not _has_dot_path_segment(probe):
+            return candidate
+    checked = ", ".join(str(c) for c in candidates)
+    msg = f"Could not find a dot-free directory for Ghidra GUI project link; checked: {checked}"
+    raise RuntimeError(msg)
+
+
+def _ensure_directory_link(link_dir: Path, target_dir: Path, host_os: HostOS) -> None:
+    """Create or refresh a directory symlink (Linux) or NTFS junction (Windows) to `target_dir`."""
+    target_resolved = target_dir.resolve()
+    if link_dir.exists() or _is_reparse_or_symlink(link_dir):
+        if _is_reparse_or_symlink(link_dir):
+            try:
+                if link_dir.resolve() == target_resolved:
+                    return
+            except OSError:
+                pass
+            if link_dir.is_symlink():
+                link_dir.unlink()
+            else:
+                link_dir.rmdir()
+        else:
+            msg = f"Refusing to overwrite non-link path for Ghidra GUI project link: {link_dir}"
+            raise RuntimeError(msg)
+
+    link_dir.parent.mkdir(parents=True, exist_ok=True)
+    match host_os:
+        case HostOS.LINUX:
+            link_dir.symlink_to(target_resolved, target_is_directory=True)
+        case HostOS.WINDOWS:
+            proc = subprocess.run(
+                ["cmd.exe", "/c", "mklink", "/J", str(link_dir), str(target_resolved)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                try:
+                    link_dir.symlink_to(target_resolved, target_is_directory=True)
+                except OSError as exc:
+                    detail = (proc.stderr or proc.stdout).strip()
+                    msg = (
+                        f"Failed to create Windows junction or symlink {link_dir} -> "
+                        f"{target_resolved}: {detail or exc}"
+                    )
+                    raise RuntimeError(msg) from exc
+
+
+def resolve_gui_project_path(gpr_path: Path, host_os: HostOS) -> Path:
+    """Return a dot-free `.gpr` path acceptable to Ghidra's `ProjectLocator`.
+
+    Ghidra rejects any path containing a dot-prefixed directory (such as `.twdll`).
+    When `gpr_path` lies under a dot-prefixed segment, expose its parent directory
+    via a stable OS directory link (symlink on Linux, NTFS junction on Windows)
+    so edits save directly back into `.twdll/extract/` with zero disk duplication.
+    """
+    resolved = gpr_path.resolve()
+    if not _has_dot_path_segment(resolved.parent):
+        return resolved
+    link_root = _dot_free_gui_link_root(host_os)
+    digest = hashlib.sha256(str(resolved.parent).encode("utf-8")).hexdigest()[:16]
+    link_dir = link_root / f"ws_{digest}"
+    _ensure_directory_link(link_dir, resolved.parent, host_os)
+    return link_dir / resolved.name
+
+
 def launch_ghidra_gui(ctx: WorkspaceContext, gpr_path: Path) -> Path:
     """Launch the configured Ghidra GUI (`ghidraRun`) on `gpr_path` in a detached process."""
     ghidra_dir, java_home = require_ghidra_toolchain(ctx)
@@ -662,11 +767,12 @@ def launch_ghidra_gui(ctx: WorkspaceContext, gpr_path: Path) -> Path:
     if not launcher.is_file():
         msg = f"Ghidra GUI launcher not found: {launcher}"
         raise FileNotFoundError(msg)
+    launch_gpr = resolve_gui_project_path(gpr_path, ctx.host_os)
     env = os.environ.copy()
     env["JAVA_HOME"] = str(java_home)
     env["JAVA_HOME_OVERRIDE"] = str(java_home)
     subprocess.Popen(
-        [str(launcher), str(gpr_path.resolve())],
+        [str(launcher), str(launch_gpr)],
         env=env,
         start_new_session=True,
     )

@@ -544,3 +544,139 @@ def test_pass4_inline_comments_use_post_comment_type(monkeypatch: pytest.MonkeyP
     )
     _apply_inline_comments(_FakeProgram(), inlines, stats)
     assert recorded == [("POST", "inline EMPIREBATTLE::UNIT::centre @ /TW/Source/Unit.h:42")]
+
+
+def test_resolve_gui_project_path_linux_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from twdll._ghidra import runtime as runtime_mod
+
+    clean_gpr = tmp_path / "plain" / "attila_linux_64.gpr"
+    clean_gpr.parent.mkdir(parents=True)
+    clean_gpr.write_text("plain", encoding="utf-8")
+    assert runtime_mod.resolve_gui_project_path(clean_gpr, HostOS.LINUX) == clean_gpr.resolve()
+
+    dot_gpr = tmp_path / ".twdll" / "extract" / "attila_linux_64.gpr"
+    dot_gpr.parent.mkdir(parents=True)
+    dot_gpr.write_text("enriched", encoding="utf-8")
+    link_root = tmp_path / "gui_links"
+    monkeypatch.setattr(runtime_mod, "_dot_free_gui_link_root", lambda _os: link_root)
+
+    first = runtime_mod.resolve_gui_project_path(dot_gpr, HostOS.LINUX)
+    assert not any(part.startswith(".") for part in first.parts)
+    assert first.parent.is_symlink()
+    assert first.read_text(encoding="utf-8") == "enriched"
+
+    # Idempotent reuse on second call.
+    second = runtime_mod.resolve_gui_project_path(dot_gpr, HostOS.LINUX)
+    assert second == first
+
+    # Stale symlink pointing elsewhere is replaced cleanly.
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    first.parent.unlink()
+    first.parent.symlink_to(other_dir, target_is_directory=True)
+    refreshed = runtime_mod.resolve_gui_project_path(dot_gpr, HostOS.LINUX)
+    assert refreshed == first
+    assert refreshed.resolve() == dot_gpr.resolve()
+
+
+def test_resolve_gui_project_path_windows_junction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from twdll._ghidra import runtime as runtime_mod
+
+    dot_gpr = tmp_path / ".twdll" / "extract" / "attila_linux_64.gpr"
+    dot_gpr.parent.mkdir(parents=True)
+    dot_gpr.write_text("enriched", encoding="utf-8")
+    link_root = tmp_path / "win_links"
+    monkeypatch.setattr(runtime_mod, "_dot_free_gui_link_root", lambda _os: link_root)
+
+    cmds: list[list[str]] = []
+
+    def _fake_run(
+        cmd: list[str],
+        *,
+        capture_output: bool = False,
+        text: bool = False,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = capture_output, text, check
+        cmds.append(cmd)
+        Path(cmd[4]).symlink_to(Path(cmd[5]), target_is_directory=True)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(runtime_mod.subprocess, "run", _fake_run)
+    launched = runtime_mod.resolve_gui_project_path(dot_gpr, HostOS.WINDOWS)
+    assert not any(part.startswith(".") for part in launched.parts)
+    assert len(cmds) == 1
+    assert cmds[0][:4] == ["cmd.exe", "/c", "mklink", "/J"]
+    assert Path(cmds[0][4]) == launched.parent
+    assert Path(cmds[0][5]) == dot_gpr.parent.resolve()
+
+
+def test_launch_ghidra_gui_passes_dot_free_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from twdll._ghidra import runtime as runtime_mod
+
+    ctx = _make_ctx(tmp_path, host_os=HostOS.LINUX)
+    ghidra_dir = ctx.config.toolchain.ghidra_dir
+    assert ghidra_dir is not None
+    launcher = ghidra_dir / "ghidraRun"
+    launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+    gpr = ctx.paths.extract_ghidra_gpr_path(BinaryName.ATTILA_LINUX_64)
+    gpr.parent.mkdir(parents=True, exist_ok=True)
+    gpr.write_text("enriched", encoding="utf-8")
+
+    link_root = tmp_path / "gui_links"
+    monkeypatch.setattr(runtime_mod, "_dot_free_gui_link_root", lambda _os: link_root)
+    popen_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_popen(
+        cmd: list[str],
+        *,
+        env: dict[str, str],
+        start_new_session: bool = False,
+    ) -> object:
+        assert start_new_session is True
+        popen_calls.append((cmd, env))
+        return object()
+
+    monkeypatch.setattr(runtime_mod.subprocess, "Popen", _fake_popen)
+    used_launcher = runtime_mod.launch_ghidra_gui(ctx, gpr)
+    assert used_launcher == launcher
+    assert len(popen_calls) == 1
+    launched_cmd, launched_env = popen_calls[0]
+    assert launched_cmd[0] == str(launcher)
+    launched_gpr = Path(launched_cmd[1])
+    assert not any(part.startswith(".") for part in launched_gpr.parts)
+    assert launched_gpr.resolve() == gpr.resolve()
+    assert launched_env["JAVA_HOME"] == str(ctx.config.toolchain.java_home)
+    assert launched_env["JAVA_HOME_OVERRIDE"] == str(ctx.config.toolchain.java_home)
+
+
+def test_ghidra_temp_dir_windows_uses_inherited_mkdir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from twdll._ghidra import runtime as runtime_mod
+
+    monkeypatch.setattr(runtime_mod.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    def _forbid_tempdir(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("TemporaryDirectory must not be used on Windows")
+
+    monkeypatch.setattr(runtime_mod.tempfile, "TemporaryDirectory", _forbid_tempdir)
+
+    with runtime_mod.ghidra_temp_dir(HostOS.WINDOWS) as created:
+        assert created.is_dir()
+        assert created.parent == tmp_path
+        assert created.name.startswith("twdll_ghidra_")
+        assert not any(part.startswith(".") for part in created.parts)
+    assert not created.exists()
