@@ -35,10 +35,36 @@ class ExtractPass(Protocol):
     ) -> PassStats: ...
 
 
+_LINUX_64_MIN_RETRY_TIMEOUT = 600
+
+
+def _run_pseudocode_linux_64(
+    program: Any,
+    writer: ExtractStagingWriter,
+    ctx: WorkspaceContext,
+    *,
+    prefix: str = "",
+    on_progress: ProgressCallback = noop_progress,
+    max_payload_mb: int = 512,
+    decompile_timeout: int = 30,
+) -> PassStats:
+    return run_pseudocode(
+        program,
+        writer,
+        ctx,
+        prefix=prefix,
+        on_progress=on_progress,
+        max_payload_mb=max_payload_mb,
+        decompile_timeout=decompile_timeout,
+        min_retry_timeout=_LINUX_64_MIN_RETRY_TIMEOUT,
+    )
+
+
 _DEFAULT_EXTRACT_PASSES: tuple[ExtractPass, ...] = (run_core_tables, run_pseudocode)
+_LINUX_64_EXTRACT_PASSES: tuple[ExtractPass, ...] = (run_core_tables, _run_pseudocode_linux_64)
 
 EXTRACT_PASSES: dict[BinaryName, tuple[ExtractPass, ...]] = {
-    BinaryName.ATTILA_LINUX_64: _DEFAULT_EXTRACT_PASSES,
+    BinaryName.ATTILA_LINUX_64: _LINUX_64_EXTRACT_PASSES,
     BinaryName.ATTILA_WINDOWS_32: _DEFAULT_EXTRACT_PASSES,
     BinaryName.ROME2_WINDOWS_32: _DEFAULT_EXTRACT_PASSES,
     BinaryName.TOB_WINDOWS_32: _DEFAULT_EXTRACT_PASSES,

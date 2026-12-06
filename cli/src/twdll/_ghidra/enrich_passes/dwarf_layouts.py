@@ -549,6 +549,11 @@ class _GlobalStampCtx:
     stats: runtime.StatsCollector
 
 
+def _is_code_block(block: Any) -> bool:
+    """Return True if `block` holds executable instructions rather than `.rodata` constants."""
+    return bool(block.isExecute()) and str(block.getName()) != ".rodata"
+
+
 def _stamp_single_global(gctx: _GlobalStampCtx, g: DwarfGlobalRow, dt: Any) -> None:
     length = int(dt.getLength())
     if length <= 0:
@@ -556,7 +561,7 @@ def _stamp_single_global(gctx: _GlobalStampCtx, g: DwarfGlobalRow, dt: Any) -> N
     addr = gctx.addr_space.getAddress(g.address)
     end_addr = addr.add(length - 1)
     block = gctx.mem.getBlock(addr)
-    if block is None or block.isExecute() or gctx.mem.getBlock(end_addr) != block:
+    if block is None or _is_code_block(block) or gctx.mem.getBlock(end_addr) != block:
         gctx.stats.inc("globals_skipped_block")
         return
     g_end = g.address + length
@@ -589,7 +594,7 @@ def stamp_dwarf_globals(
     ztv_ranges: Sequence[tuple[int, int]],
     stats: runtime.StatsCollector,
 ) -> None:
-    """Stamp non-executable `.data`/`.bss` DWARF globals and labels onto `program`."""
+    """Stamp non-code (`.rodata`/`.data`/`.bss`) DWARF globals and labels onto `program`."""
     void_dt = runtime.jclass("ghidra.program.model.data.VoidDataType").dataType
     gctx = _GlobalStampCtx(
         program=program,

@@ -16,6 +16,7 @@ import pefile
 from elftools.elf.constants import SH_FLAGS
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
+from iced_x86 import Decoder, Mnemonic
 from twdll._ghidra import open_ghidra_program_readonly, start_ghidra
 from twdll.domain import (
     BINARY_SPECS,
@@ -675,9 +676,114 @@ def _collect_bookmarks(
     }
 
 
+def _parse_elf64_defined_func_intervals(binary_path: Path) -> list[tuple[int, int]]:
+    """Return merged `[st_value, st_value + st_size)` intervals for ELF64 exec `STT_FUNC`s."""
+    intervals: list[tuple[int, int]] = []
+    with binary_path.open("rb") as stream:
+        elf = ELFFile(stream)
+        exec_sh_indices = {
+            idx
+            for idx, sec in enumerate(elf.iter_sections())
+            if int(sec["sh_flags"]) & SH_FLAGS.SHF_EXECINSTR
+        }
+        for sec in elf.iter_sections():
+            if (
+                not isinstance(sec, SymbolTableSection)
+                or sec["sh_type"] != "SHT_SYMTAB"
+            ):
+                continue
+            for sym in sec.iter_symbols():
+                entry = sym.entry
+                shndx = entry["st_shndx"]
+                st_val = int(entry["st_value"])
+                st_sz = int(entry["st_size"])
+                if (
+                    entry["st_info"]["type"] == "STT_FUNC"
+                    and isinstance(shndx, int)
+                    and shndx in exec_sh_indices
+                    and st_sz > 0
+                    and st_val > 0
+                ):
+                    intervals.append((st_val, st_val + st_sz))
+    return _merge_intervals(intervals)
+
+
+def _is_whole_span_pad_or_nop(chunk: bytes, base_va: int, bitness: int) -> bool:
+    """Return True iff 100% of `chunk` decodes as `{0x00, 0x90, 0xCC}` or multi-byte `NOP`."""
+    n = len(chunk)
+    if n == 0:
+        return True
+    if all(b in _PAD_BYTES for b in chunk):
+        return True
+    dec = Decoder(bitness, chunk, ip=base_va)
+    pos = 0
+    while pos < n:
+        if chunk[pos] in _PAD_BYTES:
+            pos += 1
+            continue
+        dec.position = pos
+        dec.ip = base_va + pos
+        insn = dec.decode()
+        if insn.mnemonic == Mnemonic.NOP and insn.len > 1 and pos + insn.len <= n:
+            pos += insn.len
+            continue
+        return False
+    return True
+
+
+def _classify_undefined_runs(
+    runs: Sequence[tuple[int, int]],
+    sec_start: int,
+    sec_bytes: bytes,
+    bitness: int,
+) -> tuple[int, int, int, int, int, int, list[tuple[int, int, int]]]:
+    """Classify undefined `[lo, hi)` runs into single-byte pad, multi-byte NOP, and non-pad."""
+    single_pad_runs = 0
+    single_pad_bytes = 0
+    pad_and_nop_runs = 0
+    pad_and_nop_bytes = 0
+    non_pad_runs = 0
+    non_pad_bytes = 0
+    largest_non_pad: list[tuple[int, int, int]] = []
+
+    for u_lo, u_hi in runs:
+        rel_lo = u_lo - sec_start
+        rel_hi = min(u_hi - sec_start, len(sec_bytes))
+        span = u_hi - u_lo
+        if rel_hi <= rel_lo or rel_hi - rel_lo != span:
+            non_pad_runs += 1
+            non_pad_bytes += span
+            largest_non_pad.append((span, u_lo, u_hi))
+            continue
+        chunk = sec_bytes[rel_lo:rel_hi]
+        if all(b in _PAD_BYTES for b in chunk):
+            single_pad_runs += 1
+            single_pad_bytes += span
+            pad_and_nop_runs += 1
+            pad_and_nop_bytes += span
+        elif _is_whole_span_pad_or_nop(chunk, u_lo, bitness):
+            pad_and_nop_runs += 1
+            pad_and_nop_bytes += span
+        else:
+            non_pad_runs += 1
+            non_pad_bytes += span
+            largest_non_pad.append((span, u_lo, u_hi))
+
+    largest_non_pad.sort(reverse=True)
+    return (
+        single_pad_runs,
+        single_pad_bytes,
+        pad_and_nop_runs,
+        pad_and_nop_bytes,
+        non_pad_runs,
+        non_pad_bytes,
+        largest_non_pad,
+    )
+
+
 def _collect_exec_byte_accounting(
+    actx: AnalyzeCheckContext,
     program: Any,
-    binary_path: Path,
     phys_exec_sections: Sequence[_SectionInfo],
     merged_bodies: Sequence[tuple[int, int]],
     body_set: Any,
@@ -685,9 +791,15 @@ def _collect_exec_byte_accounting(
     listing = program.getListing()
     addr_space = program.getAddressFactory().getDefaultAddressSpace()
     addr_set_cls = program.getMemory().getLoadedAndInitializedAddressSet()
+    bitness = 64 if actx.spec.arch == BinaryArch.ELF64 else 32
+    symtab_union = (
+        _parse_elf64_defined_func_intervals(actx.binary_path)
+        if actx.spec.arch == BinaryArch.ELF64
+        else None
+    )
 
     per_section: dict[str, object] = {}
-    with binary_path.open("rb") as stream:
+    with actx.binary_path.open("rb") as stream:
         for sec in phys_exec_sections:
             if not sec.is_initialized or sec.file_offset is None:
                 continue
@@ -723,31 +835,17 @@ def _collect_exec_byte_accounting(
 
             stream.seek(sec.file_offset)
             sec_bytes = stream.read(min(sec.size, sec.raw_size))
-            pad_runs = 0
-            pad_bytes = 0
-            non_pad_runs = 0
-            non_pad_bytes = 0
-            largest_non_pad: list[tuple[int, int, int]] = []
+            (
+                single_pad_runs,
+                single_pad_bytes,
+                pad_and_nop_runs,
+                pad_and_nop_bytes,
+                non_pad_runs,
+                non_pad_bytes,
+                largest_non_pad,
+            ) = _classify_undefined_runs(undefined_runs, sec.start, sec_bytes, bitness)
 
-            for u_lo, u_hi in undefined_runs:
-                rel_lo = u_lo - sec.start
-                rel_hi = min(u_hi - sec.start, len(sec_bytes))
-                span = u_hi - u_lo
-                if rel_hi <= rel_lo:
-                    non_pad_runs += 1
-                    non_pad_bytes += span
-                    continue
-                chunk = sec_bytes[rel_lo:rel_hi]
-                if all(b in _PAD_BYTES for b in chunk):
-                    pad_runs += 1
-                    pad_bytes += span
-                else:
-                    non_pad_runs += 1
-                    non_pad_bytes += span
-                    largest_non_pad.append((span, u_lo, u_hi))
-
-            largest_non_pad.sort(reverse=True)
-            per_section[sec.name] = {
+            sec_payload: dict[str, object] = {
                 "start": hex(sec.start),
                 "total_bytes": sec.size,
                 "covered_by_functions_bytes": covered_bytes,
@@ -756,8 +854,10 @@ def _collect_exec_byte_accounting(
                 "uncovered_defined_data_bytes": _interval_bytes(data_uncovered),
                 "undefined_bytes": _interval_bytes(undefined_runs),
                 "undefined_runs": len(undefined_runs),
-                "undefined_pad_90_cc_00_bytes": pad_bytes,
-                "undefined_pad_90_cc_00_runs": pad_runs,
+                "undefined_pad_90_cc_00_bytes": single_pad_bytes,
+                "undefined_pad_90_cc_00_runs": single_pad_runs,
+                "undefined_pad_and_nop_bytes": pad_and_nop_bytes,
+                "undefined_pad_and_nop_runs": pad_and_nop_runs,
                 "undefined_non_pad_bytes": non_pad_bytes,
                 "undefined_non_pad_runs": non_pad_runs,
                 "largest_non_pad_samples": [
@@ -765,6 +865,28 @@ def _collect_exec_byte_accounting(
                     for span, lo, hi in largest_non_pad[:10]
                 ],
             }
+            if symtab_union is not None:
+                inside_runs = _intersect_intervals(undefined_runs, symtab_union)
+                outside_runs = _subtract_intervals(undefined_runs, symtab_union)
+                _, _, _, in_pad_b, _, in_non_pad_b, _ = _classify_undefined_runs(
+                    inside_runs, sec.start, sec_bytes, bitness
+                )
+                _, _, _, out_pad_b, _, out_non_pad_b, out_samples = (
+                    _classify_undefined_runs(
+                        outside_runs, sec.start, sec_bytes, bitness
+                    )
+                )
+                sec_payload["elf64_symtab_split"] = {
+                    "outside_stt_func_pad_and_nop_bytes": out_pad_b,
+                    "outside_stt_func_non_pad_bytes": out_non_pad_b,
+                    "outside_stt_func_non_pad_samples": [
+                        {"start": hex(lo), "end": hex(hi), "bytes": span}
+                        for span, lo, hi in out_samples[:5]
+                    ],
+                    "inside_stt_func_pad_and_nop_bytes": in_pad_b,
+                    "inside_stt_func_non_pad_bytes": in_non_pad_b,
+                }
+            per_section[sec.name] = sec_payload
     return per_section
 
 
@@ -834,7 +956,7 @@ def collect_analyze_report(
         "bookmarks": _collect_bookmarks(program, phys_exec),
         "coverage": _collect_coverage_summary(actx, program, entry_addrs),
         "exec_byte_accounting": _collect_exec_byte_accounting(
-            program, actx.binary_path, phys_exec, merged_bodies, body_set
+            actx, program, phys_exec, merged_bodies, body_set
         ),
     }
 
@@ -878,14 +1000,24 @@ def _print_report_summary(report: dict[str, object], report_path: Path) -> None:
     )
     for sec_name, stats in exec_acc.items():
         assert isinstance(stats, dict)
-        print(
+        pad_nop = stats.get(
+            "undefined_pad_and_nop_bytes", stats["undefined_pad_90_cc_00_bytes"]
+        )
+        line = (
             f"  bytes[{sec_name}]: total={stats['total_bytes']}, "
             f"fn={stats['covered_by_functions_bytes']} ({stats['coverage_pct']}%), "
             f"insn_out={stats['uncovered_defined_insn_bytes']}, "
             f"data_out={stats['uncovered_defined_data_bytes']}, "
-            f"undef_pad={stats['undefined_pad_90_cc_00_bytes']}, "
+            f"undef_pad_nop={pad_nop}, "
             f"undef_other={stats['undefined_non_pad_bytes']}"
         )
+        sym_split = stats.get("elf64_symtab_split")
+        if isinstance(sym_split, dict):
+            line += (
+                f" (outside_stt_non_pad={sym_split['outside_stt_func_non_pad_bytes']}, "
+                f"inside_stt_non_pad={sym_split['inside_stt_func_non_pad_bytes']})"
+            )
+        print(line)
     print(f"  saved:     {report_path}")
 
 

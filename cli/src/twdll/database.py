@@ -535,9 +535,10 @@ class ExtractStagingWriter:
                 ],
             )
 
-    def load_function_addresses(self) -> tuple[Address, ...]:
+    def load_function_addresses(self, *, order_by_size_desc: bool = False) -> tuple[Address, ...]:
         conn = self._require_conn()
-        rows = conn.execute("SELECT address FROM functions ORDER BY address").fetchall()
+        order = "byte_size DESC, address ASC" if order_by_size_desc else "address"
+        rows = conn.execute(f"SELECT address FROM functions ORDER BY {order}").fetchall()
         return tuple(Address(int(str(row[0]))) for row in rows)
 
 

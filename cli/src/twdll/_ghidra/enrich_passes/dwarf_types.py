@@ -162,10 +162,13 @@ def _create_base_shell(pctx: _Pass1Ctx, t: DwarfTypeRow) -> None:
 
 def _resolve_ptr_or_array(pctx: _Pass1Ctx, t: DwarfTypeRow, target_dt: Any) -> bool:
     if t.kind in ("const", "volatile"):
-        if target_dt is None:
-            return False
-        pctx.type_map[t.type_id] = target_dt
-        return True
+        if target_dt is not None:
+            pctx.type_map[t.type_id] = target_dt
+            return True
+        if t.target_type_id is None:
+            pctx.type_map[t.type_id] = pctx.void_dt
+            return True
+        return False
     if t.kind in ("pointer", "reference", "rvalue_reference"):
         if target_dt is not None:
             pctx.type_map[t.type_id] = pctx.dtm.getPointer(target_dt, 8)
@@ -199,6 +202,9 @@ def _resolve_derived_type(pctx: _Pass1Ctx, t: DwarfTypeRow) -> bool:
         return True
     if t.kind == "typedef":
         if target_dt is None:
+            if t.target_type_id is None:
+                pctx.type_map[t.type_id] = pctx.void_dt
+                return True
             return False
         if target_dt == pctx.void_dt:
             pctx.type_map[t.type_id] = pctx.void_dt

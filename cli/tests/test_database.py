@@ -398,6 +398,70 @@ def test_core_only_ddl_and_staging_writer_roundtrip(tmp_path: Path) -> None:
         assert conn.execute("SELECT COUNT(*) FROM xrefs").fetchone()[0] == 1
 
 
+def test_load_function_addresses_orders_by_size_desc(tmp_path: Path) -> None:
+    staging = WorkspaceContext.from_root(tmp_path).paths.extract_staging_db_path(
+        BinaryName.ATTILA_WINDOWS_32
+    )
+    init_extract_staging_db(staging, include_dwarf=False)
+    with ExtractStagingWriter(staging) as writer:
+        writer.insert_functions_batch(
+            [
+                FunctionRow(
+                    address=Address(0x401000),
+                    end_address=Address(0x401010),
+                    byte_size=0x10,
+                    name="small",
+                    namespace="Global",
+                    signature="void small()",
+                    calling_convention="__cdecl",
+                    is_thunk=False,
+                    thunk_target_address=None,
+                    is_noreturn=False,
+                    is_variadic=False,
+                    is_default_name=False,
+                ),
+                FunctionRow(
+                    address=Address(0x402000),
+                    end_address=Address(0x402100),
+                    byte_size=0x100,
+                    name="big_a",
+                    namespace="Global",
+                    signature="void big_a()",
+                    calling_convention="__cdecl",
+                    is_thunk=False,
+                    thunk_target_address=None,
+                    is_noreturn=False,
+                    is_variadic=False,
+                    is_default_name=False,
+                ),
+                FunctionRow(
+                    address=Address(0x403000),
+                    end_address=Address(0x403100),
+                    byte_size=0x100,
+                    name="big_b",
+                    namespace="Global",
+                    signature="void big_b()",
+                    calling_convention="__cdecl",
+                    is_thunk=False,
+                    thunk_target_address=None,
+                    is_noreturn=False,
+                    is_variadic=False,
+                    is_default_name=False,
+                ),
+            ]
+        )
+        assert writer.load_function_addresses() == (
+            Address(0x401000),
+            Address(0x402000),
+            Address(0x403000),
+        )
+        assert writer.load_function_addresses(order_by_size_desc=True) == (
+            Address(0x402000),
+            Address(0x403000),
+            Address(0x401000),
+        )
+
+
 def test_pass_scoped_dwarf_loaders_filter_and_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)

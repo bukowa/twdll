@@ -4169,7 +4169,9 @@ fn assign_canonical_vtables<'a>(
 
     // Fallback for unclaimed `_ZTV*` symbols (such as function-local `_ZTVZ...` classes or
     // classes lacking `DW_AT_linkage_name` on member DIEs): match via unique (`ztv_freq == 1`)
-    // concrete virtual destructor slots.
+    // concrete virtual destructor slots, or—when no unique destructor exists—unique virtual
+    // method slots whose owning class leaf matches the Itanium `{len}{cls_leaf}` key in `_ZTV*`
+    // (preventing a derived vtable from binding to an inherited abstract base class).
     let mut claimed_ztv = vec![false; vtable_index.ztvs.len()];
     for &zidx in type_ztv_candidates.values() {
         if let Some(slot) = claimed_ztv.get_mut(zidx) {
@@ -4203,6 +4205,7 @@ fn assign_canonical_vtables<'a>(
                 continue;
             }
             let mut dtor_tids: FnvHashSet<i64> = FnvHashSet::default();
+            let mut method_tids: FnvHashSet<i64> = FnvHashSet::default();
             let all_slots = z.slot_targets.iter().copied().chain(
                 z.secondary_vtables
                     .iter()
@@ -4222,9 +4225,6 @@ fn assign_canonical_vtables<'a>(
                 let Some(f) = fid.and_then(|id| functions.get((id - 1) as usize)) else {
                     continue;
                 };
-                if !cpp_qualified_leaf(&f.qualified_name).starts_with('~') {
-                    continue;
-                }
                 let Some(raw_ctid) = f.containing_type_id else {
                     continue;
                 };
@@ -4232,16 +4232,32 @@ fn assign_canonical_vtables<'a>(
                 if type_ztv_candidates.contains_key(&tid) {
                     continue;
                 }
-                if types
-                    .get((tid - 1) as usize)
-                    .is_some_and(|t| matches!(t.kind, "struct" | "class"))
-                {
+                let Some(t) = types.get((tid - 1) as usize) else {
+                    continue;
+                };
+                if !matches!(t.kind, "struct" | "class") {
+                    continue;
+                }
+                if cpp_qualified_leaf(&f.qualified_name).starts_with('~') {
                     dtor_tids.insert(tid);
+                } else {
+                    let cls_leaf = strip_template_args(cpp_qualified_leaf(&t.qualified_name));
+                    if !cls_leaf.is_empty()
+                        && z.symbol_name
+                            .contains(&format!("{}{cls_leaf}", cls_leaf.len()))
+                    {
+                        method_tids.insert(tid);
+                    }
                 }
             }
-            if dtor_tids.len() == 1
-                && let Some(&tid) = dtor_tids.iter().next()
-            {
+            let matched_tid = if dtor_tids.len() == 1 {
+                dtor_tids.iter().next().copied()
+            } else if dtor_tids.is_empty() && method_tids.len() == 1 {
+                method_tids.iter().next().copied()
+            } else {
+                None
+            };
+            if let Some(tid) = matched_tid {
                 fallback_by_tid.entry(tid).or_default().push(zidx);
             }
         }
@@ -6227,5 +6243,78 @@ mod tests {
         // Local class `_ZTVZ...` (`tid = 4`) recovered via unique concrete destructor slot fallback
         assert_eq!(types[3].vtable_address, Some(0x380_0110));
         assert_eq!(ztv_by_tid.len(), 2);
+    }
+
+    #[test]
+    fn test_assign_canonical_vtables_unique_method_slot_requires_leaf_match() {
+        let mut types = vec![
+            make_type(1, "class", "local::7::0x20::VisitorCls", Some(16), None, false),
+            make_type(2, "class", "NS::AbstractBase", Some(16), None, false),
+        ];
+        let ztv_visitor = ZtvSymbolInfo {
+            symbol_name: "_ZTVZ4funcvE10VisitorCls".to_string(),
+            vtable_address: 0x380_0210,
+            slot_targets: vec![0x40_3000],
+            secondary_vtables: Vec::new(),
+        };
+        let ztv_derived = ZtvSymbolInfo {
+            symbol_name: "_ZTVN2NS11DerivedLeafE".to_string(),
+            vtable_address: 0x380_0310,
+            slot_targets: vec![0x40_4000],
+            secondary_vtables: Vec::new(),
+        };
+        let vtable_index = ElfVtableIndex {
+            ztvs: vec![ztv_visitor, ztv_derived],
+            ztv_by_class: HashMap::new(),
+            ztv_by_mangled_key: HashMap::new(),
+            pure_virtual_addrs: HashSet::new(),
+            func_sym_by_addr: HashMap::new(),
+            data_sym_by_name: HashMap::new(),
+            ctor_sym_names: HashSet::new(),
+        };
+        let make_fn = |id: i64, addr: i64, qn: &str, ctid: i64| FunctionRow {
+            function_id: id,
+            unit_id: 1,
+            address: Some(addr),
+            byte_size: Some(16),
+            linkage_name: None,
+            qualified_name: qn.to_string(),
+            containing_type_id: Some(ctid),
+            return_type_id: None,
+            vtable_slot_index: Some(0),
+            virtuality: 1,
+            is_inline: false,
+            is_declaration: false,
+            is_variadic: false,
+            has_object_pointer: true,
+            is_sret: false,
+            decl_file: None,
+            decl_line: None,
+        };
+        let functions = vec![
+            make_fn(1, 0x40_3000, "local::7::0x20::VisitorCls::visit", 1),
+            make_fn(2, 0x40_4000, "NS::AbstractBase::inherited_op", 2),
+        ];
+        let mut func_id_by_address = FnvHashMap::default();
+        func_id_by_address.insert(0x40_3000, 1);
+        func_id_by_address.insert(0x40_4000, 2);
+
+        let ztv_by_tid = assign_canonical_vtables(
+            &mut types,
+            &functions,
+            &FnvHashMap::default(),
+            &FnvHashMap::default(),
+            &FnvHashMap::default(),
+            &func_id_by_address,
+            &HashMap::new(),
+            &vtable_index,
+            FnvHashMap::default(),
+        );
+
+        // Local visitor binds cleanly via unique virtual method matching `10VisitorCls`
+        assert_eq!(types[0].vtable_address, Some(0x380_0210));
+        // Abstract base must NOT absorb `DerivedLeaf`'s vtable via an inherited slot
+        assert_eq!(types[1].vtable_address, None);
+        assert_eq!(ztv_by_tid.len(), 1);
     }
 }

@@ -365,11 +365,12 @@ def run_pseudocode(
     on_progress: ProgressCallback = noop_progress,
     max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB,
     decompile_timeout: int = 30,
+    min_retry_timeout: int = 0,
 ) -> PassStats:
     """Extract decompiled pseudocode for all staged `functions` rows into `writer`."""
     stats = runtime.StatsCollector(ExtractPassName.PSEUDOCODE)
-    func_addrs = writer.load_function_addresses()
     env_limit = os.environ.get("TWDLL_DECOMPILE_LIMIT")
+    func_addrs = writer.load_function_addresses(order_by_size_desc=not env_limit)
     if env_limit:
         try:
             lim = int(env_limit)
@@ -384,7 +385,7 @@ def run_pseudocode(
     )
     options = DecompileOptions(
         timeout_seconds=decompile_timeout,
-        retry_timeout_seconds=decompile_timeout * 3,
+        retry_timeout_seconds=max(decompile_timeout * 3, min_retry_timeout),
         recycle_every=2000,
         max_workers=workers,
         max_payload_mb=max_payload_mb,

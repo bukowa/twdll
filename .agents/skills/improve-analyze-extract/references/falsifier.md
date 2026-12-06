@@ -20,15 +20,16 @@ Never modify `tools/verify/verify_<topic>.py`, `.twdll/`, `cli/`, `PLAN.md`, or 
 2. **Run an independent raw-byte spot-check:**
    - Inspect `tools/verify/.out/*.json` (especially the largest intervals, boundary addresses, and rare buckets) and decode/read the corresponding raw file offsets in `.twdll/init/binaries/<staged_file>` using `iced-x86` / `pyelftools` / `pefile` (or via `./tools/remote` with `BypassSandbox: true` if remote-only) to attempt to disprove `Prover`'s bucket labels.
 
-3. **Check pipeline attribution & repository hygiene:**
+3. **Check pipeline attribution, Value/Harm & STOP gate, and repository hygiene:**
    - Read `PLAN.md`, `docs/re/<binary>/analysis.md`, and `cli/src/twdll/_ghidra/profiles.py`.
-   - Flag if the defect is attributed to `extract` when the divergence actually starts upstream in `analyze` (or vice versa), if an anomaly on ELF64 is already intentionally superseded downstream by `enrich_passes`, if a proposed `PLAN.md` task is YAGNI churn for a trivial check adjustment, or if transient `.gpr`/`.sqlite` defect counts are proposed for `docs/re/<binary>/analysis.md`.
+   - Flag if the defect is attributed to `extract` when the divergence actually starts upstream in `analyze` (or vice versa), if an anomaly on ELF64 is already intentionally superseded downstream by `enrich_passes`, or if transient `.gpr`/`.sqlite` defect counts are proposed for `docs/re/<binary>/analysis.md`.
+   - **Mandatory Value / Harm & STOP Gate:** For every proven defect/bucket, explicitly answer: *(1)* what real downstream `.sqlite` / `derive` / PE32 harm it causes, *(2)* what fixing it delivers vs. its cost/risk (RAM, runtime, false-positive refs, cross-ABI `xrefs` noise, or maintenance burden), and *(3)* a clear verdict: **`FIX`**, **`REPORT-ONLY`**, or **`STOP`** (accept as-is). Default to **`STOP`** for marginal edge cases on `attila_linux_64` or any "fix" that improves `.gpr` byte cosmetics while degrading `.sqlite` / `derive` signal.
 
 ## Finalize Dossier & Return Verdict
 
 Update `tools/verify/verify_<topic>.md` in place:
 1. Replace `Status: UNVERIFIED (Prover Draft)` in the header with `Status: SURVIVED`, `Status: SCRIPT_FLAW`, or `Status: FALSIFIED_BY_BINARY` (leave unchanged if `BLOCKED_MISSING_TOOL`).
-2. Fill in `## Falsifier Audit` with: *(a)* Verdict, *(b)* 4-Proof-Sins check result & dossier-vs-JSON parity check, *(c)* exact independent raw-byte spot-checks (`VA`, decoded instructions / raw hex), and *(d)* earliest owning pipeline slot + repository-hygiene notes (confirming no transient defect counts leak into `docs/re/`).
+2. Fill in `## Falsifier Audit` with: *(a)* Verdict, *(b)* 4-Proof-Sins check result & dossier-vs-JSON parity check, *(c)* exact independent raw-byte spot-checks (`VA`, decoded instructions / raw hex), and *(d)* a plain **Decision Table** (`Finding | Real Impact on .sqlite / Goal | What Fixing Delivers + Cost/Risk | Verdict: FIX / REPORT-ONLY / STOP`) plus earliest owning slot and repository-hygiene notes (confirming no transient defect counts leak into `docs/re/`).
 
 Return one of four statuses to the parent agent with exact evidence and the updated path `tools/verify/verify_<topic>.md`:
 - **`SURVIVED`:** Script bounds, independent oracle, raw-byte spot-checks, and upstream/downstream attribution all hold with `0` cheats.

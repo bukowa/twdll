@@ -183,6 +183,29 @@ def _rule_extract_health(rctx: ExtractCheckContext) -> list[str]:
         if cnt == 0:
             failures.append(f"table '{tbl}' is empty")
 
+    fn_cnt = int(rctx.conn.execute("SELECT COUNT(*) FROM functions").fetchone()[0])
+    pseudo_cnt = int(rctx.conn.execute("SELECT COUNT(*) FROM pseudocode").fetchone()[0])
+    if pseudo_cnt != fn_cnt:
+        failures.append(
+            f"pseudocode conservation mismatch: COUNT(pseudocode)={pseudo_cnt} != COUNT(functions)={fn_cnt}"
+        )
+
+    skipped_init = int(
+        rctx.conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM pseudocode AS p
+            LEFT JOIN sections AS s ON p.function_address BETWEEN s.start_address AND s.end_address
+            WHERE p.status = 'skipped'
+              AND (s.is_initialized IS NULL OR s.is_initialized != 0)
+            """
+        ).fetchone()[0]
+    )
+    if skipped_init > 0:
+        failures.append(
+            f"{skipped_init} functions with status='skipped' lie outside is_initialized=0 sections"
+        )
+
     baddata_cnt = int(
         rctx.conn.execute(
             """
