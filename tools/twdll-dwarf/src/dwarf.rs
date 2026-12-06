@@ -787,6 +787,13 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
         }
     }
 
+    // Ubuntu Clang 3.4 emits dummy `DW_AT_vtable_elem_location = DW_OP_constu 0` on
+    // every virtual destructor declaration (whereas GCC omits it). Itanium ABI assigns
+    // virtual destructors a dual `D1`/`D0` pair recovered directly from `_ZTV` + `.symtab`.
+    if name.as_deref().is_some_and(is_destructor_leaf) {
+        vtable_slot_index = None;
+    }
+
     let make_qual = |stack: &[String], n: Option<&str>, anon_off: usize| -> String {
         match n {
             Some(s) if !in_function_scope => {
@@ -3014,10 +3021,13 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
                 .or_else(|| spec1.and_then(|s| s.return_type_off))
                 .or_else(|| spec2.and_then(|s| s.return_type_off));
             let return_type_id = ret_off.and_then(|ro| cu_to_global_type.get(&ro).copied());
-            let vtable_slot_index = sp
-                .vtable_slot_index
-                .or_else(|| spec1.and_then(|s| s.vtable_slot_index))
-                .or_else(|| spec2.and_then(|s| s.vtable_slot_index));
+            let vtable_slot_index = if is_destructor_leaf(&qual_name) {
+                None
+            } else {
+                sp.vtable_slot_index
+                    .or_else(|| spec1.and_then(|s| s.vtable_slot_index))
+                    .or_else(|| spec2.and_then(|s| s.vtable_slot_index))
+            };
             let virtuality = if sp.virtuality != 0 {
                 sp.virtuality
             } else if let Some(s1) = spec1
@@ -3502,10 +3512,33 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         type_ztv_candidates,
     );
 
+    let has_primary_vtable_decl = |tid: i64| -> bool {
+        let mut cur = Some(tid);
+        let mut seen: [i64; 16] = [0; 16];
+        let mut depth = 0usize;
+        while let Some(c) = cur {
+            if depth >= 16 || seen[..depth].contains(&c) {
+                break;
+            }
+            if raw_vtable_decls.contains_key(&c) {
+                return true;
+            }
+            seen[depth] = c;
+            depth += 1;
+            cur = raw_direct_inherits.get(&c).and_then(|inhs| {
+                inhs.iter()
+                    .find(|&&(_, boff, _, is_virt)| !is_virt && boff == Some(0))
+                    .map(|&(btid, _, _, _)| resolve_global_underlying(&batch.types, btid))
+            });
+        }
+        false
+    };
+
     let mut poly_tids: Vec<i64> = (1..=(batch.types.len() as i64))
         .filter(|&tid| {
-            raw_vtable_decls.contains_key(&tid)
-                || batch.types[(tid - 1) as usize].vtable_address.is_some()
+            let t = &batch.types[(tid - 1) as usize];
+            t.vtable_address.is_some()
+                || (matches!(t.kind, "struct" | "class") && has_primary_vtable_decl(tid))
         })
         .collect();
     poly_tids.sort_unstable();
@@ -3516,103 +3549,19 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         let decl_slots =
             resolve_class_vtable_slots(tid, &raw_vtable_decls, &raw_direct_inherits, &batch.types);
 
-        let mut slot_map: HashMap<i64, VtableEntryRow> = HashMap::new();
-        for decl in decl_slots {
-            let slot_idx = decl.slot_index;
-            let target_addr = ztv_info
-                .and_then(|z| z.slot_targets.get(slot_idx as usize).copied())
-                .filter(|&a| a != 0);
-            let is_pure = decl.is_pure_virtual
-                || target_addr.is_some_and(|a| vtable_index.pure_virtual_addrs.contains(&a));
-            let fid = decl
-                .linkage_name
-                .as_ref()
-                .and_then(|l| func_id_by_linkage.get(l).copied())
-                .or_else(|| target_addr.and_then(|a| func_id_by_address.get(&(a as i64)).copied()))
-                .or_else(|| {
-                    Some(get_or_insert_decl_function(
-                        &decl,
-                        &mut decl_func_id_by_slot,
-                        &mut next_function_id,
-                        &batch.types,
-                        &mut batch.functions,
-                        &mut batch.parameters,
-                    ))
-                });
-
-            slot_map.insert(
-                slot_idx,
-                VtableEntryRow {
-                    class_type_id: tid,
-                    slot_index: slot_idx,
-                    method_name: decl.method_name.clone(),
-                    linkage_name: decl.linkage_name,
-                    function_id: fid,
-                    target_address: target_addr.map(|a| a as i64),
-                    is_pure_virtual: is_pure,
-                },
-            );
-
-            // Itanium dual virtual destructor slot (`D1Ev` at `slot_idx`, `D0Ev` deleting dtor at `slot_idx + 1`)
-            if decl.method_name.starts_with('~') {
-                let d0_slot = slot_idx + 1;
-                let d0_target = ztv_info
-                    .and_then(|z| z.slot_targets.get(d0_slot as usize).copied())
-                    .filter(|&a| a != 0);
-                let d0_sym = d0_target.and_then(|a| vtable_index.func_sym_by_addr.get(&a).cloned());
-                let d0_fid = d0_sym
-                    .as_ref()
-                    .and_then(|l| func_id_by_linkage.get(l).copied())
-                    .or_else(|| {
-                        d0_target.and_then(|a| func_id_by_address.get(&(a as i64)).copied())
-                    })
-                    .or(fid);
-                slot_map.entry(d0_slot).or_insert(VtableEntryRow {
-                    class_type_id: tid,
-                    slot_index: d0_slot,
-                    method_name: format!("{}_deleting", decl.method_name),
-                    linkage_name: d0_sym,
-                    function_id: d0_fid,
-                    target_address: d0_target.map(|a| a as i64),
-                    is_pure_virtual: is_pure,
-                });
-            }
-        }
-
-        if let Some(z) = ztv_info {
-            for (slot_idx, &target_va) in z.slot_targets.iter().enumerate() {
-                let s = slot_idx as i64;
-                if slot_map.contains_key(&s) || target_va == 0 {
-                    continue;
-                }
-                let sym = vtable_index.func_sym_by_addr.get(&target_va).cloned();
-                let is_pure = vtable_index.pure_virtual_addrs.contains(&target_va);
-                let fid = sym
-                    .as_ref()
-                    .and_then(|l| func_id_by_linkage.get(l).copied())
-                    .or_else(|| func_id_by_address.get(&(target_va as i64)).copied());
-                let mname = fid
-                    .and_then(|id| batch.functions.get((id - 1) as usize))
-                    .map(|f| f.qualified_name.clone())
-                    .or_else(|| sym.clone())
-                    .unwrap_or_else(|| format!("vfunc_slot_{s}"));
-                slot_map.insert(
-                    s,
-                    VtableEntryRow {
-                        class_type_id: tid,
-                        slot_index: s,
-                        method_name: mname,
-                        linkage_name: sym,
-                        function_id: fid,
-                        target_address: Some(target_va as i64),
-                        is_pure_virtual: is_pure,
-                    },
-                );
-            }
-        }
-
-        let mut rows: Vec<_> = slot_map.into_values().collect();
-        rows.sort_by_key(|r| r.slot_index);
+        let rows = build_primary_vtable_entries(
+            tid,
+            ztv_info,
+            decl_slots,
+            &vtable_index,
+            &func_id_by_linkage,
+            &func_id_by_address,
+            &mut decl_func_id_by_slot,
+            &mut next_function_id,
+            &batch.types,
+            &mut batch.functions,
+            &mut batch.parameters,
+        );
         batch.vtable_entries.extend(rows);
 
         if let Some(z) = ztv_info {
@@ -4304,6 +4253,127 @@ fn assign_canonical_vtables<'a>(
     }
 
     ztv_by_tid
+}
+
+fn is_destructor_leaf(name: &str) -> bool {
+    name.rsplit("::")
+        .next()
+        .is_some_and(|leaf| leaf.starts_with('~'))
+}
+
+fn is_itanium_deleting_dtor_sym(sym: &str) -> bool {
+    if !sym.starts_with("_Z") {
+        return false;
+    }
+    if sym.ends_with("D0Ev") {
+        return true;
+    }
+    if let Some(rest) = sym.rsplit("D0E_").next()
+        && rest.len() < sym.len()
+        && let Some(digits) = rest.strip_suffix('v')
+    {
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_primary_vtable_entries(
+    tid: i64,
+    ztv_info: Option<&ZtvSymbolInfo>,
+    decl_slots: Vec<RawVtableDecl>,
+    vtable_index: &ElfVtableIndex,
+    func_id_by_linkage: &HashMap<String, i64>,
+    func_id_by_address: &FnvHashMap<i64, i64>,
+    decl_func_id_by_slot: &mut FnvHashMap<(i64, i64), i64>,
+    next_function_id: &mut i64,
+    types: &[TypeRow],
+    functions: &mut Vec<FunctionRow>,
+    parameters: &mut Vec<ParameterRow>,
+) -> Vec<VtableEntryRow> {
+    let mut slot_map: HashMap<i64, VtableEntryRow> = HashMap::new();
+    for decl in decl_slots {
+        let slot_idx = decl.slot_index;
+        let target_addr = ztv_info
+            .and_then(|z| z.slot_targets.get(slot_idx as usize).copied())
+            .filter(|&a| a != 0);
+        let is_pure = decl.is_pure_virtual
+            || target_addr.is_some_and(|a| vtable_index.pure_virtual_addrs.contains(&a));
+        let target_sym = target_addr.and_then(|a| vtable_index.func_sym_by_addr.get(&a).cloned());
+        let resolved_linkage = if is_pure {
+            decl.linkage_name.clone()
+        } else {
+            decl.linkage_name.clone().or(target_sym)
+        };
+        let fid = resolved_linkage
+            .as_ref()
+            .and_then(|l| func_id_by_linkage.get(l).copied())
+            .or_else(|| target_addr.and_then(|a| func_id_by_address.get(&(a as i64)).copied()))
+            .or_else(|| {
+                Some(get_or_insert_decl_function(
+                    &decl,
+                    decl_func_id_by_slot,
+                    next_function_id,
+                    types,
+                    functions,
+                    parameters,
+                ))
+            });
+
+        slot_map.insert(
+            slot_idx,
+            VtableEntryRow {
+                class_type_id: tid,
+                slot_index: slot_idx,
+                method_name: decl.method_name,
+                linkage_name: resolved_linkage,
+                function_id: fid,
+                target_address: target_addr.map(|a| a as i64),
+                is_pure_virtual: is_pure,
+            },
+        );
+    }
+
+    if let Some(z) = ztv_info {
+        for (slot_idx, &target_va) in z.slot_targets.iter().enumerate() {
+            let s = slot_idx as i64;
+            if slot_map.contains_key(&s) || target_va == 0 {
+                continue;
+            }
+            let sym = vtable_index.func_sym_by_addr.get(&target_va).cloned();
+            let is_pure = vtable_index.pure_virtual_addrs.contains(&target_va);
+            let fid = sym
+                .as_ref()
+                .and_then(|l| func_id_by_linkage.get(l).copied())
+                .or_else(|| func_id_by_address.get(&(target_va as i64)).copied());
+            let mut mname = fid
+                .and_then(|id| functions.get((id - 1) as usize))
+                .map(|f| f.qualified_name.clone())
+                .or_else(|| sym.clone())
+                .unwrap_or_else(|| format!("vfunc_slot_{s}"));
+            if sym.as_deref().is_some_and(is_itanium_deleting_dtor_sym)
+                && !mname.ends_with("_deleting")
+            {
+                mname.push_str("_deleting");
+            }
+            slot_map.insert(
+                s,
+                VtableEntryRow {
+                    class_type_id: tid,
+                    slot_index: s,
+                    method_name: mname,
+                    linkage_name: sym,
+                    function_id: fid,
+                    target_address: Some(target_va as i64),
+                    is_pure_virtual: is_pure,
+                },
+            );
+        }
+    }
+
+    let mut rows: Vec<_> = slot_map.into_values().collect();
+    rows.sort_by_key(|r| r.slot_index);
+    rows
 }
 
 #[cfg(test)]
@@ -6316,5 +6386,143 @@ mod tests {
         // Abstract base must NOT absorb `DerivedLeaf`'s vtable via an inherited slot
         assert_eq!(types[1].vtable_address, None);
         assert_eq!(ztv_by_tid.len(), 1);
+    }
+
+    #[test]
+    fn test_primary_vtable_entries_recover_dtors_from_ztv_and_backfill_linkage() {
+        assert!(is_destructor_leaf("~CONTROLLER"));
+        assert!(is_destructor_leaf("NS::CONTROLLER::~CONTROLLER"));
+        assert!(!is_destructor_leaf("NS::CONTROLLER::p_disable"));
+
+        assert!(is_itanium_deleting_dtor_sym("_ZN2NS10CONTROLLERD0Ev"));
+        assert!(is_itanium_deleting_dtor_sym("_ZZ4funcvEN5LocalD0E_0v"));
+        assert!(!is_itanium_deleting_dtor_sym("_ZN2NS10CONTROLLERD1Ev"));
+        assert!(!is_itanium_deleting_dtor_sym("_ZN2NS10CONTROLLERD2Ev"));
+        assert!(!is_itanium_deleting_dtor_sym("_ZN2NS10CONTROLLER9p_disableEv"));
+
+        let types = vec![make_type(1, "class", "NS::Derived", Some(16), None, false)];
+        let make_fn = |id: i64, addr: i64, ln: Option<&str>, qn: &str| FunctionRow {
+            function_id: id,
+            unit_id: 1,
+            address: Some(addr),
+            byte_size: Some(16),
+            linkage_name: ln.map(str::to_string),
+            qualified_name: qn.to_string(),
+            containing_type_id: Some(1),
+            return_type_id: None,
+            vtable_slot_index: None,
+            virtuality: 1,
+            is_inline: false,
+            is_declaration: false,
+            is_variadic: false,
+            has_object_pointer: true,
+            is_sret: false,
+            decl_file: None,
+            decl_line: None,
+        };
+        let mut functions = vec![
+            make_fn(
+                1,
+                0x40_1000,
+                Some("_ZN2NS4Base9p_disableEv"),
+                "NS::Base::p_disable",
+            ),
+            make_fn(2, 0x40_1010, None, "NS::Derived::operator()"),
+            make_fn(3, 0x40_1020, None, "NS::Derived::~Derived"),
+            make_fn(4, 0x40_1030, None, "NS::Derived::~Derived"),
+        ];
+        let mut parameters = Vec::new();
+        let mut func_id_by_linkage = HashMap::new();
+        func_id_by_linkage.insert("_ZN2NS4Base9p_disableEv".to_string(), 1);
+        let mut func_id_by_address = FnvHashMap::default();
+        func_id_by_address.insert(0x40_1000, 1);
+        func_id_by_address.insert(0x40_1010, 2);
+        func_id_by_address.insert(0x40_1020, 3);
+        func_id_by_address.insert(0x40_1030, 4);
+
+        let mut func_sym_by_addr = HashMap::new();
+        func_sym_by_addr.insert(0x40_1000, "_ZN2NS4Base9p_disableEv".to_string());
+        func_sym_by_addr.insert(0x40_1010, "_ZNK2NS7DerivedclEv".to_string());
+        func_sym_by_addr.insert(0x40_1020, "_ZN2NS7DerivedD2Ev".to_string());
+        func_sym_by_addr.insert(0x40_1030, "_ZN2NS7DerivedD0Ev".to_string());
+
+        let ztv = ZtvSymbolInfo {
+            symbol_name: "_ZTVN2NS7DerivedE".to_string(),
+            vtable_address: 0x60_0010,
+            slot_targets: vec![0x40_1000, 0x40_1010, 0x40_1020, 0x40_1030],
+            secondary_vtables: Vec::new(),
+        };
+        let vtable_index = ElfVtableIndex {
+            ztvs: vec![],
+            ztv_by_class: HashMap::new(),
+            ztv_by_mangled_key: HashMap::new(),
+            pure_virtual_addrs: HashSet::new(),
+            func_sym_by_addr,
+            data_sym_by_name: HashMap::new(),
+            ctor_sym_names: HashSet::new(),
+        };
+
+        let decl_slots = vec![
+            RawVtableDecl {
+                slot_index: 0,
+                method_name: "p_disable".to_string(),
+                linkage_name: Some("_ZN2NS4Base9p_disableEv".to_string()),
+                is_pure_virtual: false,
+                declaring_class_tid: 1,
+                unit_id: 1,
+                qualified_name: "NS::Base::p_disable".to_string(),
+                return_type_id: None,
+                virtuality: 1,
+                is_inline: false,
+                is_variadic: false,
+                has_object_pointer: true,
+                decl_file: None,
+                decl_line: None,
+                params: Vec::new(),
+            },
+            RawVtableDecl {
+                slot_index: 1,
+                method_name: "operator()".to_string(),
+                linkage_name: None,
+                is_pure_virtual: false,
+                declaring_class_tid: 1,
+                unit_id: 1,
+                qualified_name: "NS::Derived::operator()".to_string(),
+                return_type_id: None,
+                virtuality: 1,
+                is_inline: false,
+                is_variadic: false,
+                has_object_pointer: true,
+                decl_file: None,
+                decl_line: None,
+                params: Vec::new(),
+            },
+        ];
+
+        let mut decl_func_id_by_slot = FnvHashMap::default();
+        let mut next_function_id = 5;
+        let rows = build_primary_vtable_entries(
+            1,
+            Some(&ztv),
+            decl_slots,
+            &vtable_index,
+            &func_id_by_linkage,
+            &func_id_by_address,
+            &mut decl_func_id_by_slot,
+            &mut next_function_id,
+            &types,
+            &mut functions,
+            &mut parameters,
+        );
+
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].method_name, "p_disable");
+        assert_eq!(rows[0].linkage_name.as_deref(), Some("_ZN2NS4Base9p_disableEv"));
+        assert_eq!(rows[1].method_name, "operator()");
+        assert_eq!(rows[1].linkage_name.as_deref(), Some("_ZNK2NS7DerivedclEv"));
+        assert_eq!(rows[2].method_name, "NS::Derived::~Derived");
+        assert_eq!(rows[2].linkage_name.as_deref(), Some("_ZN2NS7DerivedD2Ev"));
+        assert_eq!(rows[3].method_name, "NS::Derived::~Derived_deleting");
+        assert_eq!(rows[3].linkage_name.as_deref(), Some("_ZN2NS7DerivedD0Ev"));
     }
 }

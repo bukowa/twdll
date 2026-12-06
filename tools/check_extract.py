@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -46,6 +48,8 @@ _STATIC_NORETURN_NAMES = (
     "png_error",
     "abort",
 )
+_ITANIUM_DTOR_RE = re.compile(r"D[012]E(?:_\d+)?v$")
+_ITANIUM_DELETING_DTOR_RE = re.compile(r"D0E(?:_\d+)?v$")
 
 
 @dataclass(frozen=True)
@@ -492,6 +496,97 @@ def _rule_elf_vtable_physics(rctx: ExtractCheckContext) -> list[str]:
                         f"linked primary vtables {len(primary_rows)}/{readable_ztv} "
                         f"({link_ratio:.2%}) below 99.5%"
                     )
+    return failures
+
+
+@extract_rule(
+    "elf_vtable_slot_names",
+    binaries=(BinaryName.ATTILA_LINUX_64,),
+    requires_dwarf=True,
+    requires_binary=True,
+)
+def _rule_elf_vtable_slot_names(rctx: ExtractCheckContext) -> list[str]:
+    assert rctx.binary_path is not None
+    failures: list[str] = []
+
+    func_syms_by_addr: dict[int, set[str]] = defaultdict(set)
+    with rctx.binary_path.open("rb") as stream:
+        elf = ELFFile(stream)
+        for sec in elf.iter_sections():
+            if str(sec["sh_type"]) not in ("SHT_SYMTAB", "SHT_DYNSYM"):
+                continue
+            for sym in sec.iter_symbols():
+                val = int(sym["st_value"])
+                if val and sym.name and str(sym["st_info"]["type"]) == "STT_FUNC":
+                    func_syms_by_addr[val].add(sym.name)
+
+    missing_or_wrong_linkage: list[tuple[int, int, str, str | None, list[str]]] = []
+    dtor_tag_mismatch: list[tuple[int, int, str, list[str]]] = []
+    fn_name_mismatch: list[tuple[int, int, str, str]] = []
+
+    rows = rctx.conn.execute(
+        """
+        SELECT e.class_type_id, e.slot_index, e.method_name, e.linkage_name,
+               e.target_address, f.qualified_name, f.linkage_name
+        FROM dwarf_vtable_entries AS e
+        LEFT JOIN dwarf_functions AS f ON f.function_id = e.function_id
+        WHERE e.is_pure_virtual = 0 AND e.target_address IS NOT NULL
+        """
+    ).fetchall()
+
+    for ctid, slot, mname, lname, taddr, fn_qname, fn_linkage in rows:
+        syms = func_syms_by_addr.get(int(taddr))
+        if not syms or any("__cxa_pure_virtual" in s for s in syms):
+            continue
+
+        if lname is None or str(lname) not in syms:
+            missing_or_wrong_linkage.append(
+                (int(ctid), int(slot), str(mname), lname, sorted(syms)[:2])
+            )
+
+        mleaf = str(mname).rsplit("::", 1)[-1]
+        is_mname_dtor = mleaf.startswith("~")
+        is_mname_deleting = is_mname_dtor and mleaf.endswith("_deleting")
+        has_dtor_sym = any(_ITANIUM_DTOR_RE.search(s) for s in syms)
+        all_dtor_syms = all(_ITANIUM_DTOR_RE.search(s) for s in syms)
+        has_deleting_sym = any(_ITANIUM_DELETING_DTOR_RE.search(s) for s in syms)
+
+        if (
+            (is_mname_dtor and not has_dtor_sym)
+            or (not is_mname_dtor and all_dtor_syms)
+            or (is_mname_deleting and not has_deleting_sym)
+        ):
+            dtor_tag_mismatch.append(
+                (int(ctid), int(slot), str(mname), sorted(syms)[:2])
+            )
+
+        if fn_qname is not None:
+            fn_leaf = str(fn_qname).rsplit("::", 1)[-1]
+            norm_mleaf = mleaf[:-9] if is_mname_deleting else mleaf
+            is_covariant_thunk = isinstance(fn_linkage, str) and fn_linkage.startswith(
+                ("_ZTch", "_ZTcv")
+            )
+            both_dtors = norm_mleaf.startswith("~") and fn_leaf.startswith("~")
+            if norm_mleaf != fn_leaf and not both_dtors and not is_covariant_thunk:
+                fn_name_mismatch.append(
+                    (int(ctid), int(slot), str(mname), str(fn_qname))
+                )
+
+    if missing_or_wrong_linkage:
+        failures.append(
+            f"{len(missing_or_wrong_linkage)} non-pure vtable entries have NULL or mismatched "
+            f"linkage_name vs .symtab: {missing_or_wrong_linkage[:5]}"
+        )
+    if dtor_tag_mismatch:
+        failures.append(
+            f"{len(dtor_tag_mismatch)} non-pure vtable entries disagree on destructor identity "
+            f"with .symtab: {dtor_tag_mismatch[:5]}"
+        )
+    if fn_name_mismatch:
+        failures.append(
+            f"{len(fn_name_mismatch)} non-pure vtable entries disagree on method_name "
+            f"with resolved dwarf_functions.qualified_name: {fn_name_mismatch[:5]}"
+        )
     return failures
 
 
