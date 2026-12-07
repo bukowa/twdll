@@ -19,7 +19,6 @@ starting new features or architectural changes.
 | Per-binary analysis, compiler, ABI, DWARF, and Ghidra facts | `docs/re/<binary>/analysis.md` |
 | Per-binary subsystem RE fact sheets | `docs/re/<binary>/<topic>.md` (`attila_linux_64` first) |
 | Remote compute host (optional SSH offload) | [.agents/rules/remote.md](.agents/rules/remote.md) |
-| Auditing `analyze` / `extract` anomalies & RE claims | [.agents/skills/improve-analyze-extract/SKILL.md](.agents/skills/improve-analyze-extract/SKILL.md) |
 
 ## Working Rules
 
@@ -30,21 +29,26 @@ starting new features or architectural changes.
 - **One pass per session & binary physics:** Measure the empirical baseline first, prototype in
   `/tmp` against `./tools/check`, and ship one isolated pass at a time using exact ELF/PE/ABI keys
   (`.symtab` `<->` `DW_AT_linkage_name`, PE `.reloc`, `.eh_frame`, `RET imm16`, `offset_to_top`)—
-  never string/prologue/mnemonic heuristics, silent skips, fake-Ghidra mock harnesses, or
-  hardcoded build VAs/counts. Keep `.twdll/extract/*.sqlite` strictly single-binary facts (`PRAGMA
-  foreign_keys = OFF` during staging bulk loads; atomic `PRAGMA foreign_key_check` before
-  promotion).
+  never string/prologue/mnemonic heuristics, unaligned opcode byte-scanning, `[lo, hi)` interval
+  shadowing, Ghidra-on-Ghidra circular validation, silent skips, fake-Ghidra mock harnesses, or
+  hardcoded build VAs/counts. Use only repo-local `.twdll/` tools (`.twdll/uv/venv/` `pefile`,
+  `pyelftools`, `iced-x86`, `sqlite3 ?mode=ro`, `twdll._ghidra.start_ghidra` +
+  `open_ghidra_program_readonly`, and `.twdll/init/tools/*`)—never host `PATH` RE binaries,
+  `XDG_*` redirects, or `LD_LIBRARY_PATH` hacks. Keep `.twdll/extract/*.sqlite` strictly
+  single-binary facts (`PRAGMA foreign_keys = OFF` during staging bulk loads; atomic `PRAGMA
+  foreign_key_check` before promotion).
 - **Plan hygiene & `SHA256` provenance:** `PLAN.md` and `docs/plans/*.md` hold open tasks
   (`- [ ] **[ID]**`) only—never `- [x]` changelogs. When a task `[ID]` finishes, delete its line
-  from `PLAN.md`, record verified engine facts in `docs/re/` tagged with binary `SHA256` and
-  verification method (mark unproven claims `ASSUMPTION / To settle`), and include `[ID]` in the
-  commit message. If binary bytes contradict `docs/re/`, stop and report `(binary, SHA256,
-  address, raw bytes)`.
+  from `PLAN.md`, record durable verified engine facts in `docs/re/` tagged with binary `SHA256`
+  and verification method (never transient pre-fix defect counts; mark unproven claims
+  `ASSUMPTION / To settle`), and include `[ID]` in the commit message. If binary bytes contradict
+  `docs/re/`, stop and report `(binary, SHA256, address, raw bytes)`.
 - **Frozen tree is off-limits:** Never edit `src/`, root `CMakeLists.txt`, root `tests/`,
   `docs/CMakeLists.txt`, `docs/engine_tweakers_inventory.md`, or `docs/{lua,attila,rome2}/`.
 - **Approval & state safety:** Before editing repository files, state the exact files and scope
   and wait for explicit approval. Never edit/delete live `.twdll/`, `twdll.toml`, add dependencies,
-  or run `clean` / git commit / tag / push without explicit approval.
+  or run heavy `twdll analyze|extract`, `clean`, or git commit / tag / push without explicit
+  approval.
 - **Simplicity & cross-platform:** Never add `schema_version` or migration shims. Keep
   `WorkspaceContext` (`domain.py`) as the single source of workspace paths/enums, keep `cli.py`
   wrapping the typed step functions, use no hardcoded machine paths or `shell=True`,
