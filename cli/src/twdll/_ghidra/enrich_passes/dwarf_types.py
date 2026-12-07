@@ -60,7 +60,11 @@ _SIZE_FALLBACK_TYPES: dict[int, str] = {
 
 def map_primitive(qname: str, byte_size: int | None, dtm: Any) -> Any:
     """Map a DWARF primitive name/size to a Ghidra built-in `DataType`."""
-    cls_name = _PRIMITIVE_DATA_TYPES.get(qname.strip())
+    cleaned = qname.strip()
+    if cleaned in ("decltype(nullptr)", "nullptr_t"):
+        void_dt = runtime.jclass("ghidra.program.model.data.VoidDataType").dataType
+        return dtm.getPointer(void_dt, byte_size or 8)
+    cls_name = _PRIMITIVE_DATA_TYPES.get(cleaned)
     if cls_name is not None:
         return runtime.jclass(cls_name).dataType
     fallback_cls = _SIZE_FALLBACK_TYPES.get(byte_size or 4)

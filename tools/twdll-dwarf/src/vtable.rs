@@ -18,6 +18,7 @@ pub struct ZtvSymbolInfo {
     pub secondary_vtables: Vec<SecondaryVtableInfo>,
 }
 
+#[derive(Default)]
 pub struct ElfVtableIndex {
     pub ztvs: Vec<ZtvSymbolInfo>,
     pub ztv_by_class: HashMap<String, usize>,
@@ -25,6 +26,8 @@ pub struct ElfVtableIndex {
     pub pure_virtual_addrs: HashSet<u64>,
     pub func_sym_by_addr: HashMap<u64, String>,
     pub data_sym_by_name: HashMap<String, u64>,
+    pub data_sym_size_by_name_addr: HashMap<(String, u64), u64>,
+    pub data_sym_size_by_addr: HashMap<u64, u64>,
     pub ctor_sym_names: HashSet<String>,
 }
 
@@ -127,6 +130,8 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
     let mut pure_virtual_addrs: HashSet<u64> = HashSet::new();
     let mut func_sym_by_addr: HashMap<u64, String> = HashMap::new();
     let mut data_sym_by_name: HashMap<String, u64> = HashMap::new();
+    let mut data_sym_size_by_name_addr: HashMap<(String, u64), u64> = HashMap::new();
+    let mut data_sym_size_by_addr: HashMap<u64, u64> = HashMap::new();
     let mut ctor_sym_names: HashSet<String> = HashSet::new();
 
     for sym in obj.symbols() {
@@ -155,6 +160,17 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
             }
             if is_indexable_data_symbol(name, addr, sym.kind()) {
                 data_sym_by_name.entry(name.to_string()).or_insert(addr);
+                let sz = sym.size();
+                if sz > 0 && sym.kind() == SymbolKind::Data {
+                    data_sym_size_by_name_addr
+                        .entry((name.to_string(), addr))
+                        .and_modify(|cur| *cur = (*cur).max(sz))
+                        .or_insert(sz);
+                    data_sym_size_by_addr
+                        .entry(addr)
+                        .and_modify(|cur| *cur = (*cur).max(sz))
+                        .or_insert(sz);
+                }
             }
         }
     }
@@ -246,6 +262,8 @@ pub fn build_elf_vtable_index(obj: &object::File<'_>) -> ElfVtableIndex {
         pure_virtual_addrs,
         func_sym_by_addr,
         data_sym_by_name,
+        data_sym_size_by_name_addr,
+        data_sym_size_by_addr,
         ctor_sym_names,
     }
 }

@@ -1210,6 +1210,14 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
             };
             let default_size = match kind {
                 "pointer" | "reference" | "rvalue_reference" => Some(8),
+                "primitive"
+                    if tag == gimli::DW_TAG_unspecified_type
+                        && qual_name == "decltype(nullptr)" =>
+                {
+                    byte_size
+                        .filter(|&s| s > 0)
+                        .or(Some(i64::from(unit.encoding().address_size)))
+                }
                 _ => byte_size,
             };
             cu_types.insert(
@@ -1962,6 +1970,336 @@ fn should_replace_global(
     rank(candidate) > rank(existing)
 }
 
+fn is_reference_global_type(types: &[TypeRow], tid: i64) -> bool {
+    let utid = resolve_global_underlying(types, tid);
+    types
+        .get((utid - 1) as usize)
+        .is_some_and(|t| matches!(t.kind, "reference" | "rvalue_reference"))
+}
+
+fn has_concrete_element_type(types: &[TypeRow], mut tid: i64) -> bool {
+    for _ in 0..12 {
+        let Some(t) = types.get((tid - 1) as usize) else {
+            return false;
+        };
+        match t.kind {
+            "typedef" | "const" | "volatile" => {
+                let Some(next) = t.target_type_id else {
+                    return false;
+                };
+                tid = next;
+            }
+            "array" => {
+                if t.array_count.is_none_or(|c| c <= 0) {
+                    return false;
+                }
+                let Some(next) = t.target_type_id else {
+                    return false;
+                };
+                tid = next;
+            }
+            "pointer" | "reference" | "rvalue_reference" | "ptr_to_member" => {
+                return t.byte_size.is_some_and(|s| s > 0);
+            }
+            _ => return !t.is_declaration && t.byte_size.is_some_and(|s| s > 0),
+        }
+    }
+    false
+}
+
+fn lookup_elf_global_size(
+    vtable_index: &ElfVtableIndex,
+    addr: u64,
+    linkage_name: Option<&str>,
+) -> Option<i64> {
+    if let Some(ln) = linkage_name
+        && let Some(&sz) = vtable_index
+            .data_sym_size_by_name_addr
+            .get(&(ln.to_string(), addr))
+        && sz > 0
+    {
+        return i64::try_from(sz).ok();
+    }
+    vtable_index
+        .data_sym_size_by_addr
+        .get(&addr)
+        .copied()
+        .filter(|&sz| sz > 0)
+        .and_then(|sz| i64::try_from(sz).ok())
+}
+
+fn intern_structural_type(
+    types: &mut Vec<TypeRow>,
+    structural_ids: &mut StructuralTypeIdMap,
+    kind: &'static str,
+    target_id: Option<i64>,
+    array_count: Option<i64>,
+    containing_id: Option<i64>,
+) -> i64 {
+    let key = (kind, target_id, array_count, containing_id);
+    if let Some(&tid) = structural_ids.get(&key) {
+        return tid;
+    }
+    let tid = (types.len() as i64) + 1;
+    structural_ids.insert(key, tid);
+    let target_name = target_id
+        .and_then(|id| types.get((id - 1) as usize))
+        .map(|t| t.qualified_name.as_str())
+        .unwrap_or("void");
+    let qual_name = match kind {
+        "pointer" => format!("{target_name} *"),
+        "reference" => format!("{target_name} &"),
+        "rvalue_reference" => format!("{target_name} &&"),
+        "const" => format!("const {target_name}"),
+        "volatile" => format!("volatile {target_name}"),
+        "array" => format!("{target_name}[{}]", array_count.unwrap_or(1)),
+        _ => format!("{kind}::synth::{tid}"),
+    };
+    types.push(TypeRow {
+        type_id: tid,
+        kind,
+        qualified_name: qual_name,
+        byte_size: None,
+        target_type_id: target_id,
+        array_count,
+        containing_type_id: containing_id,
+        vtable_symbol: None,
+        vtable_address: None,
+        is_declaration: false,
+        is_non_trivial_for_calls: false,
+        is_stl_stub: false,
+        is_referenced: false,
+        abi_class: None,
+    });
+    tid
+}
+
+fn resolve_unbounded_array_global_type(
+    types: &mut Vec<TypeRow>,
+    structural_ids: &mut StructuralTypeIdMap,
+    vtable_index: &ElfVtableIndex,
+    addr: u64,
+    linkage_name: Option<&str>,
+    type_id: i64,
+) -> i64 {
+    let mut qualifiers: Vec<&'static str> = Vec::new();
+    let mut cur = type_id;
+    let mut saw_typedef = false;
+    let mut unbounded_elem_tid: Option<i64> = None;
+
+    for _ in 0..12 {
+        let Some(t) = types.get((cur - 1) as usize) else {
+            break;
+        };
+        match t.kind {
+            "const" | "volatile" => {
+                if !saw_typedef {
+                    qualifiers.push(t.kind);
+                }
+                let Some(next) = t.target_type_id else {
+                    break;
+                };
+                cur = next;
+            }
+            "typedef" => {
+                saw_typedef = true;
+                let Some(next) = t.target_type_id else {
+                    break;
+                };
+                cur = next;
+            }
+            "array" if t.array_count.is_none() => {
+                unbounded_elem_tid = t.target_type_id;
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    let Some(elem_tid) = unbounded_elem_tid else {
+        return type_id;
+    };
+    if !has_concrete_element_type(types, elem_tid) {
+        return type_id;
+    }
+    let Some(elf_sz) = lookup_elf_global_size(vtable_index, addr, linkage_name) else {
+        return type_id;
+    };
+    let elem_sz = type_byte_size_val(types, elem_tid);
+    if elem_sz <= 0 || elf_sz <= 0 || elf_sz % elem_sz != 0 {
+        return type_id;
+    }
+    let derived_count = elf_sz / elem_sz;
+    let mut new_tid = intern_structural_type(
+        types,
+        structural_ids,
+        "array",
+        Some(elem_tid),
+        Some(derived_count),
+        None,
+    );
+    for q in qualifiers.into_iter().rev() {
+        new_tid = intern_structural_type(types, structural_ids, q, Some(new_tid), None, None);
+    }
+    new_tid
+}
+
+struct InternCuTypeCtx<'a> {
+    cu_types: &'a FnvHashMap<usize, CuType>,
+    cu_to_global: &'a mut FnvHashMap<usize, i64>,
+    named_ids: &'a mut HashMap<&'static str, HashMap<String, i64>>,
+    structural_ids: &'a mut StructuralTypeIdMap,
+    types_out: &'a mut Vec<TypeRow>,
+}
+
+fn intern_cu_type(ctx: &mut InternCuTypeCtx<'_>, off: usize, depth: usize) -> i64 {
+    if let Some(&existing) = ctx.cu_to_global.get(&off) {
+        return existing;
+    }
+    if depth > 48 {
+        return 1;
+    }
+    let Some(ct) = ctx.cu_types.get(&off) else {
+        return 1;
+    };
+
+    let is_named_kind = matches!(
+        ct.kind,
+        "struct" | "class" | "union" | "enum" | "primitive" | "typedef"
+    );
+    if is_named_kind {
+        // Coalesce `struct` and `class` under a shared namespace key so forward declarations
+        // (`struct Foo;`) and definitions (`class Foo { ... };`) merge to the same type_id.
+        let dedup_kind = if ct.kind == "class" {
+            "struct"
+        } else {
+            ct.kind
+        };
+        if let Some(&tid) = ctx
+            .named_ids
+            .get(dedup_kind)
+            .and_then(|m| m.get(ct.qual_name.as_str()))
+        {
+            ctx.cu_to_global.insert(off, tid);
+            let idx = (tid - 1) as usize;
+            if !ct.is_decl && ctx.types_out[idx].is_declaration {
+                ctx.types_out[idx].is_declaration = false;
+                ctx.types_out[idx].kind = ct.kind;
+                if ct.byte_size.is_some() {
+                    ctx.types_out[idx].byte_size = ct.byte_size;
+                }
+            }
+            if ct.has_virtual_method || ct.has_destructor {
+                ctx.types_out[idx].is_non_trivial_for_calls = true;
+            }
+            if let Some(toff) = ct.target_off {
+                let should_set_target = match ctx.types_out[idx].target_type_id {
+                    None => true,
+                    Some(old_tid) if ct.kind == "typedef" => {
+                        let old_is_anon_decl = ctx.types_out.get((old_tid - 1) as usize).is_some_and(
+                            |t| t.is_declaration && t.qualified_name.starts_with("anon::"),
+                        );
+                        old_is_anon_decl
+                            && ctx.cu_types.get(&toff).is_some_and(|new_ct| {
+                                !new_ct.is_decl
+                                    && matches!(new_ct.kind, "struct" | "class" | "union" | "enum")
+                            })
+                    }
+                    Some(_) => false,
+                };
+                if should_set_target {
+                    let target_id = intern_cu_type(ctx, toff, depth + 1);
+                    ctx.types_out[idx].target_type_id = Some(target_id);
+                }
+            }
+            return tid;
+        }
+
+        let tid = (ctx.types_out.len() as i64) + 1;
+        ctx.named_ids
+            .entry(dedup_kind)
+            .or_default()
+            .insert(ct.qual_name.clone(), tid);
+        ctx.cu_to_global.insert(off, tid);
+
+        let direct_non_trivial = ct.has_virtual_method || ct.has_destructor;
+        let stl_stub = is_stl_stub_name(&ct.qual_name);
+
+        ctx.types_out.push(TypeRow {
+            type_id: tid,
+            kind: ct.kind,
+            qualified_name: ct.qual_name.clone(),
+            byte_size: ct.byte_size,
+            target_type_id: None,
+            array_count: None,
+            containing_type_id: None,
+            vtable_symbol: None,
+            vtable_address: None,
+            is_declaration: ct.is_decl,
+            is_non_trivial_for_calls: direct_non_trivial,
+            is_stl_stub: stl_stub,
+            is_referenced: false,
+            abi_class: None,
+        });
+
+        if let Some(toff) = ct.target_off {
+            let target_id = intern_cu_type(ctx, toff, depth + 1);
+            ctx.types_out[(tid - 1) as usize].target_type_id = Some(target_id);
+        }
+        if let Some(coff) = ct.containing_off {
+            let c_id = intern_cu_type(ctx, coff, depth + 1);
+            ctx.types_out[(tid - 1) as usize].containing_type_id = Some(c_id);
+        }
+        tid
+    } else {
+        let target_id = ct
+            .target_off
+            .map(|toff| intern_cu_type(ctx, toff, depth + 1));
+        let containing_id = ct
+            .containing_off
+            .map(|coff| intern_cu_type(ctx, coff, depth + 1));
+        let key = (ct.kind, target_id, ct.array_count, containing_id);
+        if let Some(&tid) = ctx.structural_ids.get(&key) {
+            ctx.cu_to_global.insert(off, tid);
+            return tid;
+        }
+        let tid = (ctx.types_out.len() as i64) + 1;
+        ctx.structural_ids.insert(key, tid);
+        ctx.cu_to_global.insert(off, tid);
+
+        let target_name = target_id
+            .and_then(|id| ctx.types_out.get((id - 1) as usize))
+            .map(|t| t.qualified_name.as_str())
+            .unwrap_or("void");
+        let qual_name = match ct.kind {
+            "pointer" => format!("{target_name} *"),
+            "reference" => format!("{target_name} &"),
+            "rvalue_reference" => format!("{target_name} &&"),
+            "const" => format!("const {target_name}"),
+            "volatile" => format!("volatile {target_name}"),
+            "array" => format!("{target_name}[{}]", ct.array_count.unwrap_or(1)),
+            _ => ct.qual_name.clone(),
+        };
+        ctx.types_out.push(TypeRow {
+            type_id: tid,
+            kind: ct.kind,
+            qualified_name: qual_name,
+            byte_size: ct.byte_size,
+            target_type_id: target_id,
+            array_count: ct.array_count,
+            containing_type_id: containing_id,
+            vtable_symbol: None,
+            vtable_address: None,
+            is_declaration: false,
+            is_non_trivial_for_calls: false,
+            is_stl_stub: false,
+            is_referenced: false,
+            abi_class: None,
+        });
+        tid
+    }
+}
+
 fn apply_verified_copy_or_move_ctors(
     types: &mut [TypeRow],
     candidates: &[CandidateCopyCtor],
@@ -2555,148 +2893,6 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         let mut cu_to_global_type: FnvHashMap<usize, i64> =
             FnvHashMap::with_capacity_and_hasher(cu_types.len(), Default::default());
 
-        struct InternCuTypeCtx<'a> {
-            cu_types: &'a FnvHashMap<usize, CuType>,
-            cu_to_global: &'a mut FnvHashMap<usize, i64>,
-            named_ids: &'a mut HashMap<&'static str, HashMap<String, i64>>,
-            structural_ids: &'a mut StructuralTypeIdMap,
-            types_out: &'a mut Vec<TypeRow>,
-        }
-
-        fn intern_cu_type(ctx: &mut InternCuTypeCtx<'_>, off: usize, depth: usize) -> i64 {
-            if let Some(&existing) = ctx.cu_to_global.get(&off) {
-                return existing;
-            }
-            if depth > 48 {
-                return 1;
-            }
-            let Some(ct) = ctx.cu_types.get(&off) else {
-                return 1;
-            };
-
-            let is_named_kind = matches!(
-                ct.kind,
-                "struct" | "class" | "union" | "enum" | "primitive" | "typedef"
-            );
-            if is_named_kind {
-                // Coalesce `struct` and `class` under a shared namespace key so forward declarations
-                // (`struct Foo;`) and definitions (`class Foo { ... };`) merge to the same type_id.
-                let dedup_kind = if ct.kind == "class" {
-                    "struct"
-                } else {
-                    ct.kind
-                };
-                if let Some(&tid) = ctx
-                    .named_ids
-                    .get(dedup_kind)
-                    .and_then(|m| m.get(ct.qual_name.as_str()))
-                {
-                    ctx.cu_to_global.insert(off, tid);
-                    let idx = (tid - 1) as usize;
-                    if !ct.is_decl && ctx.types_out[idx].is_declaration {
-                        ctx.types_out[idx].is_declaration = false;
-                        ctx.types_out[idx].kind = ct.kind;
-                        if ct.byte_size.is_some() {
-                            ctx.types_out[idx].byte_size = ct.byte_size;
-                        }
-                    }
-                    if ct.has_virtual_method || ct.has_destructor {
-                        ctx.types_out[idx].is_non_trivial_for_calls = true;
-                    }
-                    if ctx.types_out[idx].target_type_id.is_none()
-                        && let Some(toff) = ct.target_off
-                    {
-                        let target_id = intern_cu_type(ctx, toff, depth + 1);
-                        ctx.types_out[idx].target_type_id = Some(target_id);
-                    }
-                    return tid;
-                }
-
-                let tid = (ctx.types_out.len() as i64) + 1;
-                ctx.named_ids
-                    .entry(dedup_kind)
-                    .or_default()
-                    .insert(ct.qual_name.clone(), tid);
-                ctx.cu_to_global.insert(off, tid);
-
-                let direct_non_trivial = ct.has_virtual_method || ct.has_destructor;
-                let stl_stub = is_stl_stub_name(&ct.qual_name);
-
-                ctx.types_out.push(TypeRow {
-                    type_id: tid,
-                    kind: ct.kind,
-                    qualified_name: ct.qual_name.clone(),
-                    byte_size: ct.byte_size,
-                    target_type_id: None,
-                    array_count: None,
-                    containing_type_id: None,
-                    vtable_symbol: None,
-                    vtable_address: None,
-                    is_declaration: ct.is_decl,
-                    is_non_trivial_for_calls: direct_non_trivial,
-                    is_stl_stub: stl_stub,
-                    is_referenced: false,
-                    abi_class: None,
-                });
-
-                if let Some(toff) = ct.target_off {
-                    let target_id = intern_cu_type(ctx, toff, depth + 1);
-                    ctx.types_out[(tid - 1) as usize].target_type_id = Some(target_id);
-                }
-                if let Some(coff) = ct.containing_off {
-                    let c_id = intern_cu_type(ctx, coff, depth + 1);
-                    ctx.types_out[(tid - 1) as usize].containing_type_id = Some(c_id);
-                }
-                tid
-            } else {
-                let target_id = ct
-                    .target_off
-                    .map(|toff| intern_cu_type(ctx, toff, depth + 1));
-                let containing_id = ct
-                    .containing_off
-                    .map(|coff| intern_cu_type(ctx, coff, depth + 1));
-                let key = (ct.kind, target_id, ct.array_count, containing_id);
-                if let Some(&tid) = ctx.structural_ids.get(&key) {
-                    ctx.cu_to_global.insert(off, tid);
-                    return tid;
-                }
-                let tid = (ctx.types_out.len() as i64) + 1;
-                ctx.structural_ids.insert(key, tid);
-                ctx.cu_to_global.insert(off, tid);
-
-                let target_name = target_id
-                    .and_then(|id| ctx.types_out.get((id - 1) as usize))
-                    .map(|t| t.qualified_name.as_str())
-                    .unwrap_or("void");
-                let qual_name = match ct.kind {
-                    "pointer" => format!("{target_name} *"),
-                    "reference" => format!("{target_name} &"),
-                    "rvalue_reference" => format!("{target_name} &&"),
-                    "const" => format!("const {target_name}"),
-                    "volatile" => format!("volatile {target_name}"),
-                    "array" => format!("{target_name}[{}]", ct.array_count.unwrap_or(1)),
-                    _ => ct.qual_name.clone(),
-                };
-                ctx.types_out.push(TypeRow {
-                    type_id: tid,
-                    kind: ct.kind,
-                    qualified_name: qual_name,
-                    byte_size: ct.byte_size,
-                    target_type_id: target_id,
-                    array_count: ct.array_count,
-                    containing_type_id: containing_id,
-                    vtable_symbol: None,
-                    vtable_address: None,
-                    is_declaration: false,
-                    is_non_trivial_for_calls: false,
-                    is_stl_stub: false,
-                    is_referenced: false,
-                    abi_class: None,
-                });
-                tid
-            }
-        }
-
         let cu_type_offs: Vec<usize> = cu_types.keys().copied().collect();
         {
             let mut intern_ctx = InternCuTypeCtx {
@@ -2817,6 +3013,9 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
             let type_id = type_off
                 .and_then(|o| cu_to_global_type.get(&o).copied())
                 .unwrap_or(1);
+            if is_reference_global_type(&batch.types, type_id) {
+                continue;
+            }
             let candidate = PendingGlobal {
                 unit_id,
                 address: addr,
@@ -3280,7 +3479,17 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
 
     let mut sorted_globals: Vec<PendingGlobal> = pending_globals_by_addr.into_values().collect();
     sorted_globals.sort_unstable_by_key(|g| g.address);
-    for (idx, g) in sorted_globals.into_iter().enumerate() {
+    for (idx, mut g) in sorted_globals.into_iter().enumerate() {
+        if g.type_id != 1 {
+            g.type_id = resolve_unbounded_array_global_type(
+                &mut batch.types,
+                &mut structural_type_ids,
+                &vtable_index,
+                g.address,
+                g.linkage_name.as_deref(),
+                g.type_id,
+            );
+        }
         let byte_size = if g.type_id == 1 {
             None
         } else {
@@ -6261,10 +6470,7 @@ mod tests {
             ztvs: vec![ztv_tmpl, ztv_local],
             ztv_by_class,
             ztv_by_mangled_key,
-            pure_virtual_addrs: HashSet::new(),
-            func_sym_by_addr: HashMap::new(),
-            data_sym_by_name: HashMap::new(),
-            ctor_sym_names: HashSet::new(),
+            ..ElfVtableIndex::default()
         };
 
         let functions = vec![FunctionRow {
@@ -6335,12 +6541,7 @@ mod tests {
         };
         let vtable_index = ElfVtableIndex {
             ztvs: vec![ztv_visitor, ztv_derived],
-            ztv_by_class: HashMap::new(),
-            ztv_by_mangled_key: HashMap::new(),
-            pure_virtual_addrs: HashSet::new(),
-            func_sym_by_addr: HashMap::new(),
-            data_sym_by_name: HashMap::new(),
-            ctor_sym_names: HashSet::new(),
+            ..ElfVtableIndex::default()
         };
         let make_fn = |id: i64, addr: i64, qn: &str, ctid: i64| FunctionRow {
             function_id: id,
@@ -6453,13 +6654,8 @@ mod tests {
             secondary_vtables: Vec::new(),
         };
         let vtable_index = ElfVtableIndex {
-            ztvs: vec![],
-            ztv_by_class: HashMap::new(),
-            ztv_by_mangled_key: HashMap::new(),
-            pure_virtual_addrs: HashSet::new(),
             func_sym_by_addr,
-            data_sym_by_name: HashMap::new(),
-            ctor_sym_names: HashSet::new(),
+            ..ElfVtableIndex::default()
         };
 
         let decl_slots = vec![
@@ -6524,5 +6720,227 @@ mod tests {
         assert_eq!(rows[2].linkage_name.as_deref(), Some("_ZN2NS7DerivedD2Ev"));
         assert_eq!(rows[3].method_name, "NS::Derived::~Derived_deleting");
         assert_eq!(rows[3].linkage_name.as_deref(), Some("_ZN2NS7DerivedD0Ev"));
+    }
+
+    fn make_cu_type(
+        kind: &'static str,
+        qual_name: &str,
+        byte_size: Option<i64>,
+        target_off: Option<usize>,
+        array_count: Option<i64>,
+        is_decl: bool,
+    ) -> CuType {
+        CuType {
+            kind,
+            name: Some(qual_name.to_string()),
+            qual_name: qual_name.to_string(),
+            byte_size,
+            target_off,
+            array_count,
+            containing_off: None,
+            is_decl,
+            has_virtual_method: false,
+            has_destructor: false,
+            members: Vec::new(),
+            inherits: Vec::new(),
+            enumerators: Vec::new(),
+            virtual_methods: Vec::new(),
+            static_member_linkages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_intern_typedef_upgrades_anon_decl_and_unbounded_array_uses_elf_size() {
+        let mut named_ids: HashMap<&'static str, HashMap<String, i64>> = HashMap::new();
+        let mut structural_ids: StructuralTypeIdMap = FnvHashMap::default();
+        let mut types_out = vec![make_type(1, "primitive", "void", Some(0), None, false)];
+        named_ids
+            .entry("primitive")
+            .or_default()
+            .insert("void".to_string(), 1);
+
+        // CU 6: typedef Lunar<Vec>::RegType -> anon::6::0x100 (forward declaration, no size)
+        let mut cu6_types: FnvHashMap<usize, CuType> = FnvHashMap::default();
+        cu6_types.insert(0x100, make_cu_type("struct", "anon::6::0x100", None, None, None, true));
+        cu6_types.insert(
+            0x110,
+            make_cu_type("typedef", "Lunar<Vec>::RegType", None, Some(0x100), None, false),
+        );
+        cu6_types.insert(
+            0x120,
+            make_cu_type("array", "array::unit6::0x120", None, Some(0x110), None, false),
+        );
+        let mut cu6_to_global: FnvHashMap<usize, i64> = FnvHashMap::default();
+        {
+            let mut ctx = InternCuTypeCtx {
+                cu_types: &cu6_types,
+                cu_to_global: &mut cu6_to_global,
+                named_ids: &mut named_ids,
+                structural_ids: &mut structural_ids,
+                types_out: &mut types_out,
+            };
+            intern_cu_type(&mut ctx, 0x120, 0);
+        }
+        let reg_tid = cu6_to_global[&0x110];
+        let arr_tid = cu6_to_global[&0x120];
+        let old_anon_tid = types_out[(reg_tid - 1) as usize].target_type_id.expect("anon target");
+        assert!(types_out[(old_anon_tid - 1) as usize].is_declaration);
+
+        // Before CU 13 definition arrives, BUG-02 guard must refuse to divide by fallback 1B.
+        let mut vtable_index = ElfVtableIndex::default();
+        vtable_index
+            .data_sym_by_name
+            .insert("_ZN3Vec7methodsE".to_string(), 0x4bf_61c0);
+        vtable_index
+            .data_sym_size_by_name_addr
+            .insert(("_ZN3Vec7methodsE".to_string(), 0x4bf_61c0), 288);
+        assert_eq!(
+            resolve_unbounded_array_global_type(
+                &mut types_out,
+                &mut structural_ids,
+                &vtable_index,
+                0x4bf_61c0,
+                Some("_ZN3Vec7methodsE"),
+                arr_tid,
+            ),
+            arr_tid
+        );
+
+        // CU 13: same typedef name now points to concrete 24-byte anon::13::0x200.
+        let mut cu13_types: FnvHashMap<usize, CuType> = FnvHashMap::default();
+        cu13_types.insert(
+            0x200,
+            make_cu_type("struct", "anon::13::0x200", Some(24), None, None, false),
+        );
+        cu13_types.insert(
+            0x210,
+            make_cu_type("typedef", "Lunar<Vec>::RegType", None, Some(0x200), None, false),
+        );
+        let mut cu13_to_global: FnvHashMap<usize, i64> = FnvHashMap::default();
+        {
+            let mut ctx = InternCuTypeCtx {
+                cu_types: &cu13_types,
+                cu_to_global: &mut cu13_to_global,
+                named_ids: &mut named_ids,
+                structural_ids: &mut structural_ids,
+                types_out: &mut types_out,
+            };
+            // Pre-intern 0x200 first to prove hash-order independence.
+            intern_cu_type(&mut ctx, 0x200, 0);
+            intern_cu_type(&mut ctx, 0x210, 0);
+        }
+        assert_eq!(cu13_to_global[&0x210], reg_tid);
+        let new_anon_tid = types_out[(reg_tid - 1) as usize].target_type_id.expect("upgraded target");
+        assert_ne!(new_anon_tid, old_anon_tid);
+        assert!(!types_out[(new_anon_tid - 1) as usize].is_declaration);
+        assert_eq!(types_out[(new_anon_tid - 1) as usize].byte_size, Some(24));
+
+        // Now ELF st_size=288 cleanly derives 12 * 24B = 288B.
+        let sized_tid = resolve_unbounded_array_global_type(
+            &mut types_out,
+            &mut structural_ids,
+            &vtable_index,
+            0x4bf_61c0,
+            Some("_ZN3Vec7methodsE"),
+            arr_tid,
+        );
+        assert_ne!(sized_tid, arr_tid);
+        assert_eq!(types_out[(sized_tid - 1) as usize].array_count, Some(12));
+        assert_eq!(type_byte_size_val(&types_out, sized_tid), 288);
+
+        // Non-divisible ELF size leaves the original type untouched.
+        vtable_index
+            .data_sym_size_by_name_addr
+            .insert(("_ZN3Vec7methodsE".to_string(), 0x4bf_61c0), 290);
+        assert_eq!(
+            resolve_unbounded_array_global_type(
+                &mut types_out,
+                &mut structural_ids,
+                &vtable_index,
+                0x4bf_61c0,
+                Some("_ZN3Vec7methodsE"),
+                arr_tid,
+            ),
+            arr_tid
+        );
+    }
+
+    #[test]
+    fn test_is_reference_global_type_unwraps_typedef_and_qualifiers() {
+        let types = vec![
+            make_type(1, "primitive", "unsigned int", Some(4), None, false),
+            make_type(2, "reference", "unsigned int &", Some(8), Some(1), false),
+            make_type(3, "typedef", "RefAlias", None, Some(2), false),
+            make_type(4, "const", "const RefAlias", None, Some(3), false),
+            make_type(5, "pointer", "unsigned int *", Some(8), Some(1), false),
+            make_type(6, "rvalue_reference", "unsigned int &&", Some(8), Some(1), false),
+        ];
+        assert!(!is_reference_global_type(&types, 1));
+        assert!(is_reference_global_type(&types, 2));
+        assert!(is_reference_global_type(&types, 3));
+        assert!(is_reference_global_type(&types, 4));
+        assert!(!is_reference_global_type(&types, 5));
+        assert!(is_reference_global_type(&types, 6));
+    }
+
+    #[test]
+    fn test_unspecified_decltype_nullptr_gets_pointer_size() {
+        use gimli::write::{AttributeValue, DwarfUnit, EndianVec, Sections};
+
+        let enc = gimli::Encoding {
+            format: gimli::Format::Dwarf32,
+            version: 4,
+            address_size: 8,
+        };
+        let mut wunit = DwarfUnit::new(enc);
+        let root = wunit.unit.root();
+        let np_id = wunit.unit.add(root, gimli::DW_TAG_unspecified_type);
+        wunit.unit.get_mut(np_id).set(
+            gimli::DW_AT_name,
+            AttributeValue::String(b"decltype(nullptr)".to_vec()),
+        );
+
+        let mut sections = Sections::new(EndianVec::new(gimli::LittleEndian));
+        wunit.write(&mut sections).expect("write DWARF unit");
+        let dwarf = gimli::Dwarf::load(|id| {
+            let bytes = sections.get(id).map(|s| s.slice()).unwrap_or(&[]);
+            Ok::<_, gimli::Error>(gimli::EndianSlice::new(bytes, gimli::RunTimeEndian::Little))
+        })
+        .expect("load DWARF sections");
+        let mut headers = dwarf.units();
+        let header = headers.next().expect("unit").expect("header");
+        let unit = dwarf.unit(header).expect("parse unit");
+        let unit_ref = unit.unit_ref(&dwarf);
+        let mut tree = unit_ref.entries_tree(None).expect("tree");
+        let cu_root = tree.root().expect("root");
+
+        let mut ns_stack = Vec::new();
+        let mut cu_types = FnvHashMap::default();
+        let mut cu_subprogs = FnvHashMap::default();
+        let mut cu_global_decls = FnvHashMap::default();
+        let mut cu_globals = Vec::new();
+        let eh_cfa = EhCfaIndex {
+            entries: Vec::new(),
+        };
+        walk_cu_node(
+            1,
+            &unit_ref,
+            cu_root,
+            &mut ns_stack,
+            None,
+            false,
+            &eh_cfa,
+            &mut cu_types,
+            &mut cu_subprogs,
+            &mut cu_global_decls,
+            &mut cu_globals,
+        );
+
+        let np = cu_types
+            .values()
+            .find(|t| t.qual_name == "decltype(nullptr)")
+            .expect("decltype(nullptr) parsed");
+        assert_eq!(np.kind, "primitive");
+        assert_eq!(np.byte_size, Some(8));
     }
 }

@@ -15,6 +15,7 @@ from typing import BinaryIO
 
 from elftools.elf.constants import SH_FLAGS
 from elftools.elf.elffile import ELFFile
+from twdll._ghidra.runtime import make_category_path, split_cpp_namespace
 from twdll.domain import (
     BINARY_SPECS,
     BinaryArch,
@@ -332,6 +333,8 @@ def _rule_dwarf_completeness_and_injection(rctx: ExtractCheckContext) -> list[st
         zero_counters = (
             ("pass1", "unresolved_fallback"),
             ("pass2", "globals_skipped_block"),
+            ("pass2", "globals_skipped_overlap"),
+            ("pass2", "member_oob"),
         )
         for pkey, cname in zero_counters:
             actual = int(rep[pkey].get("counts", {}).get(cname, 0))
@@ -720,6 +723,164 @@ def _rule_struct_member_bounds(rctx: ExtractCheckContext) -> list[str]:
             f"{len(oob)} non-conflict struct members exceed parent byte_size: {oob[:5]}"
         ]
     return []
+
+
+@extract_rule(
+    "dwarf_globals_and_types_integrity",
+    binaries=(BinaryName.ATTILA_LINUX_64,),
+    requires_dwarf=True,
+    requires_binary=True,
+)
+def _rule_dwarf_globals_and_types_integrity(rctx: ExtractCheckContext) -> list[str]:
+    assert rctx.binary_path is not None
+    failures: list[str] = []
+
+    type_rows = {
+        int(tid): (
+            str(kind),
+            str(qname),
+            int(bsz) if bsz is not None else None,
+            int(tt) if tt is not None else None,
+            int(ac) if ac is not None else None,
+            int(is_decl),
+        )
+        for tid, kind, qname, bsz, tt, ac, is_decl in rctx.conn.execute(
+            "SELECT type_id, kind, qualified_name, byte_size, target_type_id, "
+            "array_count, is_declaration FROM dwarf_types"
+        ).fetchall()
+    }
+
+    # 1. Zero make_category_path truncation collisions across DTM-registered types
+    reg_kinds = {"enum", "struct", "class", "union", "subroutine", "typedef"}
+    full_ns_by_cat_leaf: dict[tuple[str, str], set[tuple[str, ...]]] = defaultdict(set)
+    for kind, qname, _, _, _, _ in type_rows.values():
+        if kind not in reg_kinds or "::" not in qname or len(qname) <= 120:
+            continue
+        ns, leaf = split_cpp_namespace(qname)
+        ns_clean = tuple(p for p in ns if p)
+        if not any(len(p) >= 120 for p in ns_clean):
+            continue
+        cat = str(make_category_path(str, ns_clean))
+        full_ns_by_cat_leaf[(cat, leaf)].add(ns_clean)
+    cat_collisions = [
+        (cat, leaf, len(nss))
+        for (cat, leaf), nss in full_ns_by_cat_leaf.items()
+        if len(nss) > 1
+    ]
+    if cat_collisions:
+        failures.append(
+            f"{len(cat_collisions)} make_category_path truncation collisions across dwarf_types: "
+            f"{cat_collisions[:5]}"
+        )
+
+    # 2. decltype(nullptr) primitive carries LP64 pointer width (8 B)
+    bad_nullptr = [
+        (tid, bsz)
+        for tid, (kind, qname, bsz, _, _, _) in type_rows.items()
+        if kind == "primitive" and qname == "decltype(nullptr)" and bsz != 8
+    ]
+    if bad_nullptr:
+        failures.append(f"decltype(nullptr) primitive byte_size != 8: {bad_nullptr}")
+
+    # 3. Cross-check dwarf_globals against ELF .symtab STT_OBJECT sizes and type kinds
+    elf_obj_by_name: dict[str, tuple[int, int]] = {}
+    elf_obj_by_addr: dict[int, int] = {}
+    with rctx.binary_path.open("rb") as stream:
+        elf = ELFFile(stream)
+        for sec in elf.iter_sections():
+            if str(sec["sh_type"]) not in ("SHT_SYMTAB", "SHT_DYNSYM"):
+                continue
+            for sym in sec.iter_symbols():
+                val = int(sym["st_value"])
+                sz = int(sym["st_size"])
+                if (
+                    val
+                    and sz > 0
+                    and str(sym["st_shndx"]) != "SHN_UNDEF"
+                    and str(sym["st_info"]["type"]) == "STT_OBJECT"
+                ):
+                    if sym.name:
+                        prev = elf_obj_by_name.get(sym.name)
+                        if prev is None or sz > prev[1]:
+                            elf_obj_by_name[sym.name] = (val, sz)
+                    if sz > elf_obj_by_addr.get(val, 0):
+                        elf_obj_by_addr[val] = sz
+
+    def _unwrap(
+        tid: int, *, include_array: bool
+    ) -> tuple[str, str, int | None, int | None, int | None, int] | None:
+        cur: int | None = tid
+        stop_kinds = (
+            ("typedef", "const", "volatile", "array")
+            if include_array
+            else ("typedef", "const", "volatile")
+        )
+        for _ in range(12):
+            if cur is None or cur not in type_rows:
+                return None
+            row = type_rows[cur]
+            if row[0] in stop_kinds:
+                cur = row[3]
+                continue
+            return row
+        return None
+
+    ref_globals: list[tuple[str, str]] = []
+    decl_globals: list[tuple[str, str, str]] = []
+    oversized_globals: list[tuple[str, str, int, int]] = []
+    unbounded_arr_globals: list[tuple[str, str, int, int]] = []
+
+    for addr, lname, qname, tid, bsz in rctx.conn.execute(
+        "SELECT address, linkage_name, qualified_name, type_id, byte_size FROM dwarf_globals"
+    ).fetchall():
+        va = int(addr)
+        ut = _unwrap(int(tid), include_array=False)
+        elem = _unwrap(int(tid), include_array=True)
+        if ut is not None and ut[0] in ("reference", "rvalue_reference"):
+            ref_globals.append((hex(va), str(qname)))
+        if elem is not None and elem[5] == 1:
+            decl_globals.append((hex(va), str(qname), elem[1]))
+
+        elf_sz: int | None = None
+        if lname is not None and str(lname) in elf_obj_by_name:
+            sym_va, sym_sz = elf_obj_by_name[str(lname)]
+            if sym_va == va:
+                elf_sz = sym_sz
+        if elf_sz is None:
+            elf_sz = elf_obj_by_addr.get(va)
+
+        if elf_sz is not None and bsz is not None:
+            dg_sz = int(bsz)
+            if elf_sz < dg_sz:
+                oversized_globals.append((hex(va), str(qname), dg_sz, elf_sz))
+            elif (
+                ut is not None
+                and ut[0] == "array"
+                and ut[4] is None
+                and dg_sz > 0
+                and elf_sz % dg_sz == 0
+            ):
+                unbounded_arr_globals.append((hex(va), str(qname), dg_sz, elf_sz))
+
+    if ref_globals:
+        failures.append(
+            f"{len(ref_globals)} reference-typed rows in dwarf_globals: {ref_globals[:5]}"
+        )
+    if decl_globals:
+        failures.append(
+            f"{len(decl_globals)} dwarf_globals resolve to declaration-only element types: "
+            f"{decl_globals[:5]}"
+        )
+    if oversized_globals:
+        failures.append(
+            f"{len(oversized_globals)} dwarf_globals exceed ELF st_size: {oversized_globals[:5]}"
+        )
+    if unbounded_arr_globals:
+        failures.append(
+            f"{len(unbounded_arr_globals)} unbounded-array dwarf_globals truncated vs ELF st_size: "
+            f"{unbounded_arr_globals[:5]}"
+        )
+    return failures
 
 
 def _infer_spec_for_db(

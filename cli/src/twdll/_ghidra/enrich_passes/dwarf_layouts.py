@@ -588,6 +588,23 @@ def _stamp_single_global(gctx: _GlobalStampCtx, g: DwarfGlobalRow, dt: Any) -> N
         gctx.stats.record_error("global_stamp_err", f"0x{g.address:x}:{g.qualified_name}", exc)
 
 
+def _unwrap_global_element(
+    tid: int,
+    type_rows: dict[int, DwarfTypeRow],
+) -> DwarfTypeRow | None:
+    """Follow `typedef`/`const`/`volatile`/`array` wrappers to inspect the underlying element."""
+    cur: int | None = tid
+    for _ in range(12):
+        if cur is None or cur not in type_rows:
+            return None
+        t = type_rows[cur]
+        if t.kind in ("typedef", "const", "volatile", "array"):
+            cur = t.target_type_id
+            continue
+        return t
+    return None
+
+
 def stamp_dwarf_globals(
     program: Any,
     inputs: DwarfLayoutInputs,
@@ -611,7 +628,15 @@ def stamp_dwarf_globals(
     for g in inputs.globals_:
         dt = inputs.type_map.get(g.type_id)
         trow = inputs.type_rows.get(g.type_id)
-        if dt is None or trow is None or trow.is_declaration or trow.is_stl_stub or dt == void_dt:
+        elem = _unwrap_global_element(g.type_id, inputs.type_rows)
+        if (
+            dt is None
+            or trow is None
+            or trow.is_declaration
+            or trow.is_stl_stub
+            or (elem is not None and elem.is_declaration)
+            or dt == void_dt
+        ):
             continue
         _stamp_single_global(gctx, g, dt)
 

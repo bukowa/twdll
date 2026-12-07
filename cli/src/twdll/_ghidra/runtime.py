@@ -94,9 +94,21 @@ def split_cpp_namespace(qualified_name: str) -> tuple[tuple[str, ...], str]:
     return tuple(parts), leaf
 
 
+_CATEGORY_SEGMENT_MAX_LEN = 120
+_CATEGORY_HASH_BYTES = 6  # 12 hex chars -> 107 + 1 + 12 = 120
+
+
+def _sanitize_category_segment(seg: str) -> str:
+    if len(seg) <= _CATEGORY_SEGMENT_MAX_LEN:
+        return seg
+    digest = hashlib.blake2b(seg.encode("utf-8"), digest_size=_CATEGORY_HASH_BYTES).hexdigest()
+    prefix_len = _CATEGORY_SEGMENT_MAX_LEN - len(digest) - 1
+    return f"{seg[:prefix_len]}_{digest}"
+
+
 def make_category_path(category_path_cls: Any, ns_parts: tuple[str, ...]) -> Any:
     """Build a Ghidra `/dwarf/...` `CategoryPath` from namespace segments."""
-    safe = [p[:120] for p in ns_parts if p]
+    safe = [_sanitize_category_segment(p) for p in ns_parts if p]
     if not safe:
         return category_path_cls("/dwarf")
     return category_path_cls("/dwarf/" + "/".join(safe))
