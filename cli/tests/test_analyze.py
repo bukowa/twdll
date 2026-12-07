@@ -15,6 +15,7 @@ import pytest
 from typer.testing import CliRunner
 
 from twdll._ghidra import (
+    ANALYZE_PASSES,
     AnalyzerProfile,
     apply_analyzer_profile,
     ghidra_temp_dir,
@@ -22,9 +23,11 @@ from twdll._ghidra import (
     replace_ghidra_project,
     start_ghidra,
 )
+from twdll._ghidra.analyze_passes.pe32_reloc_recovery import run_pe32_reloc_recovery
 from twdll.analyze import analyze
 from twdll.cli import app
 from twdll.domain import (
+    AnalyzePassName,
     BinaryName,
     FileSuffix,
     HostOS,
@@ -535,3 +538,319 @@ def test_apply_analyzer_profile_validates_options_and_rolls_back(
     assert init_calls == [program]
     options.setBoolean.assert_called_once_with("DWARF", False)
     program.endTransaction.assert_any_call(11, True)
+
+
+def test_analyze_passes_registers_pe32_reloc_recovery_on_windows_only() -> None:
+    assert ANALYZE_PASSES[BinaryName.ATTILA_LINUX_64] == ()
+    for binary in (
+        BinaryName.ATTILA_WINDOWS_32,
+        BinaryName.ROME2_WINDOWS_32,
+        BinaryName.TOB_WINDOWS_32,
+    ):
+        assert ANALYZE_PASSES[binary] == (run_pe32_reloc_recovery,)
+
+
+def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text_base = 0x10001000
+    rdata_base = 0x10002000
+    # Layout in .text (0x10001000..0x10001040):
+    # +0x00: embedded reloc slot (pointer table in .text -> must be skipped!)
+    # +0x10: d2e target fn (not disassembled yet):
+    #        call $+5 (e8 00 00 00 00) -> exempted
+    #        call +0x20 (e8 06 00 00 00) -> blocked by undefined1 at +0x20
+    #        jmp  +0x28 (eb 0c)          -> loose insn at +0x28
+    # +0x20: blocked CALL target: ret (c3)
+    # +0x28: loose JMP target: ret (c3)
+    text_bytes = bytearray(b"\x90" * 0x40)
+    text_bytes[0x10:0x15] = b"\xe8\x00\x00\x00\x00"
+    text_bytes[0x15:0x1A] = b"\xe8\x06\x00\x00\x00"
+    text_bytes[0x1A:0x1C] = b"\xeb\x0c"
+    text_bytes[0x20:0x21] = b"\xc3"
+    text_bytes[0x28:0x29] = b"\xc3"
+
+    class _Addr:
+        def __init__(self, va: int) -> None:
+            self._va = va
+
+        def getOffset(self) -> int:
+            return self._va
+
+        def isMemoryAddress(self) -> bool:
+            return True
+
+    class _Range:
+        def __init__(self, lo: int, hi_incl: int) -> None:
+            self._lo = _Addr(lo)
+            self._hi = _Addr(hi_incl)
+
+        def getMinAddress(self) -> _Addr:
+            return self._lo
+
+        def getMaxAddress(self) -> _Addr:
+            return self._hi
+
+    class _AddrSet:
+        def __init__(self, addrs: set[int] | None = None) -> None:
+            self.addrs: set[int] = set(addrs or ())
+
+        def clear(self) -> None:
+            self.addrs.clear()
+
+        def add(self, item: object) -> None:
+            if isinstance(item, _Addr):
+                self.addrs.add(item.getOffset())
+            elif isinstance(item, _AddrSet):
+                self.addrs.update(item.addrs)
+
+        def isEmpty(self) -> bool:
+            return not self.addrs
+
+        def getNumAddresses(self) -> int:
+            return len(self.addrs)
+
+        def intersectRange(self, lo: _Addr, hi: _Addr) -> _AddrSet:
+            return _AddrSet({a for a in self.addrs if lo.getOffset() <= a <= hi.getOffset()})
+
+        def subtract(self, other: _AddrSet) -> _AddrSet:
+            return _AddrSet(self.addrs - other.addrs)
+
+        def getAddressRanges(self) -> list[_Range]:
+            if not self.addrs:
+                return []
+            ordered = sorted(self.addrs)
+            ranges: list[_Range] = []
+            start = prev = ordered[0]
+            for val in ordered[1:]:
+                if val == prev + 1:
+                    prev = val
+                else:
+                    ranges.append(_Range(start, prev))
+                    start = prev = val
+            ranges.append(_Range(start, prev))
+            return ranges
+
+    class _Block:
+        def __init__(self, start: int, data: bytes, *, is_exec: bool) -> None:
+            self._start = start
+            self._data = data
+            self._exec = is_exec
+
+        def isLoaded(self) -> bool:
+            return True
+
+        def isOverlay(self) -> bool:
+            return False
+
+        def isInitialized(self) -> bool:
+            return True
+
+        def isExecute(self) -> bool:
+            return self._exec
+
+        def getStart(self) -> _Addr:
+            return _Addr(self._start)
+
+        def getSize(self) -> int:
+            return len(self._data)
+
+        def getBytes(self, _addr: _Addr, buf: bytearray) -> bytes:
+            buf[: len(self._data)] = self._data
+            return self._data
+
+    class _Reloc:
+        def __init__(self, slot_va: int, rtype: int = 3) -> None:
+            self._slot_va = slot_va
+            self._rtype = rtype
+
+        def getType(self) -> int:
+            return self._rtype
+
+        def getAddress(self) -> _Addr:
+            return _Addr(self._slot_va)
+
+    class _DataType:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        def getName(self) -> str:
+            return self._name
+
+    class _DataUnit:
+        def __init__(self, name: str) -> None:
+            self._dt = _DataType(name)
+
+        def getDataType(self) -> _DataType:
+            return self._dt
+
+    class _InsnUnit:
+        def __init__(self, va: int, length: int) -> None:
+            self._va = va
+            self._len = length
+
+        def getMinAddress(self) -> _Addr:
+            return _Addr(self._va)
+
+        def getLength(self) -> int:
+            return self._len
+
+    class _Func:
+        def __init__(self, entry: int, body_addrs: set[int]) -> None:
+            self._entry = entry
+            self._body = _AddrSet(body_addrs)
+
+        def isExternal(self) -> bool:
+            return False
+
+        def getEntryPoint(self) -> _Addr:
+            return _Addr(self._entry)
+
+        def getBody(self) -> _AddrSet:
+            return self._body
+
+    text_block = _Block(text_base, bytes(text_bytes), is_exec=True)
+    rdata_block = _Block(rdata_base, b"\x00" * 0x20, is_exec=False)
+    reloc_targets = {
+        rdata_base + 0x00: text_base + 0x00,  # points to reloc slot in .text -> must skip!
+        text_base + 0x00: rdata_base + 0x10,  # makes text_base+0x00 itself a reloc slot
+        rdata_base + 0x04: text_base + 0x10,  # valid d2e target (needs disasm + fn + xref)
+        rdata_base + 0x08: text_base + 0x10,  # duplicate target, already has xref
+    }
+    relocs = [_Reloc(slot, 3) for slot in reloc_targets] + [_Reloc(rdata_base + 0x0C, 0)]
+
+    insns: dict[int, _InsnUnit] = {text_base + 0x28: _InsnUnit(text_base + 0x28, 1)}
+    defined_data: dict[int, _DataUnit] = {text_base + 0x20: _DataUnit("undefined1")}
+    funcs: dict[int, _Func] = {}
+    mem_refs: dict[int, list[int]] = {rdata_base + 0x08: [text_base + 0x10]}
+
+    fn_spans = {
+        text_base + 0x10: set(range(text_base + 0x10, text_base + 0x1C)),
+        text_base + 0x20: {text_base + 0x20},
+        text_base + 0x28: {text_base + 0x28},
+    }
+
+    class _DisasmCmd:
+        def __init__(self, seeds: _AddrSet, _restrict: object, _follow: bool) -> None:
+            self._seeds = seeds
+
+        def applyTo(self, _prog: object, _mon: object) -> bool:
+            for va in sorted(self._seeds.addrs):
+                if va == text_base + 0x10:
+                    insns[text_base + 0x10] = _InsnUnit(text_base + 0x10, 5)
+                    insns[text_base + 0x15] = _InsnUnit(text_base + 0x15, 5)
+                    insns[text_base + 0x1A] = _InsnUnit(text_base + 0x1A, 2)
+                elif va == text_base + 0x20:
+                    insns[text_base + 0x20] = _InsnUnit(text_base + 0x20, 1)
+            return True
+
+    class _CreateFnCmd:
+        def __init__(self, addr: _Addr) -> None:
+            self._va = addr.getOffset()
+
+        def applyTo(self, _prog: object, _mon: object) -> bool:
+            if self._va in funcs or self._va not in fn_spans:
+                return False
+            funcs[self._va] = _Func(self._va, fn_spans[self._va])
+            return True
+
+    class _Ref:
+        def __init__(self, to_va: int) -> None:
+            self._to = _Addr(to_va)
+
+        def getToAddress(self) -> _Addr:
+            return self._to
+
+    class _Prog:
+        def __init__(self) -> None:
+            self.committed: bool | None = None
+
+        def startTransaction(self, _label: str) -> int:
+            return 99
+
+        def endTransaction(self, tx_id: int, committed: bool) -> None:
+            assert tx_id == 99
+            self.committed = committed
+
+        def getRelocationTable(self) -> object:
+            return MagicMock(getRelocations=MagicMock(return_value=relocs))
+
+        def getMemory(self) -> object:
+            mem = MagicMock()
+            mem.getBlocks.return_value = [text_block, rdata_block]
+            mem.getBlock.side_effect = lambda a: (
+                text_block
+                if text_base <= a.getOffset() < text_base + 0x40
+                else rdata_block
+                if rdata_base <= a.getOffset() < rdata_base + 0x20
+                else None
+            )
+            mem.getInt.side_effect = lambda a: reloc_targets[a.getOffset()]
+            mem.getLoadedAndInitializedAddressSet.return_value = _AddrSet(
+                set(range(text_base, text_base + 0x40))
+            )
+            return mem
+
+        def getAddressFactory(self) -> object:
+            space = MagicMock()
+            space.getAddress.side_effect = _Addr
+            af = MagicMock()
+            af.getDefaultAddressSpace.return_value = space
+            af.getAddressSet.side_effect = lambda _lo, _hi: _AddrSet()
+            return af
+
+        def getListing(self) -> object:
+            listing = MagicMock()
+            listing.getInstructionAt.side_effect = lambda a: insns.get(a.getOffset())
+            listing.getDefinedDataAt.side_effect = lambda a: defined_data.get(a.getOffset())
+            listing.clearCodeUnits.side_effect = lambda lo, _hi, _clear: defined_data.pop(
+                lo.getOffset(), None
+            )
+            listing.getInstructions.side_effect = lambda aset, _fwd: [
+                insns[va] for va in sorted(aset.addrs) if va in insns
+            ]
+            return listing
+
+        def getFunctionManager(self) -> object:
+            fm = MagicMock()
+            fm.getFunctions.side_effect = lambda _fwd: list(funcs.values())
+            fm.getFunctionAt.side_effect = lambda a: funcs.get(a.getOffset())
+            fm.getFunctionContaining.side_effect = lambda a: next(
+                (fn for fn in funcs.values() if a.getOffset() in fn.getBody().addrs), None
+            )
+            return fm
+
+        def getReferenceManager(self) -> object:
+            rm = MagicMock()
+            rm.getReferencesFrom.side_effect = lambda a: [
+                _Ref(t) for t in mem_refs.get(a.getOffset(), [])
+            ]
+            rm.addMemoryReference.side_effect = lambda s, t, _rt, _st, _op: mem_refs.setdefault(
+                s.getOffset(), []
+            ).append(t.getOffset())
+            return rm
+
+    fake_classes: dict[str, object] = {
+        "ghidra.program.model.address.AddressSet": _AddrSet,
+        "ghidra.app.cmd.disassemble.DisassembleCommand": _DisasmCmd,
+        "ghidra.app.cmd.function.CreateFunctionCmd": _CreateFnCmd,
+        "ghidra.util.task.TaskMonitor": MagicMock(DUMMY="dummy"),
+        "ghidra.program.model.symbol.RefType": MagicMock(DATA="DATA"),
+        "ghidra.program.model.symbol.SourceType": MagicMock(ANALYSIS="ANALYSIS"),
+    }
+    monkeypatch.setattr("twdll._ghidra.runtime.jclass", lambda name: fake_classes[name])
+
+    prog = _Prog()
+    stats = run_pe32_reloc_recovery(prog)
+    counts = dict(stats.counts)
+
+    assert prog.committed is True
+    assert stats.pass_name == AnalyzePassName.PE32_RELOC_RECOVERY
+    # text_base+0x00 (reloc slot in .text) skipped; +0x10, +0x20 (cleared), +0x28 recovered!
+    assert set(funcs) == {text_base + 0x10, text_base + 0x20, text_base + 0x28}
+    assert counts["cleared_data"] == 1
+    assert counts["d2e_functions_created"] == 1
+    assert counts["branch_functions_created"] == 2
+    assert counts["xrefs_added"] == 1
+    assert mem_refs[rdata_base + 0x04] == [text_base + 0x10]
+    assert mem_refs[rdata_base + 0x08] == [text_base + 0x10]

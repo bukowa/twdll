@@ -953,6 +953,10 @@ class DwarfGlobalRow:
     is_static_member: bool
 
 
+class AnalyzePassName(StrEnum):
+    PE32_RELOC_RECOVERY = "pe32_reloc_recovery"
+
+
 class DwarfPassName(StrEnum):
     PASS1_TYPES = "pass1_types"
     PASS2_LAYOUTS = "pass2_layouts"

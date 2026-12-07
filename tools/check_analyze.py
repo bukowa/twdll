@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +17,7 @@ from _pe32 import Pe32Info, inspect_pe32_file
 from elftools.elf.constants import SH_FLAGS
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
-from iced_x86 import Decoder, Mnemonic
+from iced_x86 import Decoder, FlowControl, Mnemonic
 from twdll._ghidra import open_ghidra_program_readonly, start_ghidra
 from twdll.domain import (
     BINARY_SPECS,
@@ -29,6 +30,90 @@ from twdll.domain import (
 )
 
 _PAD_BYTES = frozenset({0x00, 0x90, 0xCC})
+_PE32_INFO_CACHE: dict[tuple[Path, int, int], Pe32Info] = {}
+
+
+def _get_pe32_info(binary_path: Path) -> Pe32Info:
+    st = binary_path.stat()
+    key = (binary_path.resolve(), st.st_mtime_ns, st.st_size)
+    cached = _PE32_INFO_CACHE.get(key)
+    if cached is None:
+        cached = inspect_pe32_file(binary_path)
+        _PE32_INFO_CACHE[key] = cached
+    return cached
+
+
+def _iter_java_or_py(obj: Any) -> Iterator[Any]:
+    if hasattr(obj, "hasNext") and hasattr(obj, "next"):
+        while bool(obj.hasNext()):
+            yield obj.next()
+    else:
+        yield from obj
+
+
+def _collect_memory_function_entries(program: Any) -> set[int]:
+    entries: set[int] = set()
+    for fn in _iter_java_or_py(program.getFunctionManager().getFunctions(True)):
+        if bool(fn.isExternal()):
+            continue
+        ep = fn.getEntryPoint()
+        if bool(ep.isMemoryAddress()):
+            entries.add(int(ep.getOffset()))
+    return entries
+
+
+def _load_exec_section_bytes(
+    binary_path: Path, sections: Sequence[_SectionInfo]
+) -> list[tuple[int, int, bytes]]:
+    chunks: list[tuple[int, int, bytes]] = []
+    with binary_path.open("rb") as stream:
+        for sec in sections:
+            if not sec.is_exec or not sec.is_initialized or sec.file_offset is None:
+                continue
+            read_len = min(sec.size, sec.raw_size)
+            if read_len <= 0:
+                continue
+            stream.seek(sec.file_offset)
+            data = stream.read(read_len)
+            chunks.append((sec.start, sec.start + len(data), data))
+    chunks.sort(key=lambda item: item[0])
+    return chunks
+
+
+def _slice_sec_bytes(
+    sec_bytes_map: Sequence[tuple[int, int, bytes]], lo: int, hi: int
+) -> bytes | None:
+    if hi <= lo:
+        return b""
+    for start, end, data in sec_bytes_map:
+        if start <= lo and hi <= end:
+            return data[lo - start : hi - start]
+    return None
+
+
+def _va_in_merged(
+    va: int, merged: Sequence[tuple[int, int]], starts: Sequence[int]
+) -> bool:
+    idx = bisect.bisect_right(starts, va) - 1
+    return idx >= 0 and merged[idx][0] <= va < merged[idx][1]
+
+
+def _read_program_range_bytes(program: Any, lo: int, hi: int) -> bytes:
+    size = hi - lo
+    if size <= 0:
+        return b""
+    mem = program.getMemory()
+    addr_space = program.getAddressFactory().getDefaultAddressSpace()
+    buf = bytearray(size)
+    if hasattr(mem, "getBytes"):
+        read_fn = mem.getBytes
+        res = read_fn(addr_space.getAddress(lo), buf)
+        if isinstance(res, bytes | bytearray):
+            return bytes(res[:size])
+        return bytes(buf)
+    for idx in range(size):
+        buf[idx] = int(mem.getByte(addr_space.getAddress(lo + idx))) & 0xFF
+    return bytes(buf)
 
 
 @dataclass(frozen=True)
@@ -146,7 +231,7 @@ def _extract_binary_sections(
                         )
                     )
         case BinaryArch.PE32:
-            info = pe_info if pe_info is not None else inspect_pe32_file(binary_path)
+            info = pe_info if pe_info is not None else _get_pe32_info(binary_path)
             for sec in info.sections:
                 size = max(sec.virtual_size, sec.raw_size)
                 is_init = sec.raw_size > 0 and sec.raw_offset > 0
@@ -202,12 +287,19 @@ def _parse_pe32_reloc_code_targets(
     *,
     pe_info: Pe32Info | None = None,
 ) -> set[int]:
-    """Return exec target VAs pointed to by `.reloc` (`HIGHLOW`) slots inside non-exec sections."""
-    info = pe_info if pe_info is not None else inspect_pe32_file(binary_path)
+    """Return exec code target VAs pointed to by `.reloc` (`HIGHLOW`) slots in non-exec sections.
+
+    Excludes target VAs that are themselves `HIGHLOW` relocation slots (embedded pointer tables
+    inside `.text`, such as `0x10001000`/`0x10001070`).
+    """
+    info = pe_info if pe_info is not None else _get_pe32_info(binary_path)
+    reloc_slots = {reloc.slot_va for reloc in info.relocs}
     return {
         reloc.target_va
         for reloc in info.relocs
-        if not reloc.source_is_exec and reloc.target_is_exec
+        if not reloc.source_is_exec
+        and reloc.target_is_exec
+        and reloc.target_va not in reloc_slots
     }
 
 
@@ -361,6 +453,416 @@ def _rule_ghidra_analyzed_and_coverage(
     return failures
 
 
+@analyze_rule("program_structural_integrity", requires_program=True)
+def _rule_program_structural_integrity(
+    actx: AnalyzeCheckContext, program: Any | None
+) -> list[str]:
+    assert program is not None
+    failures: list[str] = []
+    pe_info = (
+        _get_pe32_info(actx.binary_path) if actx.spec.arch == BinaryArch.PE32 else None
+    )
+    binary_sections = _extract_binary_sections(
+        actx.spec, actx.binary_path, pe_info=pe_info
+    )
+    phys_exec = [s for s in binary_sections if s.is_exec and s.is_initialized]
+
+    if actx.spec.arch == BinaryArch.PE32:
+        # PE32 sections map 1:1 to OS page permissions (unlike ELF64 PT_LOAD RX segments).
+        parity = _collect_section_parity(program, binary_sections)
+        exec_mismatches = parity["exec_mismatches"]
+        assert isinstance(exec_mismatches, list)
+        if exec_mismatches:
+            failures.append(
+                f"{len(exec_mismatches)} section exec-permission mismatch(es): {exec_mismatches[:5]}"
+            )
+
+    fn_summary, _, _, _ = _collect_function_census(program, phys_exec)
+    overlap_pairs = fn_summary["overlapping_body_pairs"]
+    assert isinstance(overlap_pairs, int)
+    if overlap_pairs > 0:
+        failures.append(
+            f"{overlap_pairs} overlapping function body pair(s): "
+            f"{fn_summary['overlapping_body_samples']}"
+        )
+    null_thunks = fn_summary["null_target_thunks"]
+    assert isinstance(null_thunks, int)
+    if null_thunks > 0:
+        failures.append(f"{null_thunks} thunk function(s) have NULL thunk target")
+
+    mem = program.getMemory()
+    outside_exec: list[str] = []
+    for fn in _iter_java_or_py(program.getFunctionManager().getFunctions(True)):
+        if bool(fn.isExternal()):
+            continue
+        ep = fn.getEntryPoint()
+        if not bool(ep.isMemoryAddress()):
+            continue
+        ep_va = int(ep.getOffset())
+        blk = mem.getBlock(ep)
+        if (
+            blk is not None
+            and str(blk.getName()) == "EXTERNAL"
+            and not bool(blk.isInitialized())
+        ):
+            continue
+        if actx.spec.arch == BinaryArch.PE32:
+            if _in_sections(ep_va, phys_exec) is not None:
+                continue
+        elif blk is not None and bool(blk.isExecute()) and bool(blk.isInitialized()):
+            continue
+        blk_name = str(blk.getName()) if blk is not None else "<none>"
+        outside_exec.append(f"{hex(ep_va)} ({fn.getName()} in {blk_name})")
+
+    if outside_exec:
+        failures.append(
+            f"{len(outside_exec)} function(s) outside initialized executable sections: "
+            f"{outside_exec[:8]}"
+        )
+    return failures
+
+
+@analyze_rule("pe32_reloc_table_parity", arch=BinaryArch.PE32, requires_program=True)
+def _rule_pe32_reloc_table_parity(
+    actx: AnalyzeCheckContext, program: Any | None
+) -> list[str]:
+    assert program is not None
+    pe_info = _get_pe32_info(actx.binary_path)
+    expected = {(reloc.slot_va, reloc.target_va) for reloc in pe_info.relocs}
+
+    mem = program.getMemory()
+    ghidra_pairs: set[tuple[int, int]] = set()
+    unreadable: list[str] = []
+    for reloc in _iter_java_or_py(program.getRelocationTable().getRelocations()):
+        if int(reloc.getType()) != 3:
+            continue
+        addr = reloc.getAddress()
+        slot_va = int(addr.getOffset())
+        blk = mem.getBlock(addr)
+        if blk is None or not bool(blk.isInitialized()):
+            unreadable.append(hex(slot_va))
+            continue
+        target_va = int(mem.getInt(addr)) & 0xFFFFFFFF
+        ghidra_pairs.add((slot_va, target_va))
+
+    failures: list[str] = []
+    if unreadable:
+        failures.append(
+            f"{len(unreadable)} Ghidra HIGHLOW relocation slot(s) unreadable: {unreadable[:8]}"
+        )
+    missing = sorted(expected - ghidra_pairs)
+    extra = sorted(ghidra_pairs - expected)
+    if missing:
+        sample = [(hex(s), hex(t)) for s, t in missing[:8]]
+        failures.append(
+            f"{len(missing)}/{len(expected)} PE32 HIGHLOW relocations missing/mismatched in Ghidra: {sample}"
+        )
+    if extra:
+        sample = [(hex(s), hex(t)) for s, t in extra[:8]]
+        failures.append(
+            f"{len(extra)} unexpected Ghidra HIGHLOW relocation(s) absent from PE32 .reloc: {sample}"
+        )
+    return failures
+
+
+@analyze_rule("pe32_exec_roots", arch=BinaryArch.PE32, requires_program=True)
+def _rule_pe32_exec_roots(actx: AnalyzeCheckContext, program: Any | None) -> list[str]:
+    assert program is not None
+    pe_info = _get_pe32_info(actx.binary_path)
+    entry_addrs = _collect_memory_function_entries(program)
+    missing = sorted(va for va in pe_info.exec_root_vas if va not in entry_addrs)
+    if not missing:
+        return []
+    sample = [hex(x) for x in missing[:8]]
+    return [
+        (
+            f"{len(missing)}/{len(pe_info.exec_root_vas)} PE32 executable root(s) "
+            f"missing exact Ghidra function entry: {sample}"
+        )
+    ]
+
+
+@analyze_rule("pe32_rtti_slot0", arch=BinaryArch.PE32, requires_program=True)
+def _rule_pe32_rtti_slot0(actx: AnalyzeCheckContext, program: Any | None) -> list[str]:
+    assert program is not None
+    pe_info = _get_pe32_info(actx.binary_path)
+    expected = {
+        col.vtable_slot0_va
+        for col in pe_info.rtti_cols
+        if col.vtable_slot0_va is not None
+    }
+    entry_addrs = _collect_memory_function_entries(program)
+    missing = sorted(va for va in expected if va not in entry_addrs)
+    if not missing:
+        return []
+    sample = [hex(x) for x in missing[:8]]
+    return [
+        (
+            f"{len(missing)}/{len(expected)} PE32 RTTI vtable slot-0 target(s) "
+            f"missing exact Ghidra function entry: {sample}"
+        )
+    ]
+
+
+@analyze_rule(
+    "pe32_reloc_data_to_text_defined",
+    arch=BinaryArch.PE32,
+    requires_program=True,
+)
+def _rule_pe32_reloc_data_to_text_defined(
+    actx: AnalyzeCheckContext, program: Any | None
+) -> list[str]:
+    assert program is not None
+    pe_info = _get_pe32_info(actx.binary_path)
+    targets = sorted(_parse_pe32_reloc_code_targets(actx.binary_path, pe_info=pe_info))
+    listing = program.getListing()
+    fm = program.getFunctionManager()
+    addr_space = program.getAddressFactory().getDefaultAddressSpace()
+
+    missing_insn: list[int] = []
+    missing_func: list[int] = []
+    for va in targets:
+        addr = addr_space.getAddress(va)
+        if listing.getInstructionAt(addr) is None:
+            missing_insn.append(va)
+        if fm.getFunctionContaining(addr) is None:
+            missing_func.append(va)
+
+    failures: list[str] = []
+    if missing_insn:
+        sample = [hex(x) for x in missing_insn[:8]]
+        failures.append(
+            f"{len(missing_insn)}/{len(targets)} non-exec->exec HIGHLOW target(s) "
+            f"lack a defined Ghidra instruction: {sample}"
+        )
+    if missing_func:
+        sample = [hex(x) for x in missing_func[:8]]
+        failures.append(
+            f"{len(missing_func)}/{len(targets)} non-exec->exec HIGHLOW target(s) "
+            f"not inside any Ghidra function: {sample}"
+        )
+    return failures
+
+
+def _check_pe32_direct_branch_closure(
+    program: Any,
+    *,
+    sec_bytes_map: Sequence[tuple[int, int, bytes]] | None = None,
+) -> list[str]:
+    """Verify direct near CALL/JMP/Jcc targets across Ghidra decoded instructions."""
+    fm = program.getFunctionManager()
+    listing = program.getListing()
+    addr_space = program.getAddressFactory().getDefaultAddressSpace()
+
+    entry_addrs: set[int] = set()
+    body_intervals: list[tuple[int, int]] = []
+    body_set: Any | None = None
+    if sec_bytes_map is not None:
+        zero_addr = addr_space.getAddress(0)
+        body_set = program.getAddressFactory().getAddressSet(zero_addr, zero_addr)
+        body_set.clear()
+
+    for fn in _iter_java_or_py(fm.getFunctions(True)):
+        if bool(fn.isExternal()):
+            continue
+        ep = fn.getEntryPoint()
+        if bool(ep.isMemoryAddress()):
+            entry_addrs.add(int(ep.getOffset()))
+        if sec_bytes_map is not None:
+            body = fn.getBody()
+            assert body_set is not None
+            body_set.add(body)
+            for r in _iter_java_or_py(body.getAddressRanges()):
+                lo = int(r.getMinAddress().getOffset())
+                hi = int(r.getMaxAddress().getOffset()) + 1
+                if hi > lo:
+                    body_intervals.append((lo, hi))
+
+    bad_calls: list[tuple[int, int]] = []
+    bad_branches: list[tuple[int, int]] = []
+
+    def _check_insn(insn: Any, *, confirm_src: bool) -> None:
+        fc = insn.flow_control
+        target = int(insn.near_branch_target)
+        if target == 0:
+            return
+        src_va = int(insn.ip)
+        if fc == FlowControl.CALL:
+            if target == int(insn.next_ip):
+                return
+            if target not in entry_addrs:
+                if (
+                    confirm_src
+                    and listing.getInstructionAt(addr_space.getAddress(src_va)) is None
+                ):
+                    return
+                bad_calls.append((src_va, target))
+        elif fc in (FlowControl.UNCONDITIONAL_BRANCH, FlowControl.CONDITIONAL_BRANCH):
+            if confirm_src:
+                # Checked in bulk after collecting decoded_starts for fast path.
+                return
+            t_addr = addr_space.getAddress(target)
+            if (
+                listing.getInstructionAt(t_addr) is None
+                or fm.getFunctionContaining(t_addr) is None
+            ):
+                bad_branches.append((src_va, target))
+
+    if sec_bytes_map is None:
+        for cu in _iter_java_or_py(listing.getInstructions(True)):
+            src_va = int(cu.getMinAddress().getOffset())
+            raw = bytes(int(b) & 0xFF for b in cu.getBytes())
+            if not raw:
+                continue
+            insn = Decoder(32, raw, ip=src_va).decode()
+            _check_insn(insn, confirm_src=False)
+    else:
+        merged_bodies = _merge_intervals(body_intervals)
+        body_starts = [lo for lo, _ in merged_bodies]
+        decoded_starts: set[int] = set()
+        branch_candidates: list[tuple[int, int]] = []
+
+        for lo, hi in merged_bodies:
+            chunk = _slice_sec_bytes(sec_bytes_map, lo, hi)
+            if chunk is None:
+                continue
+            for insn in Decoder(32, chunk, ip=lo):
+                ip_va = int(insn.ip)
+                decoded_starts.add(ip_va)
+                fc = insn.flow_control
+                if fc == FlowControl.CALL:
+                    _check_insn(insn, confirm_src=True)
+                elif fc in (
+                    FlowControl.UNCONDITIONAL_BRANCH,
+                    FlowControl.CONDITIONAL_BRANCH,
+                ):
+                    target = int(insn.near_branch_target)
+                    if target != 0:
+                        branch_candidates.append((ip_va, target))
+
+        for src_va, target in branch_candidates:
+            if target in decoded_starts and _va_in_merged(
+                target, merged_bodies, body_starts
+            ):
+                continue
+            if listing.getInstructionAt(addr_space.getAddress(src_va)) is None:
+                continue
+            t_addr = addr_space.getAddress(target)
+            if (
+                listing.getInstructionAt(t_addr) is None
+                or fm.getFunctionContaining(t_addr) is None
+            ):
+                bad_branches.append((src_va, target))
+
+        # Also inspect decoded instructions outside any function body.
+        assert body_set is not None
+        addr_set_cls = program.getMemory().getLoadedAndInitializedAddressSet()
+        for start, end, _ in sec_bytes_map:
+            if end <= start:
+                continue
+            sec_set = addr_set_cls.intersectRange(
+                addr_space.getAddress(start), addr_space.getAddress(end - 1)
+            )
+            uncovered = sec_set.subtract(body_set)
+            for cu in _iter_java_or_py(listing.getInstructions(uncovered, True)):
+                src_va = int(cu.getMinAddress().getOffset())
+                cu_len = int(cu.getLength())
+                chunk = _slice_sec_bytes(sec_bytes_map, src_va, src_va + cu_len)
+                if not chunk:
+                    continue
+                insn = Decoder(32, chunk, ip=src_va).decode()
+                _check_insn(insn, confirm_src=False)
+
+    failures: list[str] = []
+    if bad_calls:
+        sample = [f"{hex(s)}->{hex(t)}" for s, t in bad_calls[:8]]
+        failures.append(
+            f"{len(bad_calls)} direct CALL instruction(s) do not target a Ghidra function entry: {sample}"
+        )
+    if bad_branches:
+        sample = [f"{hex(s)}->{hex(t)}" for s, t in bad_branches[:8]]
+        failures.append(
+            f"{len(bad_branches)} direct JMP/Jcc instruction(s) miss a defined instruction inside a function: {sample}"
+        )
+    return failures
+
+
+@analyze_rule("pe32_direct_branch_closure", arch=BinaryArch.PE32, requires_program=True)
+def _rule_pe32_direct_branch_closure(
+    actx: AnalyzeCheckContext, program: Any | None
+) -> list[str]:
+    assert program is not None
+    pe_info = _get_pe32_info(actx.binary_path)
+    binary_sections = _extract_binary_sections(
+        actx.spec, actx.binary_path, pe_info=pe_info
+    )
+    sec_bytes_map = _load_exec_section_bytes(actx.binary_path, binary_sections)
+    return _check_pe32_direct_branch_closure(program, sec_bytes_map=sec_bytes_map)
+
+
+def _check_pe32_ret_imm16_boundary_consistency(
+    program: Any,
+    *,
+    sec_bytes_map: Sequence[tuple[int, int, bytes]] | None = None,
+) -> list[str]:
+    """Flag any PE32 function whose body contains >1 distinct non-zero `RET imm16` values."""
+    conflicts: list[str] = []
+    for fn in _iter_java_or_py(program.getFunctionManager().getFunctions(True)):
+        if bool(fn.isExternal()):
+            continue
+        ep = fn.getEntryPoint()
+        if not bool(ep.isMemoryAddress()):
+            continue
+        ret_imms: set[int] = set()
+        for r in _iter_java_or_py(fn.getBody().getAddressRanges()):
+            lo = int(r.getMinAddress().getOffset())
+            hi = int(r.getMaxAddress().getOffset()) + 1
+            if hi <= lo:
+                continue
+            chunk = (
+                _slice_sec_bytes(sec_bytes_map, lo, hi)
+                if sec_bytes_map is not None
+                else _read_program_range_bytes(program, lo, hi)
+            )
+            if not chunk:
+                continue
+            for insn in Decoder(32, chunk, ip=lo):
+                if (
+                    insn.mnemonic == Mnemonic.RET
+                    and insn.op_count == 1
+                    and insn.immediate16 > 0
+                ):
+                    ret_imms.add(int(insn.immediate16))
+        if len(ret_imms) > 1:
+            conflicts.append(
+                f"{hex(int(ep.getOffset()))} ({fn.getName()}): RET imm16={sorted(ret_imms)}"
+            )
+    if not conflicts:
+        return []
+    return [
+        f"{len(conflicts)} PE32 function(s) have conflicting non-zero RET imm16 values: {conflicts[:8]}"
+    ]
+
+
+@analyze_rule(
+    "pe32_ret_imm16_boundary_consistency",
+    arch=BinaryArch.PE32,
+    requires_program=True,
+)
+def _rule_pe32_ret_imm16_boundary_consistency(
+    actx: AnalyzeCheckContext, program: Any | None
+) -> list[str]:
+    assert program is not None
+    pe_info = _get_pe32_info(actx.binary_path)
+    binary_sections = _extract_binary_sections(
+        actx.spec, actx.binary_path, pe_info=pe_info
+    )
+    sec_bytes_map = _load_exec_section_bytes(actx.binary_path, binary_sections)
+    return _check_pe32_ret_imm16_boundary_consistency(
+        program, sec_bytes_map=sec_bytes_map
+    )
+
+
 def _collect_section_parity(
     program: Any, binary_sections: Sequence[_SectionInfo]
 ) -> dict[str, object]:
@@ -388,7 +890,28 @@ def _collect_section_parity(
             )
         )
 
-    bin_by_key = {(s.start, s.size, s.name): s for s in binary_sections}
+    sec_align = 0
+    if hasattr(program, "getOptions"):
+        props = program.getOptions("Program Information")
+        raw_align = (
+            props.getObject("SectionAlignment", None)
+            if hasattr(props, "getObject")
+            else None
+        )
+        if raw_align is not None:
+            try:
+                parsed_align = int(str(raw_align).strip())
+                if parsed_align > 0:
+                    sec_align = parsed_align
+            except ValueError:
+                sec_align = 0
+
+    def _aligned_size(sz: int) -> int:
+        if sec_align <= 0 or sz <= 0:
+            return sz
+        return ((sz + sec_align - 1) // sec_align) * sec_align
+
+    bin_by_key = {(s.start, _aligned_size(s.size), s.name): s for s in binary_sections}
     gh_by_key = {(b.start, b.size, b.name): b for b in ghidra_blocks}
 
     exact_matches = 0
@@ -890,9 +1413,7 @@ def collect_analyze_report(
     meta = json.loads(actx.meta_path.read_text(encoding="utf-8"))
     actual_sha = compute_file_sha256(actx.binary_path)
     pe_info = (
-        inspect_pe32_file(actx.binary_path)
-        if actx.spec.arch == BinaryArch.PE32
-        else None
+        _get_pe32_info(actx.binary_path) if actx.spec.arch == BinaryArch.PE32 else None
     )
     binary_sections = _extract_binary_sections(
         actx.spec, actx.binary_path, pe_info=pe_info
@@ -901,6 +1422,26 @@ def collect_analyze_report(
 
     fn_summary, merged_bodies, entry_addrs, body_set = _collect_function_census(
         program, phys_exec
+    )
+    ghidra_ver_obj = (
+        props.getObject("Created With Ghidra Version", None)
+        if hasattr(props, "getObject")
+        else None
+    )
+    ghidra_version = (
+        str(ghidra_ver_obj)
+        if ghidra_ver_obj is not None
+        else str(props.getString("Ghidra Version", ""))
+    )
+    times_obj = (
+        props.getObject("Analysis Times.Times", None)
+        if hasattr(props, "getObject")
+        else None
+    )
+    analysis_times = (
+        str(times_obj)
+        if times_obj is not None
+        else str(props.getString("Analysis Times.Times", ""))
     )
     return {
         "binary": actx.spec.name.value,
@@ -911,8 +1452,8 @@ def collect_analyze_report(
         "meta_sha256_match": meta.get("binary_sha256") == actual_sha,
         "program_info": {
             "analyzed": bool(props.getBoolean("Analyzed", False)),
-            "ghidra_version": str(props.getString("Ghidra Version", "")),
-            "analysis_times": str(props.getString("Analysis Times.Times", "")),
+            "ghidra_version": ghidra_version,
+            "analysis_times": analysis_times,
         },
         "section_parity": _collect_section_parity(program, binary_sections),
         "functions": fn_summary,
@@ -983,6 +1524,15 @@ def _print_report_summary(report: dict[str, object], report_path: Path) -> None:
                 f"inside_stt_non_pad={sym_split['inside_stt_func_non_pad_bytes']})"
             )
         print(line)
+    prog_info = report.get("program_info")
+    if isinstance(prog_info, dict):
+        raw_times = str(prog_info.get("analysis_times", "")).strip()
+        if raw_times:
+            print("  analysis_times:")
+            for raw_line in raw_times.splitlines():
+                stripped = raw_line.strip()
+                if stripped:
+                    print(f"    {stripped}")
     print(f"  saved:     {report_path}")
 
 

@@ -479,6 +479,25 @@ No production files for Steps 3–4 are created or modified until Phase 2 comple
      ```
    * Record `SHA256`-backed results in `docs/re/attila_windows_32/analysis.md`, `docs/re/rome2_windows_32/analysis.md`, and `docs/re/tob_windows_32/analysis.md`, delete completed `[B1]`–`[B5]` lines from `PLAN.md`, and verify `./tools/check` passes locally.
 
+---
+
+### Post-Step-2 Addendum: Empirical Baseline & Locked Step 3 Pass Spec
+
+#### Settled Empirical Measurements (`attila_windows_32`, `SHA256: 8a40cbcf...`, Ghidra 12.2)
+* **Default `_WINDOWS_32_PROFILE` (`analyzer_options=()`):** Completed in `1075.5s` (`1053.1s` Ghidra analysis). Zero built-in analyzers consumed `>= 5%` with `0` net valid functions; zero overlaps, zero null thunks, zero `RET imm16` conflicts, `92/92` RTTI COLs and vtables named in `symbols`, `58/58` exec roots and `92/92` RTTI slot-0 entries present, `482,184/482,184` (`100%`) `HIGHLOW` relocation parity with `tools/_pe32.py`. `_WINDOWS_32_PROFILE.analyzer_options` remains `()`.
+* **`PeLoader` Memory Blocks:** Ghidra 12.2 maps all `9/9` PE sections rounded up to `SectionAlignment` (`4096` B) as initialized blocks plus synthetic `Headers` (`0x10000000`) and `tdb` (`0xffdff000`); `tools/check_analyze.py` aligns PE32 parity keys to `SectionAlignment`.
+* **Measured Baseline Gaps:** `23,550/37,050` non-exec-to-exec `HIGHLOW` code targets lacked a Ghidra function (`20,671` loose instructions + `2,879` un-disassembled; `2` targets at `0x10001000`/`0x10001070` are embedded pointer-table relocation slots themselves and excluded by PE physics), `1` direct `CALL` (`0x11a384bc -> 0x11a37850`) was blocked by a 1-byte `undefined1` data unit, `38,659` direct `JMP`/`Jcc` instructions lacked closure (`38,657` inside loose instructions + `2` inside functions), and `8,438/138,252` non-exec-to-exec relocation slots lacked `DATA` xrefs.
+* **Settled Open Question 3 Inputs for Step 4:** `delay_import_count == 0` across all 3 Windows DLLs; `92/92` RTTI COLs/vtables already reside in `symbols` (no `pe_rtti_cols` table needed); `682/682` PE IAT slots carry Ghidra `ExternalReference`s (`lib` + name or `Ordinal_*`) while `core_tables.py` drops non-memory external references (confirming `pe_imports` value in Step 4).
+
+#### Locked Step 3 Pass (`pe32_reloc_recovery`)
+* **Module & Registration:** `cli/src/twdll/_ghidra/analyze_passes/pe32_reloc_recovery.py` (`AnalyzePassName.PE32_RELOC_RECOVERY = "pe32_reloc_recovery"`), registered in `ANALYZE_PASSES` for `ATTILA_WINDOWS_32`, `ROME2_WINDOWS_32`, and `TOB_WINDOWS_32` (`ATTILA_LINUX_64` remains `()`). Zero `pefile` or `tools/` imports.
+* **Algorithm (single transaction, `max_rounds = 4`):**
+  1. Read `IMAGE_REL_BASED_HIGHLOW` (`type == 3`) relocations from `program.getRelocationTable()` and initialized executable block bytes from `program.getMemory()`; filter non-exec-to-exec targets excluding VAs that are themselves `HIGHLOW` relocation slots.
+  2. Round 1: clear generic `undefined*` data blocking `d2e` targets, batch-disassemble via `DisassembleCommand`, and create missing functions via `CreateFunctionCmd` in sorted VA order.
+  3. Rounds `1..max_rounds`: scan direct near `CALL` (excluding `call $+5`) and `JMP`/`Jcc` instructions via `iced_x86`; clear generic `undefined*` data blocking `CALL` targets, batch-disassemble missing targets, and create missing functions until a round produces `0` mutations.
+  4. Add missing `RefType.DATA` (`SourceType.ANALYSIS`) memory references for all non-exec-to-exec `HIGHLOW` code-pointer slots.
+* **Prototype Measurement (`attila_windows_32.gpr` copy):** Converged in `3` rounds (`42.72s`), raising `ram_functions` from `86,295` to `113,969` (`+27,674`), `.text` function coverage from `86.91%` to `95.34%`, `undefined_non_pad` from `450,691` B to `51,600` B, adding `8,438` `DATA` xrefs, and passing **`8/8` `@analyze_rule` gates (`0` violations)**.
+
 --------------------------------------------------------------------------------
 
 *Drafted with EGM*

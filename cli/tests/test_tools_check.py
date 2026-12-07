@@ -852,3 +852,227 @@ def test_pe32_helper_and_check_integration_on_synthetic_pe32(tmp_path: Path) -> 
     )
     assert [s.name for s in sec_infos] == [".code", ".ro", ".rw", ".reloc"]
     assert check_analyze._parse_pe32_reloc_code_targets(dll_path) == {addrs["vtable_slot0_va"]}
+
+
+class _FakeAddr:
+    def __init__(self, offset: int) -> None:
+        self._offset = offset
+
+    def getOffset(self) -> int:
+        return self._offset
+
+    def isMemoryAddress(self) -> bool:
+        return True
+
+
+class _FakeRange:
+    def __init__(self, start: int, end_incl: int) -> None:
+        self._start = _FakeAddr(start)
+        self._end = _FakeAddr(end_incl)
+
+    def getMinAddress(self) -> _FakeAddr:
+        return self._start
+
+    def getMaxAddress(self) -> _FakeAddr:
+        return self._end
+
+
+class _FakeBody:
+    def __init__(self, ranges: list[tuple[int, int]]) -> None:
+        self._ranges = [_FakeRange(lo, hi - 1) for lo, hi in ranges]
+
+    def getAddressRanges(self) -> list[_FakeRange]:
+        return self._ranges
+
+
+class _FakeFunction:
+    def __init__(self, entry: int, name: str, ranges: list[tuple[int, int]]) -> None:
+        self._entry = _FakeAddr(entry)
+        self._name = name
+        self._ranges = ranges
+        self._body = _FakeBody(ranges)
+
+    def isExternal(self) -> bool:
+        return False
+
+    def getEntryPoint(self) -> _FakeAddr:
+        return self._entry
+
+    def getName(self) -> str:
+        return self._name
+
+    def getBody(self) -> _FakeBody:
+        return self._body
+
+    def contains(self, va: int) -> bool:
+        return any(lo <= va < hi for lo, hi in self._ranges)
+
+
+class _FakeInstruction:
+    def __init__(self, va: int, raw: bytes) -> None:
+        self._va = _FakeAddr(va)
+        self._raw = raw
+
+    def getMinAddress(self) -> _FakeAddr:
+        return self._va
+
+    def getBytes(self) -> bytes:
+        return self._raw
+
+    def getLength(self) -> int:
+        return len(self._raw)
+
+
+class _FakeAddrSpace:
+    def getAddress(self, offset: int) -> _FakeAddr:
+        return _FakeAddr(offset)
+
+
+class _FakeAddrFactory:
+    def getDefaultAddressSpace(self) -> _FakeAddrSpace:
+        return _FakeAddrSpace()
+
+
+class _FakeFunctionManager:
+    def __init__(self, funcs: list[_FakeFunction]) -> None:
+        self._funcs = funcs
+
+    def getFunctions(self, _forward: bool) -> list[_FakeFunction]:
+        return self._funcs
+
+    def getFunctionContaining(self, addr: _FakeAddr) -> _FakeFunction | None:
+        va = addr.getOffset()
+        for fn in self._funcs:
+            if fn.contains(va):
+                return fn
+        return None
+
+
+class _FakeListing:
+    def __init__(self, insns: list[_FakeInstruction]) -> None:
+        self._insns = insns
+        self._by_va = {i.getMinAddress().getOffset(): i for i in insns}
+
+    def getInstructions(self, _forward: bool) -> list[_FakeInstruction]:
+        return self._insns
+
+    def getInstructionAt(self, addr: _FakeAddr) -> _FakeInstruction | None:
+        return self._by_va.get(addr.getOffset())
+
+
+class _FakeMemory:
+    def __init__(self, base_va: int, data: bytes) -> None:
+        self._base = base_va
+        self._data = data
+
+    def getBytes(self, addr: _FakeAddr, buf: bytearray) -> bytes:
+        off = addr.getOffset() - self._base
+        chunk = self._data[off : off + len(buf)]
+        buf[: len(chunk)] = chunk
+        return chunk
+
+
+class _FakeProgram:
+    def __init__(
+        self,
+        funcs: list[_FakeFunction],
+        insns: list[_FakeInstruction],
+        base_va: int,
+        data: bytes,
+    ) -> None:
+        self._fm = _FakeFunctionManager(funcs)
+        self._listing = _FakeListing(insns)
+        self._mem = _FakeMemory(base_va, data)
+        self._af = _FakeAddrFactory()
+
+    def getFunctionManager(self) -> _FakeFunctionManager:
+        return self._fm
+
+    def getListing(self) -> _FakeListing:
+        return self._listing
+
+    def getMemory(self) -> _FakeMemory:
+        return self._mem
+
+    def getAddressFactory(self) -> _FakeAddrFactory:
+        return self._af
+
+
+def test_pe32_direct_branch_closure_valid_call_plus_5_and_failures() -> None:
+    check_analyze = _load_tool_module("check_analyze")
+    base = 0x10001000
+    # Valid layout:
+    # 0x10001000: call $+5 (e8 00 00 00 00)  -> exempted PIC thunk
+    # 0x10001005: call 0x10001020 (e8 16 00 00 00) -> valid fn entry
+    # 0x1000100a: je   0x1000100e (74 02)          -> defined insn in fn
+    # 0x1000100c: jmp  0x10001020 (eb 12)          -> defined insn in fn
+    # 0x1000100e: ret             (c3)
+    # 0x10001020: ret             (c3)
+    valid_insns = [
+        _FakeInstruction(base + 0x00, b"\xe8\x00\x00\x00\x00"),
+        _FakeInstruction(base + 0x05, b"\xe8\x16\x00\x00\x00"),
+        _FakeInstruction(base + 0x0A, b"\x74\x02"),
+        _FakeInstruction(base + 0x0C, b"\xeb\x12"),
+        _FakeInstruction(base + 0x0E, b"\xc3"),
+        _FakeInstruction(base + 0x20, b"\xc3"),
+    ]
+    valid_funcs = [
+        _FakeFunction(base + 0x00, "caller", [(base + 0x00, base + 0x0F)]),
+        _FakeFunction(base + 0x20, "callee", [(base + 0x20, base + 0x21)]),
+    ]
+    valid_prog = _FakeProgram(valid_funcs, valid_insns, base, b"\x00" * 0x40)
+    assert check_analyze._check_pe32_direct_branch_closure(valid_prog) == []
+
+    # Invalid layout:
+    # 0x10001000: call 0x10001030 (not a function entry)
+    # 0x10001005: jmp  0x10001040 (not a defined instruction / outside function)
+    bad_insns = [
+        _FakeInstruction(base + 0x00, b"\xe8\x2b\x00\x00\x00"),
+        _FakeInstruction(base + 0x05, b"\xeb\x39"),
+    ]
+    bad_funcs = [_FakeFunction(base + 0x00, "broken", [(base + 0x00, base + 0x07)])]
+    bad_prog = _FakeProgram(bad_funcs, bad_insns, base, b"\x00" * 0x50)
+    failures = check_analyze._check_pe32_direct_branch_closure(bad_prog)
+    assert len(failures) == 2
+    assert "direct CALL" in failures[0]
+    assert "0x10001030" in failures[0]
+    assert "direct JMP/Jcc" in failures[1]
+    assert "0x10001040" in failures[1]
+
+
+def test_pe32_ret_imm16_boundary_consistency() -> None:
+    check_analyze = _load_tool_module("check_analyze")
+    base = 0x10001000
+    # fn_single:   RET 8             (c2 08 00)             -> PASS
+    # fn_zero_mix: RET; RET 8        (c3 c2 08 00)          -> PASS (0xC3 ignored)
+    # fn_conflict: RET 4; RET 8      (c2 04 00 c2 08 00)    -> FAIL
+    code = (
+        b"\xc2\x08\x00"  # +0x00..0x03
+        b"\xc3\xc2\x08\x00"  # +0x03..0x07
+        b"\xc2\x04\x00\xc2\x08\x00"  # +0x07..0x0D
+    )
+    ok_prog = _FakeProgram(
+        [
+            _FakeFunction(base + 0x00, "fn_single", [(base + 0x00, base + 0x03)]),
+            _FakeFunction(base + 0x03, "fn_zero_mix", [(base + 0x03, base + 0x07)]),
+        ],
+        [],
+        base,
+        code,
+    )
+    assert check_analyze._check_pe32_ret_imm16_boundary_consistency(ok_prog) == []
+
+    bad_prog = _FakeProgram(
+        [
+            _FakeFunction(base + 0x00, "fn_single", [(base + 0x00, base + 0x03)]),
+            _FakeFunction(base + 0x03, "fn_zero_mix", [(base + 0x03, base + 0x07)]),
+            _FakeFunction(base + 0x07, "fn_conflict", [(base + 0x07, base + 0x0D)]),
+        ],
+        [],
+        base,
+        code,
+    )
+    failures = check_analyze._check_pe32_ret_imm16_boundary_consistency(bad_prog)
+    assert len(failures) == 1
+    assert "fn_conflict" in failures[0]
+    assert "[4, 8]" in failures[0]
