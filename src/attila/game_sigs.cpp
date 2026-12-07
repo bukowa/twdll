@@ -87,6 +87,11 @@
 // stand in (push [esp+0x44] / push [esi] / call first-owned-region / add esp,8 / mov ecx,eax /
 // call region-of / ...). The army is at [esp+0x88] in this frame (read again at +0x2A).
 // The second call (+0x10) is redirected by world.EnableAiRecruitInArmyRegion.
+// SkillTreeEntry updater (UIDLL): sets the level pips of a skill card with two calls of the pip
+// setter (push 1 / mov ecx,edi / call setter ; push 2 / mov ecx,edi / call setter), then tests
+// the card state. The setter looks up the component "level<n>" and activates it when the skill
+// level is >= n. The second call (+0x0D) is redirected by world.EnableThirdSkillLevelPip.
+#define SKILL_PIP_SIG "6A 01 8B CF E8 ? ? ? ? 6A 02 8B CF E8 ? ? ? ? 80 7B 08 00 74 3F"
 #define AI_RECRUIT_REGION_PICK_SIG "FF 74 24 44 FF 36 E8 ? ? ? ? 83 C4 08 8B C8 E8 ? ? ? ? 8B 4E 04 89 4C 24 18 8B 4E 0C 89 4C 24 4C 8B 4E 08 89 4C 24 48 8B 8C 24 88 00 00 00"
 // EMPIREBATTLE::UNIT::calculate_engine_hit_points(card32& current, card32& max) (thiscall):
 // current = surviving artillery pieces' hit points, max = initial pieces x full hit points.
@@ -134,6 +139,7 @@ uintptr_t          g_region_trade_apply_addr = 0;
 uintptr_t          g_settlement_pre_change_hands_addr = 0;
 uintptr_t          g_character_kill_instant_addr = 0;
 uintptr_t          g_ai_recruit_region_pick_addr = 0;
+uintptr_t          g_skill_pip_site_addr = 0;
 uintptr_t          g_hud_clan_button_init_addr = 0;
 FnHudFactionFlagSetImage g_hud_faction_flag_set_image = nullptr;
 static uintptr_t   g_max_units_init_insn_addr = 0;
@@ -252,6 +258,7 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"EMPIREBATTLE::BUILDING setup (world matrix set)",    (void**)&g_building_world_matrix_set_addr, BUILDING_WORLD_MATRIX_SET_SIG},
     {"EMPIREBATTLE::BUILDING_LITE ctor (world matrix set)", (void**)&g_building_lite_world_matrix_set_addr, BUILDING_LITE_WORLD_MATRIX_SET_SIG},
     {"SHADOW_MAP_VIEW::update_shadow_near_far_distances",  (void**)&g_shadow_near_far_update_addr, SHADOW_NEAR_FAR_UPDATE_SIG},
+    {"UIDLL::SkillTreeEntry level pip calls",              (void**)&g_skill_pip_site_addr, SKILL_PIP_SIG},
     {"UIDLL::HudClanButton::Initialise",                   (void**)&g_hud_clan_button_init_addr, HUD_CLAN_BUTTON_INIT_SIG},
     {"UIDLL::HudClanButton faction flag set image",        (void**)&g_hud_faction_flag_set_image, HUD_FACTION_FLAG_SET_IMAGE_SIG},
     {nullptr, nullptr, nullptr}

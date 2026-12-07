@@ -464,6 +464,14 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7c: twdll.world EnableThirdSkillLevelPip on / off
+        -- ======================================================
+        test("Test 7c: EnableThirdSkillLevelPip", function(t)
+            t:assert_eq(twdll.world.EnableThirdSkillLevelPip(true), true, "EnableThirdSkillLevelPip(true) -> true")
+            t:assert_eq(twdll.world.EnableThirdSkillLevelPip(false), false, "EnableThirdSkillLevelPip(false) -> false")
+        end)
+
+        -- ======================================================
         -- TEST 8: game:add_unit_to_force — add 80 units to every army
         -- ======================================================
         test("Test 8: game:add_unit_to_force (add 80 to our armies)", function(t)

@@ -170,6 +170,8 @@ extern uintptr_t g_settlement_pre_change_hands_addr;
 extern uintptr_t g_character_kill_instant_addr;
 // CAI recruitment location search: province -> region step (world.EnableAiRecruitInArmyRegion)
 extern uintptr_t g_ai_recruit_region_pick_addr;
+// Skill card level pips: first of the two pip-setter calls (world.EnableThirdSkillLevelPip)
+extern uintptr_t g_skill_pip_site_addr;
 // UIDLL::HudClanButton (campaign HUD faction button): Initialise entry point and the
 // faction-flag image setter it calls (thiscall, callback in ecx, no arguments).
 extern uintptr_t g_hud_clan_button_init_addr;

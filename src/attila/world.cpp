@@ -1071,7 +1071,106 @@ static int EnableAiRecruitInArmyRegion(lua_State* L) {
     return 1;
 }
 
+// ---- Third level pip on skill cards ---------------------------------------------------
+// The skill tree card updater sets the level pips with two hard-coded calls of the pip setter
+// (levels 1 and 2). The setter finds the card component "level<n>" and turns it on when the
+// skill level is >= n, and does nothing when the component does not exist. While enabled, the
+// second call also sets pip 3, so a layout with a "level3" component shows a third level.
+namespace {
+constexpr uintptr_t kPipCallOffset = 0x0D;       // E8 rel32 of the "push 2" call in the signature
+uintptr_t g_skill_pip_fn = 0;                    // pip setter (thiscall, 1 stack arg, ret 4)
+int32_t   g_skill_pip_original_rel = 0;
+bool      g_skill_pip3_on = false;
+
+// Replaces the call at the patch site: setter(n), then setter(3) with the same this.
+__declspec(naked) void HookedSkillPip() {
+    __asm {
+        push ecx
+        push dword ptr [esp + 8]         // n (ecx pushed above, return address, then n)
+        call dword ptr [g_skill_pip_fn]  // callee removes its argument
+        pop ecx
+        mov dword ptr [esp + 4], 3
+        jmp dword ptr [g_skill_pip_fn]   // tail call: returns to the original caller
+    }
+}
+
+bool set_skill_pip_call(int32_t rel) {
+    int32_t* p = reinterpret_cast<int32_t*>(g_skill_pip_site_addr + kPipCallOffset + 1);
+    DWORD old_protect = 0;
+    if (!VirtualProtect(p, 4, PAGE_EXECUTE_READWRITE, &old_protect)) {
+        Log("[twdll] EnableThirdSkillLevelPip: VirtualProtect failed (%lu)", GetLastError());
+        return false;
+    }
+    *p = rel;
+    VirtualProtect(p, 4, old_protect, &old_protect);
+    FlushInstructionCache(GetCurrentProcess(), p, 4);
+    return true;
+}
+
+bool install_skill_pip3() {
+    if (g_skill_pip3_on) return true;
+    uint8_t* call = reinterpret_cast<uint8_t*>(g_skill_pip_site_addr + kPipCallOffset);
+    uint8_t* first = reinterpret_cast<uint8_t*>(g_skill_pip_site_addr + 4);
+    if (call[0] != 0xE8 || first[0] != 0xE8) {
+        Log("[twdll] EnableThirdSkillLevelPip: call not found at the patch site - not patched");
+        return false;
+    }
+    g_skill_pip_original_rel = *reinterpret_cast<int32_t*>(call + 1);
+    g_skill_pip_fn = reinterpret_cast<uintptr_t>(call + 5) + g_skill_pip_original_rel;
+    // both calls must go to the same setter
+    if (reinterpret_cast<uintptr_t>(first + 5) + *reinterpret_cast<int32_t*>(first + 1) != g_skill_pip_fn) {
+        Log("[twdll] EnableThirdSkillLevelPip: the two pip calls differ - not patched");
+        return false;
+    }
+    const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(&HookedSkillPip) -
+                                             reinterpret_cast<intptr_t>(call + 5));
+    if (!set_skill_pip_call(rel)) return false;
+    g_skill_pip3_on = true;
+    return true;
+}
+
+void remove_skill_pip3() {
+    if (!g_skill_pip3_on) return;
+    set_skill_pip_call(g_skill_pip_original_rel);
+    g_skill_pip3_on = false;
+    Log("[twdll] EnableThirdSkillLevelPip: engine pip calls restored");
+}
+} // namespace
+
+/***
+Makes character skill cards show a third level pip. The skill tree card sets its level pips with
+two hard-coded calls (levels 1 and 2); the campaign UI layout needs a component named "level3"
+on the card (a copy of "level2" placed one step further) for the pip to appear, and levels 3 and
+above in the skill's DB rows (character_skill_level_details and ..._to_effects_junctions). The
+pip is display only; it does not change which levels the game allows. Without a "level3"
+component the call does nothing. Removed when the campaign's Lua state is torn down; call it
+again on every campaign load.
+@function EnableThirdSkillLevelPip
+@tparam[opt=true] boolean enabled true to set pip 3 as well, false for vanilla behaviour
+@treturn boolean|nil true if the third pip is now on, false if it is off, nil if the code was not found in this game build
+@usage
+twdll.world.EnableThirdSkillLevelPip()
+*/
+static int EnableThirdSkillLevelPip(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) == LUA_TBOOLEAN) enable = l_tobool(L, 1);
+    if (!g_skill_pip_site_addr) {
+        Log("[twdll] EnableThirdSkillLevelPip: signature not resolved");
+        l_pushnil(L);
+        return 1;
+    }
+    if (enable) {
+        const bool ok = install_skill_pip3();
+        Log("[twdll] EnableThirdSkillLevelPip: %s", ok ? "enabled" : "patch failed - vanilla behaviour kept");
+    } else {
+        remove_skill_pip3();
+    }
+    l_pushboolean(L, g_skill_pip3_on);
+    return 1;
+}
+
 extern const luaL_Reg world_functions[] = {
+    {"EnableThirdSkillLevelPip",    EnableThirdSkillLevelPip},
     {"ProtectGovernorsOnRegionTrade", ProtectGovernorsOnRegionTrade},
     {"EnableAiRecruitInArmyRegion", EnableAiRecruitInArmyRegion},
     {"SetCustomBattleDefaultMap",   SetCustomBattleDefaultMap},
@@ -1123,6 +1222,7 @@ void uninstall_world_hook() {
     // custom battle default map: kept on purpose, see SetCustomBattleDefaultMap
     remove_governor_hooks();
     remove_army_region_recruit();
+    remove_skill_pip3();
 
     if (world_ctor_addr) {
         MH_DisableHook(reinterpret_cast<void*>(world_ctor_addr));
