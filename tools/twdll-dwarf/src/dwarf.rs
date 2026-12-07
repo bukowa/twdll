@@ -129,6 +129,7 @@ struct CuType {
     is_decl: bool,
     has_virtual_method: bool,
     has_destructor: bool,
+    has_virtual_dtor: bool,
     members: Vec<CuMember>,
     inherits: Vec<CuInherit>,
     enumerators: Vec<(String, i64)>,
@@ -900,6 +901,7 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
             let mut static_member_linkages = Vec::new();
             let mut has_virtual_method = false;
             let mut has_destructor = false;
+            let mut has_virtual_dtor = false;
             let mut child_subprogs = Vec::new();
 
             ns_stack.push(push_name);
@@ -1100,13 +1102,15 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
 
             for sp_off in &child_subprogs {
                 if let Some(sp) = cu_subprogs.get(sp_off) {
-                    if let Some(n) = &sp.name
-                        && n.starts_with('~')
-                    {
+                    let is_dtor = sp.name.as_deref().is_some_and(is_destructor_leaf);
+                    if is_dtor {
                         has_destructor = true;
                     }
                     if sp.virtuality != 0 {
                         has_virtual_method = true;
+                        if is_dtor {
+                            has_virtual_dtor = true;
+                        }
                         if let Some(slot) = sp.vtable_slot_index {
                             virtual_methods.push(CuVirtualMethod {
                                 subprog_off: *sp_off,
@@ -1133,6 +1137,7 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
                     is_decl,
                     has_virtual_method,
                     has_destructor,
+                    has_virtual_dtor,
                     members,
                     inherits,
                     enumerators,
@@ -1233,6 +1238,7 @@ fn walk_cu_node<R: gimli::Reader<Offset = usize>>(
                     is_decl,
                     has_virtual_method: false,
                     has_destructor: false,
+                    has_virtual_dtor: false,
                     members: Vec::new(),
                     inherits: Vec::new(),
                     enumerators: Vec::new(),
@@ -2767,6 +2773,7 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
     let mut raw_pending_members: FnvHashMap<i64, Vec<PendingMemberSpec>> = FnvHashMap::default();
     let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
     let mut raw_vtable_decls: FnvHashMap<i64, Vec<RawVtableDecl>> = FnvHashMap::default();
+    let mut virtual_dtor_tids: FnvHashSet<i64> = FnvHashSet::default();
 
     // Ensure `void` exists as type_id 1
     batch.types.push(TypeRow {
@@ -3041,7 +3048,13 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
             let Some(&tid) = cu_to_global_type.get(&off) else {
                 continue;
             };
-            if ct.is_decl || !type_populated_def.insert(tid) {
+            if ct.is_decl {
+                continue;
+            }
+            if ct.has_virtual_dtor {
+                virtual_dtor_tids.insert(tid);
+            }
+            if !type_populated_def.insert(tid) {
                 continue;
             }
             if ct.kind == "enum" {
@@ -3743,11 +3756,50 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         false
     };
 
+    let has_primary_virtual_dtor = |tid: i64| -> bool {
+        let mut cur = Some(tid);
+        let mut seen: [i64; 16] = [0; 16];
+        let mut depth = 0usize;
+        while let Some(c) = cur {
+            if depth >= 16 || seen[..depth].contains(&c) {
+                break;
+            }
+            if virtual_dtor_tids.contains(&c) {
+                return true;
+            }
+            seen[depth] = c;
+            depth += 1;
+            cur = raw_direct_inherits.get(&c).and_then(|inhs| {
+                inhs.iter()
+                    .find(|&&(_, boff, _, is_virt)| !is_virt && boff == Some(0))
+                    .map(|&(btid, _, _, _)| resolve_global_underlying(&batch.types, btid))
+            });
+        }
+        false
+    };
+
+    let mut primary_children: FnvHashMap<i64, Vec<i64>> = FnvHashMap::default();
+    for (&dtid, inhs) in &raw_direct_inherits {
+        if let Some(pbtid) = inhs
+            .iter()
+            .find(|&&(_, boff, _, is_virt)| !is_virt && boff == Some(0))
+            .map(|&(btid, _, _, _)| resolve_global_underlying(&batch.types, btid))
+            && pbtid != dtid
+        {
+            primary_children.entry(pbtid).or_default().push(dtid);
+        }
+    }
+    for ch in primary_children.values_mut() {
+        ch.sort_unstable();
+        ch.dedup();
+    }
+
     let mut poly_tids: Vec<i64> = (1..=(batch.types.len() as i64))
         .filter(|&tid| {
             let t = &batch.types[(tid - 1) as usize];
             t.vtable_address.is_some()
-                || (matches!(t.kind, "struct" | "class") && has_primary_vtable_decl(tid))
+                || (matches!(t.kind, "struct" | "class")
+                    && (has_primary_vtable_decl(tid) || has_primary_virtual_dtor(tid)))
         })
         .collect();
     poly_tids.sort_unstable();
@@ -3757,10 +3809,24 @@ pub fn extract_elf_dwarf(elf_bytes: &[u8]) -> Result<DwarfBatch, String> {
         let ztv_info = ztv_by_tid.get(&tid).copied();
         let decl_slots =
             resolve_class_vtable_slots(tid, &raw_vtable_decls, &raw_direct_inherits, &batch.types);
+        let inferred_dtor_slots = if ztv_info.is_none() && has_primary_virtual_dtor(tid) {
+            infer_no_ztv_dtor_slots(
+                tid,
+                &decl_slots,
+                &batch.types,
+                &raw_direct_inherits,
+                &primary_children,
+                &ztv_by_tid,
+                &vtable_index,
+            )
+        } else {
+            None
+        };
 
         let rows = build_primary_vtable_entries(
             tid,
             ztv_info,
+            inferred_dtor_slots,
             decl_slots,
             &vtable_index,
             &func_id_by_linkage,
@@ -4486,10 +4552,184 @@ fn is_itanium_deleting_dtor_sym(sym: &str) -> bool {
     false
 }
 
+fn is_itanium_dtor_sym(sym: &str) -> bool {
+    if !sym.starts_with("_Z") {
+        return false;
+    }
+    for tag in ["D0Ev", "D1Ev", "D2Ev"] {
+        if sym.ends_with(tag) {
+            return true;
+        }
+    }
+    for tag in ["D0E_", "D1E_", "D2E_"] {
+        if let Some(rest) = sym.rsplit(tag).next()
+            && rest.len() < sym.len()
+            && let Some(digits) = rest.strip_suffix('v')
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn ztv_dtor_slot_pair(
+    z: &ZtvSymbolInfo,
+    vtable_index: &ElfVtableIndex,
+) -> Option<(i64, i64)> {
+    for idx in 0..z.slot_targets.len().saturating_sub(1) {
+        let a0 = z.slot_targets[idx];
+        let a1 = z.slot_targets[idx + 1];
+        if a0 == 0 || a1 == 0 {
+            continue;
+        }
+        let Some(s0) = vtable_index.func_sym_by_addr.get(&a0) else {
+            continue;
+        };
+        let Some(s1) = vtable_index.func_sym_by_addr.get(&a1) else {
+            continue;
+        };
+        if is_itanium_dtor_sym(s0)
+            && !is_itanium_deleting_dtor_sym(s0)
+            && is_itanium_deleting_dtor_sym(s1)
+        {
+            return Some((idx as i64, (idx + 1) as i64));
+        }
+    }
+    None
+}
+
+/// Infer the `(complete, deleting)` virtual destructor slot pair for an abstract/no-`_ZTV` class
+/// that declares or primary-inherits a virtual destructor.
+///
+/// Channel 1: exact ELF `_ZTV` proof from a primary-base ancestor or unanimous primary-derived
+/// descendant (guaranteed slot-identical by the Itanium C++ ABI).
+/// Channel 2: exact Itanium 2-slot gap / empty-vtable `(0, 1)` / contiguous tail `(max + 1, max + 2)`
+/// fallback when no primary ancestor or descendant carries a `_ZTV`.
+fn infer_no_ztv_dtor_slots(
+    tid: i64,
+    decl_slots: &[RawVtableDecl],
+    types: &[TypeRow],
+    raw_direct_inherits: &RawDirectInheritsMap,
+    primary_children: &FnvHashMap<i64, Vec<i64>>,
+    ztv_by_tid: &FnvHashMap<i64, &ZtvSymbolInfo>,
+    vtable_index: &ElfVtableIndex,
+) -> Option<(i64, i64)> {
+    let occupied: FnvHashSet<i64> = decl_slots.iter().map(|d| d.slot_index).collect();
+
+    // Channel 1a: primary-base ancestor with `_ZTV`
+    let mut cur = raw_direct_inherits.get(&tid).and_then(|inhs| {
+        inhs.iter()
+            .find(|&&(_, boff, _, is_virt)| !is_virt && boff == Some(0))
+            .map(|&(btid, _, _, _)| resolve_global_underlying(types, btid))
+    });
+    let mut anc_seen: [i64; 16] = [0; 16];
+    let mut depth = 0usize;
+    while let Some(anc) = cur {
+        if anc == tid || depth >= 16 || anc_seen[..depth].contains(&anc) {
+            break;
+        }
+        if let Some(anc_z) = ztv_by_tid.get(&anc)
+            && let Some((s0, s1)) = ztv_dtor_slot_pair(anc_z, vtable_index)
+            && !occupied.contains(&s0)
+            && !occupied.contains(&s1)
+        {
+            return Some((s0, s1));
+        }
+        anc_seen[depth] = anc;
+        depth += 1;
+        cur = raw_direct_inherits.get(&anc).and_then(|inhs| {
+            inhs.iter()
+                .find(|&&(_, boff, _, is_virt)| !is_virt && boff == Some(0))
+                .map(|&(btid, _, _, _)| resolve_global_underlying(types, btid))
+        });
+    }
+
+    // Channel 1b: primary-derived descendants with `_ZTV`
+    let mut queue: VecDeque<i64> = VecDeque::new();
+    let mut seen: FnvHashSet<i64> = FnvHashSet::default();
+    seen.insert(tid);
+    if let Some(children) = primary_children.get(&tid) {
+        for &ch in children {
+            if seen.insert(ch) {
+                queue.push_back(ch);
+            }
+        }
+    }
+    let mut agreed_pair: Option<(i64, i64)> = None;
+    let mut saw_desc_ztv_dtor = false;
+    let mut disagreed = false;
+    while let Some(desc) = queue.pop_front() {
+        if let Some(desc_z) = ztv_by_tid.get(&desc)
+            && let Some(pair) = ztv_dtor_slot_pair(desc_z, vtable_index)
+        {
+            saw_desc_ztv_dtor = true;
+            match agreed_pair {
+                None => agreed_pair = Some(pair),
+                Some(prev) if prev == pair => {}
+                Some(_) => {
+                    disagreed = true;
+                    break;
+                }
+            }
+        }
+        if let Some(children) = primary_children.get(&desc) {
+            for &ch in children {
+                if seen.insert(ch) {
+                    queue.push_back(ch);
+                }
+            }
+        }
+    }
+    if saw_desc_ztv_dtor {
+        if !disagreed
+            && let Some((s0, s1)) = agreed_pair
+            && !occupied.contains(&s0)
+            && !occupied.contains(&s1)
+        {
+            return Some((s0, s1));
+        }
+        return None;
+    }
+
+    // Channel 2: no `_ZTV` in primary chain — deduce from exact Itanium slot geometry
+    if occupied.is_empty() {
+        return Some((0, 1));
+    }
+    let max_slot = *occupied.iter().max()?;
+    if max_slot < 0 {
+        return None;
+    }
+    let mut empty_runs: Vec<(i64, i64)> = Vec::new();
+    let mut run_start: Option<i64> = None;
+    for s in 0..=max_slot {
+        if !occupied.contains(&s) {
+            if run_start.is_none() {
+                run_start = Some(s);
+            }
+        } else if let Some(st) = run_start.take() {
+            empty_runs.push((st, s - st));
+        }
+    }
+    if let Some(st) = run_start {
+        empty_runs.push((st, max_slot + 1 - st));
+    }
+    if empty_runs.is_empty() {
+        return Some((max_slot + 1, max_slot + 2));
+    }
+    if empty_runs.len() == 1 && empty_runs[0].1 == 2 {
+        let h = empty_runs[0].0;
+        return Some((h, h + 1));
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_primary_vtable_entries(
     tid: i64,
     ztv_info: Option<&ZtvSymbolInfo>,
+    inferred_dtor_slots: Option<(i64, i64)>,
     decl_slots: Vec<RawVtableDecl>,
     vtable_index: &ElfVtableIndex,
     func_id_by_linkage: &HashMap<String, i64>,
@@ -4575,6 +4815,27 @@ fn build_primary_vtable_entries(
                     function_id: fid,
                     target_address: Some(target_va as i64),
                     is_pure_virtual: is_pure,
+                },
+            );
+        }
+    } else if let Some((s0, s1)) = inferred_dtor_slots {
+        let class_qname = &types[(tid - 1) as usize].qualified_name;
+        let leaf = cpp_qualified_leaf(class_qname);
+        let dtor_base = leaf.split('<').next().unwrap_or(leaf);
+        for (slot_idx, suffix) in [(s0, ""), (s1, "_deleting")] {
+            if slot_map.contains_key(&slot_idx) {
+                continue;
+            }
+            slot_map.insert(
+                slot_idx,
+                VtableEntryRow {
+                    class_type_id: tid,
+                    slot_index: slot_idx,
+                    method_name: format!("{class_qname}::~{dtor_base}{suffix}"),
+                    linkage_name: None,
+                    function_id: None,
+                    target_address: None,
+                    is_pure_virtual: false,
                 },
             );
         }
@@ -5061,6 +5322,7 @@ mod tests {
                 is_decl: false,
                 has_virtual_method: false,
                 has_destructor: false,
+                has_virtual_dtor: false,
                 members: Vec::new(),
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
@@ -5081,6 +5343,7 @@ mod tests {
                 is_decl: false,
                 has_virtual_method: false,
                 has_destructor: false,
+                has_virtual_dtor: false,
                 members: Vec::new(),
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
@@ -5101,6 +5364,7 @@ mod tests {
                 is_decl: false,
                 has_virtual_method: false,
                 has_destructor: false,
+                has_virtual_dtor: false,
                 members: Vec::new(),
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
@@ -5121,6 +5385,7 @@ mod tests {
                 is_decl: false,
                 has_virtual_method: false,
                 has_destructor: false,
+                has_virtual_dtor: false,
                 members: Vec::new(),
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
@@ -5287,6 +5552,7 @@ mod tests {
                 is_decl: false,
                 has_virtual_method: false,
                 has_destructor: false,
+                has_virtual_dtor: false,
                 members: Vec::new(),
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
@@ -5307,6 +5573,7 @@ mod tests {
                 is_decl: false,
                 has_virtual_method: false,
                 has_destructor: false,
+                has_virtual_dtor: false,
                 members: Vec::new(),
                 inherits: Vec::new(),
                 enumerators: Vec::new(),
@@ -6700,6 +6967,7 @@ mod tests {
         let rows = build_primary_vtable_entries(
             1,
             Some(&ztv),
+            None,
             decl_slots,
             &vtable_index,
             &func_id_by_linkage,
@@ -6741,6 +7009,7 @@ mod tests {
             is_decl,
             has_virtual_method: false,
             has_destructor: false,
+            has_virtual_dtor: false,
             members: Vec::new(),
             inherits: Vec::new(),
             enumerators: Vec::new(),
@@ -6942,5 +7211,164 @@ mod tests {
             .expect("decltype(nullptr) parsed");
         assert_eq!(np.kind, "primitive");
         assert_eq!(np.byte_size, Some(8));
+    }
+
+    #[test]
+    fn test_infer_no_ztv_dtor_slots_primary_ztv_gap_and_dtor_only() {
+        assert!(is_itanium_dtor_sym("_ZN2NS7DerivedD1Ev"));
+        assert!(is_itanium_dtor_sym("_ZN2NS7DerivedD2Ev"));
+        assert!(is_itanium_dtor_sym("_ZN2NS7DerivedD0Ev"));
+        assert!(is_itanium_dtor_sym("_ZZ4funcvEN5LocalD2E_1v"));
+        assert!(!is_itanium_dtor_sym("_ZN2NS7Derived3fooEv"));
+
+        let types = vec![
+            make_type(1, "class", "NS::TickBase", Some(8), None, false),
+            make_type(2, "class", "NS::TickConcrete", Some(16), None, false),
+            make_type(3, "class", "NS::DtorOnly<A::B>", Some(8), None, false),
+            make_type(4, "class", "NS::SecondaryIface", Some(8), None, false),
+            make_type(5, "class", "NS::TailDtorIface", Some(8), None, false),
+        ];
+        let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
+        raw_direct_inherits.insert(2, vec![(1, Some(0), None, false)]);
+        let mut primary_children: FnvHashMap<i64, Vec<i64>> = FnvHashMap::default();
+        primary_children.insert(1, vec![2]);
+
+        let mut func_sym_by_addr = HashMap::new();
+        func_sym_by_addr.insert(0x40_1000, "_ZN2NS12TickConcrete8get_tickEv".to_string());
+        func_sym_by_addr.insert(0x40_1010, "_ZN2NS12TickConcreteD1Ev".to_string());
+        func_sym_by_addr.insert(0x40_1020, "_ZN2NS12TickConcreteD0Ev".to_string());
+        func_sym_by_addr.insert(0x40_1030, "_ZN2NS12TickConcrete5resetEv".to_string());
+        let ztv_concrete = ZtvSymbolInfo {
+            symbol_name: "_ZTVN2NS12TickConcreteE".to_string(),
+            vtable_address: 0x60_0010,
+            slot_targets: vec![0x40_1000, 0x40_1010, 0x40_1020, 0x40_1030],
+            secondary_vtables: Vec::new(),
+        };
+        let vtable_index = ElfVtableIndex {
+            func_sym_by_addr,
+            ..ElfVtableIndex::default()
+        };
+        let mut ztv_by_tid: FnvHashMap<i64, &ZtvSymbolInfo> = FnvHashMap::default();
+        ztv_by_tid.insert(2, &ztv_concrete);
+
+        let make_decl = |tid: i64, slot: i64, name: &str| RawVtableDecl {
+            slot_index: slot,
+            method_name: name.to_string(),
+            linkage_name: None,
+            is_pure_virtual: true,
+            declaring_class_tid: tid,
+            unit_id: 1,
+            qualified_name: format!("NS::{name}"),
+            return_type_id: None,
+            virtuality: 2,
+            is_inline: false,
+            is_variadic: false,
+            has_object_pointer: true,
+            decl_file: None,
+            decl_line: None,
+            params: Vec::new(),
+        };
+
+        // 1. Mid-vtable destructor [1, 2] proven by primary-derived `_ZTV`
+        let tick_decls = vec![make_decl(1, 0, "get_tick"), make_decl(1, 3, "reset")];
+        let tick_pair = infer_no_ztv_dtor_slots(
+            1,
+            &tick_decls,
+            &types,
+            &raw_direct_inherits,
+            &primary_children,
+            &ztv_by_tid,
+            &vtable_index,
+        );
+        assert_eq!(tick_pair, Some((1, 2)));
+
+        // Synthesizing into build_primary_vtable_entries yields complete + deleting pair
+        let mut decl_func_id_by_slot = FnvHashMap::default();
+        let mut next_function_id = 1;
+        let mut functions = Vec::new();
+        let mut parameters = Vec::new();
+        let tick_rows = build_primary_vtable_entries(
+            1,
+            None,
+            tick_pair,
+            tick_decls,
+            &vtable_index,
+            &HashMap::new(),
+            &FnvHashMap::default(),
+            &mut decl_func_id_by_slot,
+            &mut next_function_id,
+            &types,
+            &mut functions,
+            &mut parameters,
+        );
+        assert_eq!(tick_rows.len(), 4);
+        assert_eq!(tick_rows[0].slot_index, 0);
+        assert_eq!(tick_rows[1].slot_index, 1);
+        assert_eq!(tick_rows[1].method_name, "NS::TickBase::~TickBase");
+        assert_eq!(tick_rows[2].slot_index, 2);
+        assert_eq!(tick_rows[2].method_name, "NS::TickBase::~TickBase_deleting");
+        assert_eq!(tick_rows[3].slot_index, 3);
+
+        // 2. Destructor-only template interface (empty decl_slots, no `_ZTV`) -> (0, 1) with clean template leaf
+        let dtor_only_pair = infer_no_ztv_dtor_slots(
+            3,
+            &[],
+            &types,
+            &raw_direct_inherits,
+            &primary_children,
+            &ztv_by_tid,
+            &vtable_index,
+        );
+        assert_eq!(dtor_only_pair, Some((0, 1)));
+        let dtor_only_rows = build_primary_vtable_entries(
+            3,
+            None,
+            dtor_only_pair,
+            Vec::new(),
+            &vtable_index,
+            &HashMap::new(),
+            &FnvHashMap::default(),
+            &mut decl_func_id_by_slot,
+            &mut next_function_id,
+            &types,
+            &mut functions,
+            &mut parameters,
+        );
+        assert_eq!(dtor_only_rows.len(), 2);
+        assert_eq!(dtor_only_rows[0].method_name, "NS::DtorOnly<A::B>::~DtorOnly");
+        assert_eq!(
+            dtor_only_rows[1].method_name,
+            "NS::DtorOnly<A::B>::~DtorOnly_deleting"
+        );
+
+        // 3. Secondary-only interface with [0, 1] gap and no primary `_ZTV` -> (0, 1)
+        let sec_decls = vec![make_decl(4, 2, "on_event"), make_decl(4, 3, "on_close")];
+        assert_eq!(
+            infer_no_ztv_dtor_slots(
+                4,
+                &sec_decls,
+                &types,
+                &raw_direct_inherits,
+                &primary_children,
+                &ztv_by_tid,
+                &vtable_index,
+            ),
+            Some((0, 1))
+        );
+
+        // 4. Contiguous non-dtor slots [0, 1] with no `_ZTV` -> tail (2, 3)
+        let tail_decls = vec![make_decl(5, 0, "open"), make_decl(5, 1, "close")];
+        assert_eq!(
+            infer_no_ztv_dtor_slots(
+                5,
+                &tail_decls,
+                &types,
+                &raw_direct_inherits,
+                &primary_children,
+                &ztv_by_tid,
+                &vtable_index,
+            ),
+            Some((2, 3))
+        );
     }
 }

@@ -590,6 +590,130 @@ def _rule_elf_vtable_slot_names(rctx: ExtractCheckContext) -> list[str]:
             f"{len(fn_name_mismatch)} non-pure vtable entries disagree on method_name "
             f"with resolved dwarf_functions.qualified_name: {fn_name_mismatch[:5]}"
         )
+
+    # Abstract / no-_ZTV Itanium ABI virtual-destructor invariants:
+    # 1) No Itanium primary vtable can legitimately start at slot >= 2 (slots 0..1 dropped).
+    min_ge_2 = rctx.conn.execute(
+        """
+        SELECT t.type_id, t.qualified_name, MIN(e.slot_index), MAX(e.slot_index)
+        FROM dwarf_types AS t
+        INNER JOIN dwarf_vtable_entries AS e ON e.class_type_id = t.type_id
+        GROUP BY t.type_id
+        HAVING MIN(e.slot_index) >= 2
+        """
+    ).fetchall()
+    if min_ge_2:
+        failures.append(
+            f"{len(min_ge_2)} vtables start at slot >= 2 (missing slots 0..1): {min_ge_2[:5]}"
+        )
+
+    # 2) Referenced concrete classes with a direct artificial `_vptr*` at offset 0 must not
+    # lose their entire vtable (e.g., destructor-only abstract interfaces).
+    vptr_missing_vt = rctx.conn.execute(
+        """
+        SELECT t.type_id, t.qualified_name
+        FROM dwarf_members AS m
+        INNER JOIN dwarf_types AS t ON t.type_id = m.parent_type_id
+        WHERE m.is_artificial = 1 AND m.name LIKE '_vptr%' AND m.byte_offset = 0
+          AND t.is_declaration = 0 AND t.is_referenced = 1
+          AND NOT EXISTS (
+              SELECT 1 FROM dwarf_vtable_entries AS e WHERE e.class_type_id = t.type_id
+          )
+        """
+    ).fetchall()
+    if vptr_missing_vt:
+        failures.append(
+            f"{len(vptr_missing_vt)} referenced classes with direct _vptr at +0 have 0 vtable "
+            f"entries: {vptr_missing_vt[:5]}"
+        )
+
+    # 3) No-`_ZTV` classes must not miss an interior `(D1/D2, D0)` destructor pair proven by
+    # unanimous primary-derived `_ZTV` descendants inside `0..=max_slot`.
+    ztv_tids = {
+        int(r[0])
+        for r in rctx.conn.execute(
+            "SELECT type_id FROM dwarf_types WHERE vtable_address IS NOT NULL"
+        ).fetchall()
+    }
+    slots_by_cls: dict[int, set[int]] = defaultdict(set)
+    ztv_entries_by_cls: dict[int, dict[int, tuple[str, str | None]]] = defaultdict(dict)
+    for ctid, slot, mname, lname in rctx.conn.execute(
+        "SELECT class_type_id, slot_index, method_name, linkage_name FROM dwarf_vtable_entries"
+    ).fetchall():
+        cid = int(ctid)
+        sidx = int(slot)
+        slots_by_cls[cid].add(sidx)
+        if cid in ztv_tids:
+            ztv_entries_by_cls[cid][sidx] = (str(mname), str(lname) if lname else None)
+
+    ztv_dtor_pair: dict[int, tuple[int, int]] = {}
+    for cid, emap in ztv_entries_by_cls.items():
+        for sidx in sorted(emap):
+            if sidx + 1 not in emap:
+                continue
+            _, l0 = emap[sidx]
+            _, l1 = emap[sidx + 1]
+            if (
+                l0 is not None
+                and l1 is not None
+                and _ITANIUM_DTOR_RE.search(l0)
+                and not _ITANIUM_DELETING_DTOR_RE.search(l0)
+                and _ITANIUM_DELETING_DTOR_RE.search(l1)
+            ):
+                ztv_dtor_pair[cid] = (sidx, sidx + 1)
+                break
+
+    wrap_target = {
+        int(r[0]): int(r[1])
+        for r in rctx.conn.execute(
+            "SELECT type_id, target_type_id FROM dwarf_types "
+            "WHERE kind IN ('typedef', 'const', 'volatile') AND target_type_id IS NOT NULL"
+        ).fetchall()
+    }
+
+    def _unwrap_tid(tid: int) -> int:
+        for _ in range(10):
+            nxt = wrap_target.get(tid)
+            if nxt is None:
+                return tid
+            tid = nxt
+        return tid
+
+    pchildren: dict[int, list[int]] = defaultdict(list)
+    for dtid, btid in rctx.conn.execute(
+        "SELECT derived_type_id, base_type_id FROM dwarf_inheritance "
+        "WHERE is_virtual = 0 AND byte_offset = 0"
+    ).fetchall():
+        du = _unwrap_tid(int(dtid))
+        bu = _unwrap_tid(int(btid))
+        if du != bu:
+            pchildren[bu].append(du)
+
+    missing_interior_dtor: list[tuple[int, tuple[int, int], int]] = []
+    for cid, cslots in slots_by_cls.items():
+        if cid in ztv_tids or not cslots:
+            continue
+        max_slot = max(cslots)
+        stack = list(pchildren.get(cid, ()))
+        seen = {cid}
+        pairs: set[tuple[int, int]] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur in ztv_dtor_pair:
+                pairs.add(ztv_dtor_pair[cur])
+            stack.extend(pchildren.get(cur, ()))
+        if len(pairs) == 1:
+            s0, s1 = next(iter(pairs))
+            if s1 <= max_slot and (s0 not in cslots or s1 not in cslots):
+                missing_interior_dtor.append((cid, (s0, s1), max_slot))
+    if missing_interior_dtor:
+        failures.append(
+            f"{len(missing_interior_dtor)} no-_ZTV vtables miss interior destructor pair "
+            f"proven by primary-derived _ZTV: {missing_interior_dtor[:5]}"
+        )
     return failures
 
 
