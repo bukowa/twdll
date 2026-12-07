@@ -95,3 +95,9 @@ def test_normalize_binary_target_and_parser_aliases() -> None:
     assert parsed.host == "box"
     assert parsed.cmd == "ps"
     assert parsed.script == "Get-Date"
+
+    push_parsed = parser.parse_args(["--host", "box", "push", "--force", "--branch", "feature-x"])
+    assert push_parsed.cmd == "push"
+    assert push_parsed.force is True
+    assert push_parsed.branch == "feature-x"
+    assert push_parsed.no_stash is False

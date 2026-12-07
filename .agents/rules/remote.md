@@ -10,7 +10,7 @@ When heavy Ghidra auto-analysis, DWARF/SQLite extraction, or DB checks are offlo
   `./tools/remote run <args...>` (e.g. `./tools/remote run analyze attila_linux_64`, `./tools/remote run extract attila_linux_64`; pass `--no-sync` to skip syncing)
 - **Run `tools/check.py` remotely:**
   `./tools/remote check <args...>` (e.g. `./tools/remote check extract attila_linux_64`, `./tools/remote check analyze --report attila_linux_64`)
-- **Utilities:** `./tools/remote wake`, `./tools/remote sync`, `./tools/remote shell "<script>"`, `./tools/remote pull-db [--only all|analyze|extract] <binary...>`
+- **Utilities:** `./tools/remote wake`, `./tools/remote sync`, `./tools/remote push [--branch <branch>] [--force]`, `./tools/remote shell "<script>"`, `./tools/remote pull-db [--only all|analyze|extract] <binary...>`
 
 ## Rules
 - Run fast local checks (`./tools/check py`, `./tools/check rust`, `./tools/check docs`) locally; offload `binaries`, `analyze`, and `extract` via `./tools/remote` when configured.

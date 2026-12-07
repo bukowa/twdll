@@ -391,6 +391,55 @@ try {{
         local_archive.unlink(missing_ok=True)
 
 
+def push_workspace(
+    root: Path,
+    cfg: RemoteConfig,
+    *,
+    branch: str | None = None,
+    force: bool = False,
+    stash: bool = True,
+) -> int:
+    """Ensure remote host is awake, optionally stash unstaged changes, and git push."""
+    ensure_awake(cfg)
+    remote_os = detect_remote_os(cfg)
+
+    if branch is None:
+        rev = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        branch = rev.stdout.strip()
+        if branch == "HEAD":
+            raise SystemExit("Cannot push detached HEAD; specify --branch explicitly.")
+
+    if stash:
+        run_remote_shell(
+            cfg,
+            remote_os,
+            'git stash push -u -m "remote-auto-stash-before-push"',
+            keep_awake=False,
+        )
+
+    remotes = subprocess.run(
+        ["git", "-C", str(root), "remote"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+
+    remote_target = cfg.host if cfg.host in remotes else f"{cfg.host}:{cfg.remote_dir}"
+    push_cmd = ["git", "-C", str(root), "push"]
+    if force:
+        push_cmd.append("--force")
+    push_cmd.extend([remote_target, branch])
+
+    print(f"[twdll-remote] Pushing {branch} to {remote_target}...", flush=True)
+    res = subprocess.run(push_cmd, check=False)
+    return res.returncode
+
+
 def run_remote_py(
     root: Path,
     cfg: RemoteConfig,
@@ -593,6 +642,20 @@ def build_parser() -> argparse.ArgumentParser:
         "sync", help="Sync working tree files (excluding .gitignore) to remote host."
     )
 
+    push_p = sub.add_parser(
+        "push",
+        help="Push current Git branch to remote host and update working tree.",
+    )
+    push_p.add_argument(
+        "--branch", help="Git branch to push (default: current HEAD branch)."
+    )
+    push_p.add_argument("--force", "-f", action="store_true", help="Force push.")
+    push_p.add_argument(
+        "--no-stash",
+        action="store_true",
+        help="Skip remote 'git stash' before pushing.",
+    )
+
     run_p = sub.add_parser(
         "run", help="Sync code and run `python -m twdll.cli <args...>`."
     )
@@ -651,6 +714,14 @@ def main(argv: list[str]) -> int:
     if args.cmd == "sync":
         sync_workspace(root, cfg, detect_remote_os(cfg))
         return 0
+    if args.cmd == "push":
+        return push_workspace(
+            root,
+            cfg,
+            branch=args.branch,
+            force=args.force,
+            stash=not args.no_stash,
+        )
     if args.cmd == "run":
         cli_args = args.args[1:] if args.args[:1] == ["--"] else args.args
         if not cli_args:
