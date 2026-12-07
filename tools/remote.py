@@ -289,6 +289,10 @@ def run_remote_shell(
         res = subprocess.run(
             [
                 "ssh",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=6",
                 cfg.host,
                 "powershell",
                 "-NoProfile",
@@ -315,7 +319,15 @@ def run_remote_shell(
         )
         remote_cmd = ["sh", "-c", wrapped]
     res = subprocess.run(
-        ["ssh", cfg.host, *remote_cmd],
+        [
+            "ssh",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=6",
+            cfg.host,
+            *remote_cmd,
+        ],
         input=shell_script,
         text=True,
         check=False,
@@ -449,6 +461,13 @@ def pull_databases(
     for name in binaries:
         if only in ("all", "extract"):
             required_groups.append([f".twdll/extract/{name}.sqlite"])
+            optional_paths.extend(
+                [
+                    f".twdll/extract/{name}.report.json",
+                    f".twdll/extract/{name}.gpr",
+                    f".twdll/extract/{name}.rep",
+                ]
+            )
         if only in ("all", "analyze"):
             required_groups.append(
                 [f".twdll/analyze/{name}.gpr", f".twdll/analyze/{name}.rep"]

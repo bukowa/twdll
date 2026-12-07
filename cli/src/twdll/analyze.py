@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import tempfile
 import time
 from collections.abc import Callable
@@ -19,7 +18,7 @@ from twdll._ghidra import (
     apply_analyzer_profile,
     ghidra_temp_dir,
     make_task_monitor,
-    remove_ghidra_project,
+    replace_ghidra_project,
     require_ghidra_toolchain,
     start_ghidra,
 )
@@ -188,11 +187,6 @@ def _analyze_single_binary(
     rep_dir = ctx.paths.ghidra_rep_dir(binary)
     meta_path = ctx.paths.analyze_meta_path(binary)
 
-    if gpr_path.exists() or rep_dir.exists() or meta_path.exists():
-        _emit(on_progress, f"{prefix}: incomplete project found, recreating...")
-        remove_ghidra_project(gpr_path, rep_dir)
-        meta_path.unlink(missing_ok=True)
-
     ctx.paths.analyze_dir.mkdir(parents=True, exist_ok=True)
     staged_path = ctx.paths.staged_binary_path(binary)
     profile = ANALYZER_PROFILES[binary]
@@ -219,8 +213,7 @@ def _analyze_single_binary(
             on_message=on_stage,
         )
         analyze_and_save_project(tmp_dir, staged_path, binary.value, monitor, options)
-        shutil.move(str(tmp_dir / gpr_path.name), str(gpr_path))
-        shutil.move(str(tmp_dir / rep_dir.name), str(rep_dir))
+        replace_ghidra_project(tmp_dir / gpr_path.name, tmp_dir / rep_dir.name, gpr_path, rep_dir)
     _write_meta_atomic(meta_path, binary, expected_sha256)
     duration = round(time.monotonic() - started, 2)
     _emit(
@@ -252,13 +245,17 @@ def _skipped_result(ctx: WorkspaceContext, binary: BinaryName) -> AnalyzeTargetR
 def analyze(
     ctx: WorkspaceContext,
     binaries: tuple[BinaryName, ...] = (),
+    *,
+    force: bool = False,
     on_progress: ProgressCallback = noop_progress,
 ) -> AnalyzeResult:
     """Run headless Ghidra analysis on selected or active staged binaries."""
     require_ghidra_toolchain(ctx)
     targets = _resolve_targets(ctx, binaries)
     hashes = {binary: _require_sha256(ctx.paths.staged_binary_path(binary)) for binary in targets}
-    skippable = {binary: _can_skip_target(ctx, binary, hashes[binary]) for binary in targets}
+    skippable = {
+        binary: (not force and _can_skip_target(ctx, binary, hashes[binary])) for binary in targets
+    }
 
     if not all(skippable.values()):
         ghidra_dir = start_ghidra(ctx)

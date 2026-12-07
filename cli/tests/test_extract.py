@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -680,3 +681,120 @@ def test_ghidra_temp_dir_windows_uses_inherited_mkdir(
         assert created.name.startswith("twdll_ghidra_")
         assert not any(part.startswith(".") for part in created.parts)
     assert not created.exists()
+
+
+def test_extract_detects_stale_analyze_timestamp_and_blocks_truncated_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    sha = _stage_analyzed_binary(ctx, BinaryName.ATTILA_WINDOWS_32)
+    meta_path = ctx.paths.analyze_meta_path(BinaryName.ATTILA_WINDOWS_32)
+    t0 = datetime.now(UTC) - timedelta(seconds=60)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "binary": BinaryName.ATTILA_WINDOWS_32.value,
+                "binary_sha256": sha,
+                "analyzed_at": t0.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls = _install_extract_fakes(monkeypatch)
+
+    first = extract_mod.extract(ctx, (BinaryName.ATTILA_WINDOWS_32,))
+    assert first.targets[0].skipped is False
+    assert calls["start"] == 1
+
+    # Fresh analyze timestamp newer than DB extracted_at invalidates skip automatically.
+    t_future = datetime.now(UTC) + timedelta(seconds=60)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "binary": BinaryName.ATTILA_WINDOWS_32.value,
+                "binary_sha256": sha,
+                "analyzed_at": t_future.isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    re_run = extract_mod.extract(ctx, (BinaryName.ATTILA_WINDOWS_32,))
+    assert re_run.targets[0].skipped is False
+    assert calls["start"] == 2
+
+    # Truncated pseudocode pass (0 of 1 core functions) must raise without overwriting final DB.
+    final_db = ctx.paths.extract_db_path(BinaryName.ATTILA_WINDOWS_32)
+    prior_bytes = final_db.read_bytes()
+
+    def _truncated_pseudocode(
+        _prog: Any,
+        _writer: ExtractStagingWriter,
+        _ctx: WorkspaceContext,
+        **_kwargs: Any,
+    ) -> PassStats:
+        return PassStats(
+            ExtractPassName.PSEUDOCODE,
+            counts=(
+                ("functions_total", 0),
+                ("ok", 0),
+                ("timeout", 0),
+                ("error", 0),
+                ("skipped", 0),
+            ),
+        )
+
+    monkeypatch.setattr(
+        extract_mod,
+        "EXTRACT_PASSES",
+        dict.fromkeys(BinaryName, (_fake_core_tables_pass, _truncated_pseudocode)),
+    )
+    with pytest.raises(RuntimeError, match="Extraction incomplete"):
+        extract_mod.extract(ctx, (BinaryName.ATTILA_WINDOWS_32,), force=True)
+    assert final_db.read_bytes() == prior_bytes
+
+
+def test_open_ghidra_pe32_skips_copy_and_linux_rebuilds_stale_enriched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    _stage_analyzed_binary(ctx, BinaryName.ATTILA_WINDOWS_32)
+    calls = _install_extract_fakes(monkeypatch)
+
+    # PE32 has empty ENRICH_PASSES: extract --save-ghidra-project does not duplicate .rep.
+    ext_res = extract_mod.extract(ctx, (BinaryName.ATTILA_WINDOWS_32,), save_ghidra_project=True)
+    assert ext_res.targets[0].ghidra_project_path is None
+    assert calls["save_to"] == 0
+    assert not ctx.paths.extract_ghidra_gpr_path(BinaryName.ATTILA_WINDOWS_32).exists()
+
+    # open_ghidra opens .twdll/analyze/<bin>.gpr directly without starting JVM or copying.
+    opened_pe32 = extract_mod.open_ghidra(ctx, BinaryName.ATTILA_WINDOWS_32)
+    assert opened_pe32.built is False
+    assert opened_pe32.project_path == ctx.paths.ghidra_gpr_path(BinaryName.ATTILA_WINDOWS_32)
+    assert calls["start"] == 1
+    assert calls["launch"] == 1
+    assert not ctx.paths.extract_ghidra_gpr_path(BinaryName.ATTILA_WINDOWS_32).exists()
+
+    # Linux with non-empty ENRICH_PASSES rebuilds enriched project when analyzed_at becomes newer.
+    linux_sha = _stage_analyzed_binary(ctx, BinaryName.ATTILA_LINUX_64)
+    _stage_fake_dwarf_exporter(ctx)
+    first_linux = extract_mod.open_ghidra(ctx, BinaryName.ATTILA_LINUX_64)
+    assert first_linux.built is True
+    assert calls["save_to"] == 1
+
+    linux_meta = ctx.paths.analyze_meta_path(BinaryName.ATTILA_LINUX_64)
+    future_ts = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
+    linux_meta.write_text(
+        json.dumps(
+            {
+                "binary": BinaryName.ATTILA_LINUX_64.value,
+                "binary_sha256": linux_sha,
+                "analyzed_at": future_ts,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rebuilt_linux = extract_mod.open_ghidra(ctx, BinaryName.ATTILA_LINUX_64)
+    assert rebuilt_linux.built is True
+    assert calls["save_to"] == 2

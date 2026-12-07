@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import pefile
+from _pe32 import Pe32Info, inspect_pe32_file
 from elftools.elf.constants import SH_FLAGS
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
@@ -28,9 +28,6 @@ from twdll.domain import (
     compute_file_sha256,
 )
 
-_IMAGE_SCN_MEM_EXECUTE = 0x20000000
-_IMAGE_SCN_MEM_READ = 0x40000000
-_IMAGE_SCN_MEM_WRITE = 0x80000000
 _PAD_BYTES = frozenset({0x00, 0x90, 0xCC})
 
 
@@ -112,7 +109,12 @@ def _build_check_context(
     )
 
 
-def _extract_binary_sections(spec: BinarySpec, binary_path: Path) -> list[_SectionInfo]:
+def _extract_binary_sections(
+    spec: BinarySpec,
+    binary_path: Path,
+    *,
+    pe_info: Pe32Info | None = None,
+) -> list[_SectionInfo]:
     """Return physical allocated sections (`[start, end_excl)`) from ELF64 or PE32."""
     sections: list[_SectionInfo] = []
     match spec.arch:
@@ -144,38 +146,24 @@ def _extract_binary_sections(spec: BinarySpec, binary_path: Path) -> list[_Secti
                         )
                     )
         case BinaryArch.PE32:
-            pe = pefile.PE(str(binary_path), fast_load=True)
-            try:
-                image_base = int(pe.OPTIONAL_HEADER.ImageBase)
-                for sec in pe.sections:
-                    name = (
-                        bytes(sec.Name)
-                        .split(b"\x00", 1)[0]
-                        .decode("latin-1", errors="replace")
+            info = pe_info if pe_info is not None else inspect_pe32_file(binary_path)
+            for sec in info.sections:
+                size = max(sec.virtual_size, sec.raw_size)
+                is_init = sec.raw_size > 0 and sec.raw_offset > 0
+                sections.append(
+                    _SectionInfo(
+                        name=sec.name,
+                        start=sec.va,
+                        end_excl=sec.va + size,
+                        size=size,
+                        is_read=sec.is_read,
+                        is_write=sec.is_write,
+                        is_exec=sec.is_exec,
+                        is_initialized=is_init,
+                        file_offset=sec.raw_offset if is_init else None,
+                        raw_size=sec.raw_size,
                     )
-                    vrva = int(sec.VirtualAddress)
-                    vsize = int(sec.Misc_VirtualSize)
-                    raw_sz = int(sec.SizeOfRawData)
-                    raw_ptr = int(sec.PointerToRawData)
-                    chars = int(sec.Characteristics)
-                    size = max(vsize, raw_sz)
-                    start = image_base + vrva
-                    sections.append(
-                        _SectionInfo(
-                            name=name,
-                            start=start,
-                            end_excl=start + size,
-                            size=size,
-                            is_read=bool(chars & _IMAGE_SCN_MEM_READ),
-                            is_write=bool(chars & _IMAGE_SCN_MEM_WRITE),
-                            is_exec=bool(chars & _IMAGE_SCN_MEM_EXECUTE),
-                            is_initialized=raw_sz > 0 and raw_ptr > 0,
-                            file_offset=raw_ptr if raw_sz > 0 and raw_ptr > 0 else None,
-                            raw_size=raw_sz,
-                        )
-                    )
-            finally:
-                pe.close()
+                )
     return sections
 
 
@@ -209,56 +197,18 @@ def _parse_elf64_defined_func_addrs(binary_path: Path) -> set[int]:
     return func_addrs
 
 
-def _parse_pe32_reloc_code_targets(binary_path: Path) -> set[int]:
-    """Return `.text` target VAs pointed to by `.reloc` (`HIGHLOW`) slots inside data sections."""
-    pe = pefile.PE(str(binary_path), fast_load=True)
-    try:
-        pe.parse_data_directories(
-            directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"]]
-        )
-        image_base = int(pe.OPTIONAL_HEADER.ImageBase)
-        sections: list[tuple[int, int, int, int, int]] = []
-        for sec in pe.sections:
-            vrva = int(sec.VirtualAddress)
-            vsize = int(sec.Misc_VirtualSize)
-            raw_sz = int(sec.SizeOfRawData)
-            raw_ptr = int(sec.PointerToRawData)
-            chars = int(sec.Characteristics)
-            sections.append((vrva, max(vsize, raw_sz), raw_ptr, raw_sz, chars))
-
-        def _rva_to_foff(rva: int) -> tuple[int, int] | None:
-            for vrva, vlen, raw_ptr, raw_sz, chars in sections:
-                if vrva <= rva < vrva + min(vlen, raw_sz):
-                    return raw_ptr + (rva - vrva), chars
-            return None
-
-        exec_va_ranges = [
-            (image_base + vrva, image_base + vrva + vlen)
-            for vrva, vlen, _, _, chars in sections
-            if chars & _IMAGE_SCN_MEM_EXECUTE
-        ]
-        reloc_highlow = pefile.RELOCATION_TYPE["IMAGE_REL_BASED_HIGHLOW"]
-        code_targets: set[int] = set()
-        with memoryview(pe.__data__) as raw:
-            for block in getattr(pe, "DIRECTORY_ENTRY_BASERELOC", []) or []:
-                for entry in block.entries:
-                    if int(entry.type) != reloc_highlow:
-                        continue
-                    slot_info = _rva_to_foff(int(entry.rva))
-                    if slot_info is None:
-                        continue
-                    slot_foff, slot_chars = slot_info
-                    # Only data-section pointer tables (`.rdata` / `.data`), not `.text` instructions
-                    if (slot_chars & _IMAGE_SCN_MEM_EXECUTE) or slot_foff + 4 > len(
-                        raw
-                    ):
-                        continue
-                    target_va = int.from_bytes(raw[slot_foff : slot_foff + 4], "little")
-                    if any(lo <= target_va < hi for lo, hi in exec_va_ranges):
-                        code_targets.add(target_va)
-        return code_targets
-    finally:
-        pe.close()
+def _parse_pe32_reloc_code_targets(
+    binary_path: Path,
+    *,
+    pe_info: Pe32Info | None = None,
+) -> set[int]:
+    """Return exec target VAs pointed to by `.reloc` (`HIGHLOW`) slots inside non-exec sections."""
+    info = pe_info if pe_info is not None else inspect_pe32_file(binary_path)
+    return {
+        reloc.target_va
+        for reloc in info.relocs
+        if not reloc.source_is_exec and reloc.target_is_exec
+    }
 
 
 def _merge_intervals(intervals: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -891,7 +841,11 @@ def _collect_exec_byte_accounting(
 
 
 def _collect_coverage_summary(
-    actx: AnalyzeCheckContext, program: Any, entry_addrs: set[int]
+    actx: AnalyzeCheckContext,
+    program: Any,
+    entry_addrs: set[int],
+    *,
+    pe_info: Pe32Info | None = None,
 ) -> dict[str, object]:
     fm = program.getFunctionManager()
     addr_space = program.getAddressFactory().getDefaultAddressSpace()
@@ -911,7 +865,9 @@ def _collect_coverage_summary(
                 "missing_sample": [hex(x) for x in missing[:10]],
             }
         case BinaryArch.PE32:
-            reloc_targets = _parse_pe32_reloc_code_targets(actx.binary_path)
+            reloc_targets = _parse_pe32_reloc_code_targets(
+                actx.binary_path, pe_info=pe_info
+            )
             missing = [
                 va
                 for va in sorted(reloc_targets)
@@ -933,7 +889,14 @@ def collect_analyze_report(
     props = program.getOptions("Program Information")
     meta = json.loads(actx.meta_path.read_text(encoding="utf-8"))
     actual_sha = compute_file_sha256(actx.binary_path)
-    binary_sections = _extract_binary_sections(actx.spec, actx.binary_path)
+    pe_info = (
+        inspect_pe32_file(actx.binary_path)
+        if actx.spec.arch == BinaryArch.PE32
+        else None
+    )
+    binary_sections = _extract_binary_sections(
+        actx.spec, actx.binary_path, pe_info=pe_info
+    )
     phys_exec = [s for s in binary_sections if s.is_exec and s.is_initialized]
 
     fn_summary, merged_bodies, entry_addrs, body_set = _collect_function_census(
@@ -954,7 +917,9 @@ def collect_analyze_report(
         "section_parity": _collect_section_parity(program, binary_sections),
         "functions": fn_summary,
         "bookmarks": _collect_bookmarks(program, phys_exec),
-        "coverage": _collect_coverage_summary(actx, program, entry_addrs),
+        "coverage": _collect_coverage_summary(
+            actx, program, entry_addrs, pe_info=pe_info
+        ),
         "exec_byte_accounting": _collect_exec_byte_accounting(
             actx, program, phys_exec, merged_bodies, body_set
         ),

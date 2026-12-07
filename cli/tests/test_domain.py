@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import FrozenInstanceError, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -24,6 +26,7 @@ from twdll.domain import (
     PassStats,
     WorkspaceContext,
     is_analyze_meta_valid,
+    read_analyze_timestamp,
     resolve_dwarf_exporter,
     to_dict,
 )
@@ -202,3 +205,39 @@ def test_save_ghidra_projects_config_and_extract_paths(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="save_ghidra_projects"):
         WorkspaceContext.from_root(tmp_path)
+
+
+def test_extract_report_path(tmp_path: Path) -> None:
+    ctx = WorkspaceContext.from_root(tmp_path)
+    report = ctx.paths.extract_report_path(BinaryName.ATTILA_WINDOWS_32)
+    assert report.parent == ctx.paths.extract_dir
+    assert report.name == f"attila_windows_32{FileSuffix.REPORT_JSON.value}"
+
+
+def test_read_analyze_timestamp_valid_and_invalid_cases(tmp_path: Path) -> None:
+    meta = tmp_path / "attila_windows_32.meta.json"
+    assert read_analyze_timestamp(meta) is None
+
+    meta.write_text("{corrupt", encoding="utf-8")
+    assert read_analyze_timestamp(meta) is None
+
+    meta.write_text('["not-a-dict"]', encoding="utf-8")
+    assert read_analyze_timestamp(meta) is None
+
+    meta.write_text(json.dumps({"binary": "attila_windows_32"}), encoding="utf-8")
+    assert read_analyze_timestamp(meta) is None
+
+    meta.write_text(json.dumps({"analyzed_at": 12345}), encoding="utf-8")
+    assert read_analyze_timestamp(meta) is None
+
+    meta.write_text(json.dumps({"analyzed_at": "   "}), encoding="utf-8")
+    assert read_analyze_timestamp(meta) is None
+
+    meta.write_text(json.dumps({"analyzed_at": "not-a-timestamp"}), encoding="utf-8")
+    assert read_analyze_timestamp(meta) is None
+
+    meta.write_text(json.dumps({"analyzed_at": "2026-12-07T10:00:00+02:00"}), encoding="utf-8")
+    assert read_analyze_timestamp(meta) == datetime(2026, 12, 7, 8, 0, 0, tzinfo=UTC)
+
+    meta.write_text(json.dumps({"analyzed_at": "2026-12-07T08:00:00"}), encoding="utf-8")
+    assert read_analyze_timestamp(meta) == datetime(2026, 12, 7, 8, 0, 0, tzinfo=UTC)

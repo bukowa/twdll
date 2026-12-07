@@ -13,6 +13,7 @@ import sys
 import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Final, NewType, cast
@@ -361,6 +362,9 @@ class WorkspacePaths:
     def extract_staging_db_path(self, binary: BinaryName) -> Path:
         return self.extract_dir / f"{binary.value}{FileSuffix.SQLITE_STAGING.value}"
 
+    def extract_report_path(self, binary: BinaryName) -> Path:
+        return self.extract_dir / f"{binary.value}{FileSuffix.REPORT_JSON.value}"
+
     def extract_ghidra_gpr_path(self, binary: BinaryName) -> Path:
         return self.extract_dir / f"{binary.value}{FileSuffix.GHIDRA_GPR.value}"
 
@@ -705,6 +709,30 @@ def is_analyze_meta_valid(
         return False
     data = cast("dict[str, object]", raw)
     return data.get("binary") == binary.value and data.get("binary_sha256") == expected_sha256
+
+
+def read_analyze_timestamp(meta_path: Path) -> datetime | None:
+    """Parse UTC `analyzed_at` ISO-8601 timestamp from `.meta.json`, or `None` if absent/invalid."""
+    if not meta_path.is_file():
+        return None
+    try:
+        raw: object = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    data = cast("dict[str, object]", raw)
+    raw_ts = data.get("analyzed_at")
+    if not isinstance(raw_ts, str):
+        return None
+    stripped = raw_ts.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = datetime.fromisoformat(stripped)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
 @dataclass(frozen=True)

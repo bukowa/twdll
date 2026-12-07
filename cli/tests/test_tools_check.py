@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sqlite3
+import struct
 import sys
 from collections.abc import Callable, Sequence
 from contextlib import closing
@@ -36,12 +38,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _TOOLS_DIR = _REPO_ROOT / "tools"
 
 _CheckExtractFn = Callable[[WorkspaceContext, Path, BinarySpec | None], bool]
+_RunCheckExtractFn = Callable[[Path, Sequence[str]], int]
 _RunCheckBinariesFn = Callable[[Path, Sequence[str]], int]
 _RunCheckAnalyzeFn = Callable[[Path, Sequence[str]], int]
 _RunCheckDocsFn = Callable[[Path, Sequence[str]], int]
 
 
 def _load_tool_module(module_name: str) -> ModuleType:
+    tools_dir_str = str(_TOOLS_DIR)
+    if tools_dir_str not in sys.path:
+        sys.path.insert(0, tools_dir_str)
     module_path = _TOOLS_DIR / f"{module_name}.py"
     spec = importlib.util.spec_from_file_location(f"_test_{module_name}", module_path)
     assert spec is not None
@@ -172,6 +178,138 @@ def test_check_extract_fails_on_non_strict_table(
     assert passed is False
     assert "[FAIL] schema_strict_and_foreign_keys" in out
     assert "non-STRICT tables found: ['loose_table']" in out
+
+
+def test_check_extract_report_named_explicit_and_unknown_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_extract = _load_tool_module("check_extract")
+    run_fn = cast("_RunCheckExtractFn", check_extract.run_check_extract)
+    ctx = WorkspaceContext.from_root(tmp_path)
+
+    # Unknown option returns exit code 2.
+    bad_rc = run_fn(tmp_path, ["--bogus"])
+    bad_err = capsys.readouterr().err
+    assert bad_rc == 2
+    assert "Unknown option: --bogus" in bad_err
+
+    # Seed a richer DB in workspace .twdll/extract/rome2_windows_32.sqlite.
+    staging_path = ctx.paths.extract_staging_db_path(BinaryName.ROME2_WINDOWS_32)
+    final_path = ctx.paths.extract_db_path(BinaryName.ROME2_WINDOWS_32)
+    init_extract_staging_db(staging_path, include_dwarf=False)
+    with ExtractStagingWriter(staging_path) as writer:
+        writer.insert_sections_batch(
+            [
+                SectionRow(
+                    ".text",
+                    Address(0x10001000),
+                    Address(0x10002000),
+                    0x1000,
+                    True,
+                    False,
+                    True,
+                    True,
+                )
+            ]
+        )
+        writer.insert_functions_batch(
+            [
+                FunctionRow(
+                    Address(0x10001000 + i * 0x10),
+                    Address(0x1000100F + i * 0x10),
+                    16,
+                    f"FUN_{i}",
+                    "Global",
+                    f"void FUN_{i}(void)",
+                    "__cdecl",
+                    False,
+                    None,
+                    False,
+                    False,
+                    True,
+                )
+                for i in range(4)
+            ]
+        )
+        writer.insert_pseudocode_batch(
+            [
+                PseudocodeRow(
+                    Address(0x10001000),
+                    DecompileStatus.OK,
+                    "/* WARNING: BADSPACEBASE */\nvoid FUN_0(void) { int in_stack_00000004; }",
+                    None,
+                    2,
+                    10,
+                ),
+                PseudocodeRow(
+                    Address(0x10001010),
+                    DecompileStatus.OK,
+                    "/* Could not recover jumptable */\nvoid FUN_1(void) {}",
+                    None,
+                    2,
+                    50,
+                ),
+                PseudocodeRow(
+                    Address(0x10001020),
+                    DecompileStatus.ERROR,
+                    None,
+                    "Response buffer size exceeded\njava.lang.RuntimeException",
+                    0,
+                    90,
+                ),
+                PseudocodeRow(
+                    Address(0x10001030),
+                    DecompileStatus.SKIPPED,
+                    None,
+                    None,
+                    0,
+                    999,
+                ),
+            ]
+        )
+    finalize_extract_staging_db(
+        staging_path,
+        final_path,
+        meta=ExtractMeta(
+            binary=BinaryName.ROME2_WINDOWS_32,
+            arch=BinaryArch.PE32,
+            pointer_size=4,
+            binary_sha256="0" * 64,
+            image_base=Address(0x10000000),
+            extracted_at="2026-12-07T00:00:00+00:00",
+        ),
+    )
+
+    rc_named = run_fn(tmp_path, ["--report", BinaryName.ROME2_WINDOWS_32.value])
+    out_named = capsys.readouterr().out
+    assert rc_named == 0
+    report_path = ctx.paths.extract_report_path(BinaryName.ROME2_WINDOWS_32)
+    assert report_path.is_file()
+    assert f"saved:      {report_path}" in out_named
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["binary"] == BinaryName.ROME2_WINDOWS_32.value
+    assert payload["pseudocode_statuses"] == {"error": 1, "ok": 2, "skipped": 1}
+    assert payload["warning_function_counts"]["BADSPACEBASE"] == 1
+    assert payload["warning_function_counts"]["in_stack_"] == 1
+    assert payload["warning_function_counts"]["Could not recover jumptable"] == 1
+    assert payload["warning_function_counts"]["halt_baddata"] == 0
+    assert payload["top_error_buckets"] == [
+        {"message": "Response buffer size exceeded", "count": 1}
+    ]
+    # decompile_ms excludes status='skipped' (999ms).
+    assert payload["decompile_ms_stats"] == {"count": 3, "p50": 50, "p95": 50, "max": 90}
+
+    # Explicit file path prints stdout-only and does not create a sidecar report file.
+    external_db = tmp_path / "custom_snapshot.sqlite"
+    external_db.write_bytes(final_path.read_bytes())
+    report_path.unlink()
+    rc_path = run_fn(tmp_path, ["--report", str(external_db)])
+    out_path = capsys.readouterr().out
+    assert rc_path == 0
+    assert "pseudocode: error=1, ok=2, skipped=1" in out_path
+    assert "saved:" not in out_path
+    assert not report_path.exists()
+    assert not external_db.with_suffix(".report.json").exists()
 
 
 def test_check_binaries_fails_when_staged_binary_missing(
@@ -311,3 +449,406 @@ def test_check_docs_rejects_completed_checkbox_orphan_plan_and_broken_link(
     assert "orphan.md" in out
     assert "nope.md" in out
     assert "[PASS] re_binary_coverage" in out
+
+
+def _build_synthetic_pe32(path: Path) -> dict[str, int]:
+    """Build a minimal valid PE32 i386 DLL exercising `_pe32` extractors."""
+    image_base = 0x10000000
+    sec_align = 0x1000
+    file_align = 0x200
+
+    # Section layout (custom non-default names to prove permission-driven logic):
+    #   .code  RVA 0x1000  vsize 0x0100  raw 0x200 @ 0x200  (RX)
+    #   .ro    RVA 0x2000  vsize 0x0380  raw 0x400 @ 0x400  (R)
+    #   .rw    RVA 0x3000  vsize 0x1500  raw 0x200 @ 0x800  (RW, 0x1300 BSS tail)
+    #   .reloc RVA 0x5000  vsize 0x0100  raw 0x200 @ 0xA00  (R)
+    code_rva, code_vsize, code_raw_off, code_raw_sz = 0x1000, 0x0100, 0x200, 0x200
+    ro_rva, ro_vsize, ro_raw_off, ro_raw_sz = 0x2000, 0x0380, 0x400, 0x400
+    rw_rva, rw_vsize, rw_raw_off, rw_raw_sz = 0x3000, 0x1500, 0x800, 0x200
+    rel_rva, rel_vsize, rel_raw_off, rel_raw_sz = 0x5000, 0x0100, 0xA00, 0x200
+
+    entry_rva = code_rva + 0x00
+    exec_export_rva = code_rva + 0x10
+    tls_cb_rva = code_rva + 0x20
+    vtable_slot0_rva = code_rva + 0x30
+    out_of_sec_slot_rva = code_rva + 0x40
+    out_of_sec_target_va = image_base - 0x1000
+    data_export_rva = rw_rva + 0x00
+
+    img = bytearray(rel_raw_off + rel_raw_sz)
+
+    def put_bytes(rva: int, data: bytes) -> None:
+        if code_rva <= rva < code_rva + code_raw_sz:
+            off = code_raw_off + (rva - code_rva)
+        elif ro_rva <= rva < ro_rva + ro_raw_sz:
+            off = ro_raw_off + (rva - ro_rva)
+        elif rw_rva <= rva < rw_rva + rw_raw_sz:
+            off = rw_raw_off + (rva - rw_rva)
+        elif rel_rva <= rva < rel_rva + rel_raw_sz:
+            off = rel_raw_off + (rva - rel_rva)
+        else:
+            raise AssertionError(f"Unmapped synthetic RVA {rva:#x}")
+        img[off : off + len(data)] = data
+
+    def put_u32(rva: int, val: int) -> None:
+        put_bytes(rva, struct.pack("<I", val))
+
+    # .code: simple RET instructions + out-of-section reloc slot
+    put_bytes(entry_rva, b"\xc3")
+    put_bytes(exec_export_rva, b"\xc3")
+    put_bytes(tls_cb_rva, b"\xc3")
+    put_bytes(vtable_slot0_rva, b"\xc3")
+    put_u32(out_of_sec_slot_rva, out_of_sec_target_va)
+
+    # .ro: Export directory (RVA 0x2000..0x207F)
+    # 3 exports: exec_fn (code), data_global (rw), forwarded_fn (forwarder string inside export dir)
+    exp_dir_rva = ro_rva + 0x000
+    exp_dir_size = 0x80
+    exp_funcs_rva = ro_rva + 0x028
+    exp_names_rva = ro_rva + 0x034
+    exp_ords_rva = ro_rva + 0x040
+    exp_dll_name_rva = ro_rva + 0x048
+    exp_name0_rva = ro_rva + 0x052
+    exp_name1_rva = ro_rva + 0x05A
+    exp_name2_rva = ro_rva + 0x066
+    exp_fwd_rva = ro_rva + 0x070  # inside [exp_dir_rva, exp_dir_rva + exp_dir_size)
+
+    put_bytes(
+        exp_dir_rva,
+        struct.pack(
+            "<IIHHIIIIIII",
+            0,  # Characteristics
+            0,  # TimeDateStamp
+            0,  # MajorVersion
+            0,  # MinorVersion
+            exp_dll_name_rva,
+            1,  # Base
+            3,  # NumberOfFunctions
+            3,  # NumberOfNames
+            exp_funcs_rva,
+            exp_names_rva,
+            exp_ords_rva,
+        ),
+    )
+    put_bytes(
+        exp_funcs_rva,
+        struct.pack("<III", exec_export_rva, data_export_rva, exp_fwd_rva),
+    )
+    put_bytes(
+        exp_names_rva,
+        struct.pack("<III", exp_name0_rva, exp_name1_rva, exp_name2_rva),
+    )
+    put_bytes(exp_ords_rva, struct.pack("<HHH", 0, 1, 2))
+    put_bytes(exp_dll_name_rva, b"synth.dll\x00")
+    put_bytes(exp_name0_rva, b"exec_fn\x00")
+    put_bytes(exp_name1_rva, b"data_global\x00")
+    put_bytes(exp_name2_rva, b"fwd_fn\x00")
+    put_bytes(exp_fwd_rva, b"K32.Sleep\x00")
+
+    # .ro: TLS directory (RVA 0x2080) + callback array (RVA 0x20A0)
+    tls_dir_rva = ro_rva + 0x080
+    tls_cbs_rva = ro_rva + 0x0A0
+    put_bytes(
+        tls_dir_rva,
+        struct.pack("<IIIIII", 0, 0, 0, image_base + tls_cbs_rva, 0, 0),
+    )
+    put_bytes(tls_cbs_rva, struct.pack("<II", image_base + tls_cb_rva, 0))
+
+    # .ro: Valid 3-hop MSVC RTTI chain + vtable slot 0
+    td_rva = ro_rva + 0x100
+    bca_rva = ro_rva + 0x120
+    chd_rva = ro_rva + 0x130
+    col_valid_rva = ro_rva + 0x150
+    vtable_hdr_rva = ro_rva + 0x170
+
+    put_bytes(td_rva, struct.pack("<II", 0, 0) + b".?AVValidClass@@\x00")
+    put_u32(bca_rva, image_base + ro_rva + 0x140)
+    put_bytes(chd_rva, struct.pack("<IIII", 0, 0, 1, image_base + bca_rva))
+    put_bytes(
+        col_valid_rva,
+        struct.pack("<IIIII", 0, 0, 0, image_base + td_rva, image_base + chd_rva),
+    )
+    put_bytes(
+        vtable_hdr_rva,
+        struct.pack(
+            "<II",
+            image_base + col_valid_rva,
+            image_base + vtable_slot0_rva,
+        ),
+    )
+
+    # .ro: Broken 3-hop MSVC RTTI chain (CHD has numBaseClasses == 0 -> must be rejected)
+    col_broken_rva = ro_rva + 0x180
+    chd_broken_rva = ro_rva + 0x1A0
+    put_bytes(
+        col_broken_rva,
+        struct.pack("<IIIII", 0, 0, 0, image_base + td_rva, image_base + chd_broken_rva),
+    )
+    put_bytes(chd_broken_rva, struct.pack("<IIII", 0, 0, 0, image_base + bca_rva))
+
+    # .ro: Standard Import directory (RVA 0x2200) — 1 named + 1 ordinal
+    imp_dir_rva = ro_rva + 0x200
+    imp_ilt_rva = ro_rva + 0x230
+    imp_iat_rva = ro_rva + 0x240
+    imp_dll_rva = ro_rva + 0x250
+    imp_hint_rva = ro_rva + 0x260
+    put_bytes(
+        imp_dir_rva,
+        struct.pack("<IIIII", imp_ilt_rva, 0, 0, imp_dll_rva, imp_iat_rva) + b"\x00" * 20,
+    )
+    ordinal_thunk = 0x80000000 | 42
+    put_bytes(imp_ilt_rva, struct.pack("<III", imp_hint_rva, ordinal_thunk, 0))
+    put_bytes(imp_iat_rva, struct.pack("<III", imp_hint_rva, ordinal_thunk, 0))
+    put_bytes(imp_dll_rva, b"KERNEL32.dll\x00")
+    put_bytes(imp_hint_rva, struct.pack("<H", 0) + b"CreateFileA\x00")
+
+    # .ro: Delay Import directory (RVA 0x2280) — 1 delayed named import (attributes=1 -> RVAs)
+    delay_dir_rva = ro_rva + 0x280
+    delay_dll_rva = ro_rva + 0x2C0
+    delay_int_rva = ro_rva + 0x2D0
+    delay_iat_rva = ro_rva + 0x2E0
+    delay_hint_rva = ro_rva + 0x2F0
+    put_bytes(
+        delay_dir_rva,
+        struct.pack(
+            "<IIIIIIII",
+            1,  # grAttrs = dlattrRva
+            delay_dll_rva,
+            0,  # phmod
+            delay_iat_rva,
+            delay_int_rva,
+            0,
+            0,
+            0,
+        )
+        + b"\x00" * 32,
+    )
+    put_bytes(delay_dll_rva, b"DELAYED.dll\x00")
+    put_bytes(delay_int_rva, struct.pack("<II", delay_hint_rva, 0))
+    put_bytes(delay_iat_rva, struct.pack("<II", delay_hint_rva, 0))
+    put_bytes(delay_hint_rva, struct.pack("<H", 0) + b"DelayedCall\x00")
+
+    # .reloc: Base relocation blocks (HIGHLOW type=3 + ABSOLUTE type=0 padding)
+    code_reloc_entries = [
+        (3 << 12) | (out_of_sec_slot_rva - code_rva),
+        0,  # IMAGE_REL_BASED_ABSOLUTE padding
+    ]
+    ro_reloc_rvas = [
+        chd_rva + 12,
+        col_valid_rva + 12,
+        col_valid_rva + 16,
+        vtable_hdr_rva,
+        vtable_hdr_rva + 4,
+        col_broken_rva + 12,
+        col_broken_rva + 16,
+        chd_broken_rva + 12,
+    ]
+    ro_reloc_entries = [(3 << 12) | (r - ro_rva) for r in ro_reloc_rvas]
+
+    def build_reloc_block(page_rva: int, entries: list[int]) -> bytes:
+        if len(entries) % 2 == 1:
+            entries = [*entries, 0]
+        block_size = 8 + len(entries) * 2
+        return struct.pack("<II", page_rva, block_size) + struct.pack(f"<{len(entries)}H", *entries)
+
+    reloc_bytes = build_reloc_block(code_rva, code_reloc_entries) + build_reloc_block(
+        ro_rva, ro_reloc_entries
+    )
+    put_bytes(rel_rva, reloc_bytes)
+
+    # DOS header + PE signature + COFF header + PE32 Optional header + 4 section headers
+    pe_off = 0x80
+    img[0:2] = b"MZ"
+    struct.pack_into("<I", img, 0x3C, pe_off)
+    img[pe_off : pe_off + 4] = b"PE\x00\x00"
+
+    coff_off = pe_off + 4
+    opt_size = 224  # standard PE32 optional header with 16 data directories
+    struct.pack_into(
+        "<HHIIIHH",
+        img,
+        coff_off,
+        0x014C,  # IMAGE_FILE_MACHINE_I386
+        4,  # NumberOfSections
+        1700000000,  # TimeDateStamp
+        0,
+        0,
+        opt_size,
+        0x2102,  # EXECUTABLE_IMAGE | 32BIT_MACHINE | DLL
+    )
+
+    opt_off = coff_off + 20
+    size_of_image = 0x6000
+    struct.pack_into(
+        "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+        img,
+        opt_off,
+        0x010B,  # PE32 magic
+        14,
+        21,
+        code_raw_sz,
+        ro_raw_sz + rw_raw_sz,
+        0,
+        entry_rva,
+        code_rva,
+        ro_rva,
+        image_base,
+        sec_align,
+        file_align,
+        6,
+        0,
+        0,
+        0,
+        6,
+        0,
+        0,
+        size_of_image,
+        0x200,  # SizeOfHeaders
+        0,
+        3,  # Subsystem = CUI
+        0x0140,  # DYNAMIC_BASE | NX_COMPAT
+        0x100000,
+        0x1000,
+        0x100000,
+        0x1000,
+        0,
+        16,  # NumberOfRvaAndSizes
+    )
+
+    dd_off = opt_off + 96
+    data_dirs: dict[int, tuple[int, int]] = {
+        0: (exp_dir_rva, exp_dir_size),  # EXPORT
+        1: (imp_dir_rva, 40),  # IMPORT
+        5: (rel_rva, len(reloc_bytes)),  # BASERELOC
+        9: (tls_dir_rva, 24),  # TLS
+        13: (delay_dir_rva, 64),  # DELAY_IMPORT
+    }
+    for idx, (dd_rva, dd_sz) in data_dirs.items():
+        struct.pack_into("<II", img, dd_off + idx * 8, dd_rva, dd_sz)
+
+    sec_off = opt_off + opt_size
+    sec_defs = [
+        (b".code", code_vsize, code_rva, code_raw_sz, code_raw_off, 0x60000020),
+        (b".ro", ro_vsize, ro_rva, ro_raw_sz, ro_raw_off, 0x40000040),
+        (b".rw", rw_vsize, rw_rva, rw_raw_sz, rw_raw_off, 0xC0000040),
+        (b".reloc", rel_vsize, rel_rva, rel_raw_sz, rel_raw_off, 0x42000040),
+    ]
+    for i, (sname, vsz, vrva, rsz, roff, chars) in enumerate(sec_defs):
+        struct.pack_into(
+            "<8sIIIIIIHHI",
+            img,
+            sec_off + i * 40,
+            sname.ljust(8, b"\x00"),
+            vsz,
+            vrva,
+            rsz,
+            roff,
+            0,
+            0,
+            0,
+            0,
+            chars,
+        )
+
+    path.write_bytes(img)
+    return {
+        "image_base": image_base,
+        "entry_va": image_base + entry_rva,
+        "exec_export_va": image_base + exec_export_rva,
+        "data_export_va": image_base + data_export_rva,
+        "tls_cb_va": image_base + tls_cb_rva,
+        "vtable_slot0_va": image_base + vtable_slot0_rva,
+        "col_valid_va": image_base + col_valid_rva,
+        "td_va": image_base + td_rva,
+        "chd_va": image_base + chd_rva,
+        "bca_va": image_base + bca_rva,
+        "out_of_sec_slot_va": image_base + out_of_sec_slot_rva,
+        "out_of_sec_target_va": out_of_sec_target_va,
+        "iat_named_va": image_base + imp_iat_rva,
+        "iat_ordinal_va": image_base + imp_iat_rva + 4,
+    }
+
+
+def test_pe32_helper_and_check_integration_on_synthetic_pe32(tmp_path: Path) -> None:
+    pe32_mod = _load_tool_module("_pe32")
+    check_binaries = _load_tool_module("check_binaries")
+    check_analyze = _load_tool_module("check_analyze")
+
+    dll_path = tmp_path / "synth.dll"
+    addrs = _build_synthetic_pe32(dll_path)
+
+    info = pe32_mod.inspect_pe32_file(dll_path)
+    assert info.image_base == addrs["image_base"]
+    assert info.entry_point_va == addrs["entry_va"]
+
+    # Permission-driven sections + initialized vs BSS split
+    by_name = {sec.name: sec for sec in info.sections}
+    assert set(by_name) == {".code", ".ro", ".rw", ".reloc"}
+    assert by_name[".code"].is_exec is True
+    assert by_name[".code"].initialized_size == 0x100
+    assert by_name[".code"].bss_size == 0
+    assert by_name[".rw"].is_exec is False
+    assert by_name[".rw"].is_write is True
+    assert by_name[".rw"].initialized_size == 0x200
+    assert by_name[".rw"].bss_size == 0x1300
+
+    # Executable roots vs non-executable exports (forwarded export excluded from both)
+    assert info.exec_root_vas == frozenset(
+        {addrs["entry_va"], addrs["exec_export_va"], addrs["tls_cb_va"]}
+    )
+    assert info.non_exec_export_vas == frozenset({addrs["data_export_va"]})
+    assert info.tls_callback_vas == (addrs["tls_cb_va"],)
+
+    # Relocations preserve out-of-section targets and classify permissions
+    assert len(info.relocs) == 9
+    outside = [r for r in info.relocs if not r.target_in_sections]
+    assert len(outside) == 1
+    assert outside[0].slot_va == addrs["out_of_sec_slot_va"]
+    assert outside[0].target_va == addrs["out_of_sec_target_va"]
+    assert outside[0].target_section == "<outside>"
+
+    # 3-hop verified RTTI keeps valid COL + slot 0 and rejects broken CHD chain
+    assert len(info.rtti_cols) == 1
+    col = info.rtti_cols[0]
+    assert col.col_va == addrs["col_valid_va"]
+    assert col.td_va == addrs["td_va"]
+    assert col.chd_va == addrs["chd_va"]
+    assert col.bca_va == addrs["bca_va"]
+    assert col.type_name == ".?AVValidClass@@"
+    assert col.num_base_classes == 1
+    assert col.vtable_slot0_va == addrs["vtable_slot0_va"]
+
+    # Standard IAT imports (named + ordinal) and delay imports
+    assert len(info.imports) == 2
+    assert info.imports[0].iat_slot_va == addrs["iat_named_va"]
+    assert info.imports[0].dll_name == "KERNEL32.dll"
+    assert info.imports[0].import_name == "CreateFileA"
+    assert info.imports[0].ordinal is None
+    assert info.imports[1].iat_slot_va == addrs["iat_ordinal_va"]
+    assert info.imports[1].import_name is None
+    assert info.imports[1].ordinal == 42
+    assert info.delay_import_count == 1
+
+    # Additive census summary & check_binaries.inspect_pe32 integration
+    census = pe32_mod.pe32_census_summary(info)
+    assert census["exec_roots"] == 3
+    assert census["non_exec_exports"] == 1
+    assert census["out_of_section_relocs"] == 1
+    assert census["rtti_valid_cols"] == 1
+    assert census["rtti_slot0_count"] == 1
+    assert census["iat_import_count"] == 2
+    assert census["delay_import_count"] == 1
+
+    report = check_binaries.inspect_pe32(dll_path)
+    assert report["reloc_highlow_total"] == 9
+    assert report["reloc_data_rdata_to_text_unique_vas"] == 1
+    assert report["rtti_complete_object_locators"] == 1
+    assert report["rtti_backed_vtable_headers"] == 1
+    assert report["pe32_census"] == census
+
+    # check_analyze delegates PE32 section and reloc parsing to _pe32
+    sec_infos = check_analyze._extract_binary_sections(
+        BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32], dll_path
+    )
+    assert [s.name for s in sec_infos] == [".code", ".ro", ".rw", ".reloc"]
+    assert check_analyze._parse_pe32_reloc_code_targets(dll_path) == {addrs["vtable_slot0_va"]}

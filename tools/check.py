@@ -109,7 +109,7 @@ def main(argv: list[str]) -> int:
 
     print(
         f"Usage: {argv[0]} [all|py|rust|docs|binaries [--report] [binary...]|"
-        "analyze [--report] [binary...]|extract [binary_or_db...]]",
+        "analyze [--report] [binary...]|extract [--report] [binary_or_db...]]",
         file=sys.stderr,
     )
     return 2

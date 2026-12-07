@@ -14,7 +14,14 @@ from unittest.mock import MagicMock
 import pytest
 from typer.testing import CliRunner
 
-from twdll._ghidra import ghidra_temp_dir, make_task_monitor, start_ghidra
+from twdll._ghidra import (
+    AnalyzerProfile,
+    apply_analyzer_profile,
+    ghidra_temp_dir,
+    make_task_monitor,
+    replace_ghidra_project,
+    start_ghidra,
+)
 from twdll.analyze import analyze
 from twdll.cli import app
 from twdll.domain import (
@@ -102,6 +109,8 @@ def _install_fake_pyghidra(
         program = MagicMock()
         program.startTransaction.return_value = 7
         options = MagicMock()
+        options.getOptionNames.return_value = ["DWARF"]
+        options.contains.return_value = True
         program.getOptions.return_value = options
         programs.append(program)
         yield program
@@ -357,3 +366,172 @@ def test_start_ghidra_is_idempotent_when_pyghidra_already_started(
     start_ghidra(ctx)
     start_ghidra(ctx)
     assert start_mock.call_count == 1
+
+
+def test_analyze_force_rebuilds_and_cli_error_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    _stage_binary(ctx, BinaryName.ATTILA_LINUX_64)
+    _, calls, _, _ = _install_fake_pyghidra(monkeypatch, analyzed_state=True)
+
+    first = analyze(ctx)
+    assert first.targets[0].skipped is False
+    assert len(calls) == 1
+
+    forced = analyze(ctx, force=True)
+    assert forced.targets[0].skipped is False
+    assert len(calls) == 2
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    cli_force = runner.invoke(
+        app,
+        [
+            "--ghidra-dir",
+            str(ctx.config.toolchain.ghidra_dir),
+            "--java-home",
+            str(ctx.config.toolchain.java_home),
+            "analyze",
+            "--force",
+            "--json",
+        ],
+    )
+    assert cli_force.exit_code == 0, cli_force.output
+    assert json.loads(cli_force.stdout)["targets"][0]["skipped"] is False
+    assert len(calls) == 3
+
+    missing_res = runner.invoke(
+        app,
+        [
+            "--ghidra-dir",
+            str(ctx.config.toolchain.ghidra_dir),
+            "--java-home",
+            str(ctx.config.toolchain.java_home),
+            "analyze",
+            BinaryName.ROME2_WINDOWS_32.value,
+        ],
+    )
+    assert missing_res.exit_code == 1
+    assert "Error:" in missing_res.output
+
+
+def test_analyze_failure_preserves_prior_working_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    _stage_binary(ctx, BinaryName.ATTILA_LINUX_64)
+    _install_fake_pyghidra(monkeypatch, analyzed_state=True)
+
+    analyze(ctx)
+    gpr = ctx.paths.ghidra_gpr_path(BinaryName.ATTILA_LINUX_64)
+    rep = ctx.paths.ghidra_rep_dir(BinaryName.ATTILA_LINUX_64)
+    meta = ctx.paths.analyze_meta_path(BinaryName.ATTILA_LINUX_64)
+    gpr.write_text("prior-good-gpr", encoding="utf-8")
+    (rep / "marker.txt").write_text("prior-good-rep", encoding="utf-8")
+    prior_meta = meta.read_text(encoding="utf-8")
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("simulated analysis crash")
+
+    monkeypatch.setattr("twdll.analyze.analyze_and_save_project", _boom)
+    with pytest.raises(RuntimeError, match="simulated analysis crash"):
+        analyze(ctx, force=True)
+
+    assert gpr.read_text(encoding="utf-8") == "prior-good-gpr"
+    assert (rep / "marker.txt").read_text(encoding="utf-8") == "prior-good-rep"
+    assert meta.read_text(encoding="utf-8") == prior_meta
+
+
+def test_replace_ghidra_project_partial_stale_and_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_dir = tmp_path / "src"
+    dst_dir = tmp_path / "dst"
+    src_dir.mkdir()
+    dst_dir.mkdir()
+
+    src_gpr = src_dir / "game.gpr"
+    src_rep = src_dir / "game.rep"
+    src_gpr.write_text("new-gpr", encoding="utf-8")
+    src_rep.mkdir()
+    (src_rep / "data.bin").write_text("new-rep", encoding="utf-8")
+
+    dst_gpr = dst_dir / "game.gpr"
+    dst_rep = dst_dir / "game.rep"
+    # Partial prior project (only .gpr) plus stale .new/.old leftovers.
+    dst_gpr.write_text("partial-old", encoding="utf-8")
+    dst_gpr.with_name("game.gpr.new").write_text("stale-new", encoding="utf-8")
+    dst_rep.with_name("game.rep.old").mkdir()
+
+    replace_ghidra_project(src_gpr, src_rep, dst_gpr, dst_rep)
+    assert dst_gpr.read_text(encoding="utf-8") == "new-gpr"
+    assert (dst_rep / "data.bin").read_text(encoding="utf-8") == "new-rep"
+    assert not dst_gpr.with_name("game.gpr.new").exists()
+    assert not dst_rep.with_name("game.rep.old").exists()
+
+    # Rollback when mid-swap rename of new_rep -> dst_rep fails.
+    src_gpr.write_text("broken-v2-gpr", encoding="utf-8")
+    (src_rep / "data.bin").write_text("broken-v2-rep", encoding="utf-8")
+    orig_rename = Path.rename
+
+    def _failing_rename(self: Path, target: Path) -> Path:
+        if self.name == "game.rep.new" and target == dst_rep:
+            raise OSError("simulated swap failure")
+        return orig_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", _failing_rename)
+    with pytest.raises(OSError, match="simulated swap failure"):
+        replace_ghidra_project(src_gpr, src_rep, dst_gpr, dst_rep)
+
+    assert dst_gpr.read_text(encoding="utf-8") == "new-gpr"
+    assert (dst_rep / "data.bin").read_text(encoding="utf-8") == "new-rep"
+    assert not dst_gpr.with_name("game.gpr.new").exists()
+    assert not dst_rep.with_name("game.rep.new").exists()
+
+
+def test_apply_analyzer_profile_validates_options_and_rolls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    program = MagicMock()
+    program.startTransaction.return_value = 11
+    options = MagicMock()
+    options.getOptionNames.return_value = ["DWARF"]
+    options.contains.side_effect = lambda name: name == "DWARF"
+    program.getOptions.return_value = options
+
+    bad_profile = AnalyzerProfile(
+        description="Test strict options",
+        analyzer_options=(("DWARF", False), ("NoSuchAnalyzer", False)),
+    )
+    with pytest.raises(ValueError, match="NoSuchAnalyzer"):
+        apply_analyzer_profile(program, bad_profile)
+
+    options.setBoolean.assert_not_called()
+    program.endTransaction.assert_called_once_with(11, False)
+
+    # Empty initial option list triggers AutoAnalysisManager initialization before validation.
+    init_calls: list[object] = []
+
+    class _FakeAutoAnalysisManager:
+        @staticmethod
+        def getAnalysisManager(prog: object) -> None:
+            init_calls.append(prog)
+            options.getOptionNames.return_value = ["DWARF"]
+
+    options.getOptionNames.return_value = []
+    monkeypatch.setattr(
+        "twdll._ghidra.runtime.jclass",
+        lambda _name: _FakeAutoAnalysisManager,
+    )
+    good_profile = AnalyzerProfile(
+        description="Valid option",
+        analyzer_options=(("DWARF", False),),
+    )
+    apply_analyzer_profile(program, good_profile)
+    assert init_calls == [program]
+    options.setBoolean.assert_called_once_with("DWARF", False)
+    program.endTransaction.assert_any_call(11, True)

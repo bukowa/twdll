@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -51,6 +52,14 @@ _STATIC_NORETURN_NAMES = (
 )
 _ITANIUM_DTOR_RE = re.compile(r"D[012]E(?:_\d+)?v$")
 _ITANIUM_DELETING_DTOR_RE = re.compile(r"D0E(?:_\d+)?v$")
+_REPORT_WARNING_SUBSTRINGS: tuple[str, ...] = (
+    "BADSPACEBASE",
+    "halt_baddata",
+    "Unable to merge symbol",
+    "Could not recover jumptable",
+    "Treating indirect jump as call",
+    "in_stack_",
+)
 
 
 @dataclass(frozen=True)
@@ -1105,32 +1114,260 @@ def check_single_extract_db(
         return all_passed and ran > 0
 
 
-def run_check_extract(repo_root: Path, args: Sequence[str]) -> int:
-    ctx = WorkspaceContext.from_root(repo_root)
-    targets: list[tuple[Path, BinarySpec | None]] = []
-    if not args:
+def _percentile(sorted_values: Sequence[int], ratio: float) -> int | None:
+    if not sorted_values:
+        return None
+    idx = int((len(sorted_values) - 1) * ratio)
+    return int(sorted_values[idx])
+
+
+def _collect_pseudocode_report_sections(
+    conn: sqlite3.Connection,
+) -> tuple[
+    dict[str, int], dict[str, int], list[dict[str, object]], dict[str, int | None]
+]:
+    statuses = {
+        str(status): int(cnt)
+        for status, cnt in conn.execute(
+            "SELECT status, COUNT(*) FROM pseudocode GROUP BY status ORDER BY status ASC"
+        ).fetchall()
+    }
+    sum_exprs = ", ".join(
+        "COALESCE(SUM(CASE WHEN instr(c_code, ?) > 0 THEN 1 ELSE 0 END), 0)"
+        for _ in _REPORT_WARNING_SUBSTRINGS
+    )
+    warn_row = conn.execute(
+        f"SELECT {sum_exprs} FROM pseudocode WHERE c_code IS NOT NULL",
+        _REPORT_WARNING_SUBSTRINGS,
+    ).fetchone()
+    warning_counts = {
+        token: int(warn_row[idx]) if warn_row is not None else 0
+        for idx, token in enumerate(_REPORT_WARNING_SUBSTRINGS)
+    }
+
+    error_buckets: Counter[str] = Counter()
+    for raw_msg, cnt in conn.execute(
+        "SELECT error_message, COUNT(*) FROM pseudocode "
+        "WHERE error_message IS NOT NULL GROUP BY error_message"
+    ).fetchall():
+        first_line = (
+            str(raw_msg).strip().splitlines()[0].strip() if str(raw_msg).strip() else ""
+        )
+        bucket = first_line or "<empty>"
+        error_buckets[bucket] += int(cnt)
+    top_errors: list[dict[str, object]] = [
+        {"message": msg, "count": cnt}
+        for msg, cnt in sorted(error_buckets.items(), key=lambda kv: (-kv[1], kv[0]))[
+            :10
+        ]
+    ]
+
+    ms_values = [
+        int(row[0])
+        for row in conn.execute(
+            "SELECT decompile_ms FROM pseudocode WHERE status != 'skipped' ORDER BY decompile_ms ASC"
+        ).fetchall()
+    ]
+    ms_stats: dict[str, int | None] = {
+        "count": len(ms_values),
+        "p50": _percentile(ms_values, 0.50),
+        "p95": _percentile(ms_values, 0.95),
+        "max": ms_values[-1] if ms_values else None,
+    }
+    return statuses, warning_counts, top_errors, ms_stats
+
+
+def collect_extract_report(
+    ctx: WorkspaceContext,
+    db_path: Path,
+    spec: BinarySpec | None = None,
+) -> dict[str, object]:
+    """Collect a read-only summary report from an extracted or staging SQLite database."""
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        resolved_spec = spec
+        if resolved_spec is None:
+            try:
+                resolved_spec = _infer_spec_for_db(ctx, db_path, conn)
+            except ValueError:
+                resolved_spec = None
+        tables = sorted(
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        )
+        meta: dict[str, str] = (
+            {
+                str(k): str(v)
+                for k, v in conn.execute(
+                    "SELECT key, value FROM meta ORDER BY key ASC"
+                ).fetchall()
+            }
+            if "meta" in tables
+            else {}
+        )
+        row_counts: dict[str, int] = {
+            tbl: int(conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0])
+            for tbl in tables
+        }
+        if "pseudocode" in tables:
+            statuses, warning_counts, top_errors, ms_stats = (
+                _collect_pseudocode_report_sections(conn)
+            )
+        else:
+            statuses = {}
+            warning_counts = dict.fromkeys(_REPORT_WARNING_SUBSTRINGS, 0)
+            top_errors = []
+            ms_stats = {"count": 0, "p50": None, "p95": None, "max": None}
+
+    return {
+        "binary": resolved_spec.name.value if resolved_spec is not None else None,
+        "db_path": str(db_path),
+        "file_size_bytes": db_path.stat().st_size,
+        "meta": meta,
+        "row_counts": row_counts,
+        "pseudocode_statuses": statuses,
+        "warning_function_counts": warning_counts,
+        "top_error_buckets": top_errors,
+        "decompile_ms_stats": ms_stats,
+    }
+
+
+def _write_report_json(report_path: Path, payload: dict[str, object]) -> None:
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = report_path.with_suffix(".report.json.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(report_path)
+
+
+def _print_extract_report_summary(
+    report: dict[str, object], report_path: Path | None
+) -> None:
+    size_bytes = report["file_size_bytes"]
+    row_counts = report["row_counts"]
+    statuses = report["pseudocode_statuses"]
+    warnings = report["warning_function_counts"]
+    top_errors = report["top_error_buckets"]
+    ms_stats = report["decompile_ms_stats"]
+    assert isinstance(size_bytes, int)
+    assert isinstance(row_counts, dict)
+    assert isinstance(statuses, dict)
+    assert isinstance(warnings, dict)
+    assert isinstance(top_errors, list)
+    assert isinstance(ms_stats, dict)
+
+    size_mib = size_bytes / (1024 * 1024)
+    print(f"  size:       {size_mib:.2f} MiB ({size_bytes} B)")
+    core_order = ("sections", "functions", "pseudocode", "symbols", "strings", "xrefs")
+    core_summary = ", ".join(
+        f"{tbl}={row_counts[tbl]}" for tbl in core_order if tbl in row_counts
+    )
+    if core_summary:
+        print(f"  rows:       {core_summary}")
+    extra_tables = [
+        f"{tbl}={cnt}"
+        for tbl, cnt in row_counts.items()
+        if tbl not in (*core_order, "meta")
+    ]
+    if extra_tables:
+        print(f"  extra_rows: {', '.join(extra_tables)}")
+    if statuses:
+        status_summary = ", ".join(f"{k}={v}" for k, v in statuses.items())
+        print(f"  pseudocode: {status_summary}")
+    warn_summary = ", ".join(f"{k}={v}" for k, v in warnings.items())
+    print(f"  warnings:   {warn_summary}")
+    print(
+        f"  decompile_ms: count={ms_stats['count']}, p50={ms_stats['p50']}, "
+        f"p95={ms_stats['p95']}, max={ms_stats['max']}"
+    )
+    if top_errors:
+        print("  top_errors:")
+        for item in top_errors:
+            assert isinstance(item, dict)
+            print(f"    - ({item['count']}) {item['message']}")
+    if report_path is not None:
+        print(f"  saved:      {report_path}")
+
+
+def _parse_args(
+    ctx: WorkspaceContext, args: Sequence[str]
+) -> tuple[bool, list[tuple[Path, BinarySpec | None, bool]]]:
+    report_mode = False
+    raw_targets: list[str] = []
+    for raw in args:
+        if raw == "--report":
+            report_mode = True
+        elif raw.startswith("-"):
+            raise ValueError(f"Unknown option: {raw}")
+        else:
+            raw_targets.append(raw)
+
+    targets: list[tuple[Path, BinarySpec | None, bool]] = []
+    if not raw_targets:
         for bname in active_binaries(ctx.config):
             cand = ctx.paths.extract_db_path(bname)
             if cand.is_file():
-                targets.append((cand, BINARY_SPECS[bname]))
-        if not targets:
-            print(f"No extracted SQLite databases found in {ctx.paths.extract_dir}")
-            return 1
+                targets.append((cand, BINARY_SPECS[bname], True))
     else:
-        for raw in args:
+        for raw in raw_targets:
             if raw in BinaryName._value2member_map_:
                 bname = BinaryName(raw)
                 targets.append(
-                    (
-                        ctx.paths.extract_db_path(bname),
-                        BINARY_SPECS[bname],
-                    )
+                    (ctx.paths.extract_db_path(bname), BINARY_SPECS[bname], True)
                 )
             else:
-                targets.append((Path(raw), None))
+                targets.append((Path(raw), None, False))
+    return report_mode, targets
+
+
+def _run_report(
+    ctx: WorkspaceContext, targets: Sequence[tuple[Path, BinarySpec | None, bool]]
+) -> int:
+    ok = True
+    started = time.monotonic()
+    for db_path, spec, is_named in targets:
+        if not db_path.is_file():
+            print(f"[ERROR] Extract DB not found: {db_path}", file=sys.stderr)
+            ok = False
+            continue
+        t0 = time.monotonic()
+        label = spec.name.value if spec is not None else db_path.name
+        print(f"==> Reporting extract DB: {db_path} ({label})")
+        report = collect_extract_report(ctx, db_path, spec)
+        report_path = (
+            ctx.paths.extract_report_path(spec.name)
+            if is_named and spec is not None
+            else None
+        )
+        if report_path is not None:
+            _write_report_json(report_path, report)
+        _print_extract_report_summary(report, report_path)
+        print(f"  done in {time.monotonic() - t0:.2f}s")
+    print(f"Report completed in {time.monotonic() - started:.2f}s")
+    return 0 if ok else 1
+
+
+def run_check_extract(repo_root: Path, args: Sequence[str]) -> int:
+    ctx = WorkspaceContext.from_root(repo_root)
+    try:
+        report_mode, targets = _parse_args(ctx, args)
+    except ValueError as exc:
+        print(
+            f"Usage: check extract [--report] [binary_or_db...]\nError: {exc}",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not targets:
+        print(f"No extracted SQLite databases found in {ctx.paths.extract_dir}")
+        return 1
+
+    if report_mode:
+        return _run_report(ctx, targets)
 
     ok = True
-    for db_path, spec in targets:
+    for db_path, spec, _is_named in targets:
         if not check_single_extract_db(ctx, db_path, spec):
             ok = False
     return 0 if ok else 1

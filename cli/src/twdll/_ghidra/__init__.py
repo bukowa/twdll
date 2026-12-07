@@ -21,6 +21,7 @@ from twdll._ghidra.runtime import (
     open_ghidra_program_copy,
     open_ghidra_program_readonly,
     remove_ghidra_project,
+    replace_ghidra_project,
     require_ghidra_toolchain,
     start_ghidra,
 )
@@ -45,6 +46,7 @@ __all__ = [
     "open_ghidra_program_copy",
     "open_ghidra_program_readonly",
     "remove_ghidra_project",
+    "replace_ghidra_project",
     "require_ghidra_toolchain",
     "start_ghidra",
 ]

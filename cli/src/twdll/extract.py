@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import shutil
+import math
 import subprocess
 import tempfile
 import time
@@ -20,7 +20,6 @@ from twdll._ghidra import (
     collect_program_function_addresses,
     launch_ghidra_gui,
     open_ghidra_program_copy,
-    remove_ghidra_project,
     require_ghidra_toolchain,
     start_ghidra,
 )
@@ -43,6 +42,7 @@ from twdll.domain import (
     compute_file_sha256,
     is_analyze_meta_valid,
     noop_progress,
+    read_analyze_timestamp,
     resolve_dwarf_exporter,
 )
 
@@ -87,10 +87,12 @@ def _is_analyze_ready(ctx: WorkspaceContext, binary: BinaryName, expected_sha256
 
 
 def _is_enriched_ghidra_ready(ctx: WorkspaceContext, binary: BinaryName) -> bool:
-    return (
-        ctx.paths.extract_ghidra_gpr_path(binary).is_file()
-        and ctx.paths.extract_ghidra_rep_dir(binary).is_dir()
-    )
+    gpr_path = ctx.paths.extract_ghidra_gpr_path(binary)
+    rep_dir = ctx.paths.extract_ghidra_rep_dir(binary)
+    if not (gpr_path.is_file() and rep_dir.is_dir()):
+        return False
+    analyzed_at = read_analyze_timestamp(ctx.paths.analyze_meta_path(binary))
+    return analyzed_at is None or gpr_path.stat().st_mtime >= math.floor(analyzed_at.timestamp())
 
 
 def _resolve_targets(
@@ -133,6 +135,13 @@ def _pseudocode_counts(extract_stats: Sequence[PassStats]) -> tuple[int, int, in
                 counts.get("skipped", 0),
             )
     return 0, 0, 0, 0, 0
+
+
+def _core_functions_count(extract_stats: Sequence[PassStats]) -> int | None:
+    for stats in extract_stats:
+        if stats.pass_name == ExtractPassName.CORE_TABLES.value:
+            return dict(stats.counts).get("functions", 0)
+    return None
 
 
 def _run_dwarf_exporter(
@@ -191,7 +200,7 @@ def _run_program_passes(
     max_payload_mb: int = 512,
     decompile_timeout: int = 30,
     save_ghidra_project: bool = False,
-) -> tuple[Address, int, str | None, tuple[int, int, int, int, int]]:
+) -> tuple[Address, int, str | None, tuple[int, int, int, int, int], int | None]:
     spec = BINARY_SPECS[binary]
     staged_path = ctx.paths.staged_binary_path(binary)
     gpr_path = ctx.paths.ghidra_gpr_path(binary)
@@ -199,7 +208,7 @@ def _run_program_passes(
     extract_stats: list[PassStats] = []
     save_to = (
         (ctx.paths.extract_ghidra_gpr_path(binary), ctx.paths.extract_ghidra_rep_dir(binary))
-        if save_ghidra_project
+        if save_ghidra_project and ENRICH_PASSES[binary]
         else None
     )
 
@@ -237,7 +246,13 @@ def _run_program_passes(
         if spec.has_dwarf and enrich_stats
         else None
     )
-    return image_base, pointer_size, dwarf_report, _pseudocode_counts(extract_stats)
+    return (
+        image_base,
+        pointer_size,
+        dwarf_report,
+        _pseudocode_counts(extract_stats),
+        _core_functions_count(extract_stats),
+    )
 
 
 def _build_enriched_ghidra_project(
@@ -255,15 +270,16 @@ def _build_enriched_ghidra_project(
     spec = BINARY_SPECS[binary]
 
     if not ENRICH_PASSES[binary]:
-        dst_gpr.parent.mkdir(parents=True, exist_ok=True)
-        remove_ghidra_project(dst_gpr, dst_rep)
-        shutil.copy2(src_gpr, dst_gpr)
-        shutil.copytree(src_rep, dst_rep)
-        return dst_gpr
+        return src_gpr
 
     existing_db = ctx.paths.extract_db_path(binary)
     staged_path = ctx.paths.staged_binary_path(binary)
-    if database.is_extract_db_complete(existing_db, expected_sha256):
+    analyzed_at = read_analyze_timestamp(ctx.paths.analyze_meta_path(binary))
+    if database.is_extract_db_complete(
+        existing_db,
+        expected_sha256,
+        min_extracted_at=analyzed_at,
+    ):
         with open_ghidra_program_copy(
             src_gpr,
             src_rep,
@@ -312,7 +328,7 @@ def _extract_single_binary(
     if spec.has_dwarf:
         _run_dwarf_exporter(ctx, binary, staging_path, prefix, on_progress)
 
-    image_base, pointer_size, dwarf_report_json, counts = _run_program_passes(
+    image_base, pointer_size, dwarf_report_json, counts, core_functions_cnt = _run_program_passes(
         ctx,
         binary,
         staging_path,
@@ -323,6 +339,12 @@ def _extract_single_binary(
         save_ghidra_project=save_ghidra_project,
     )
     funcs_total, ok_cnt, timeout_cnt, err_cnt, skip_cnt = counts
+    if core_functions_cnt is not None and funcs_total != core_functions_cnt:
+        msg = (
+            f"Extraction incomplete for {binary.value}: decompiled {funcs_total} of "
+            f"{core_functions_cnt} core functions; staging DB was not promoted."
+        )
+        raise RuntimeError(msg)
     if funcs_total > 0 and ok_cnt == 0:
         msg = (
             f"Extraction failed for {binary.value}: 0/{funcs_total} functions decompiled "
@@ -357,7 +379,9 @@ def _extract_single_binary(
         pseudocode_error=err_cnt,
         pseudocode_skipped=skip_cnt,
         ghidra_project_path=(
-            ctx.paths.extract_ghidra_gpr_path(binary) if save_ghidra_project else None
+            ctx.paths.extract_ghidra_gpr_path(binary)
+            if save_ghidra_project and ENRICH_PASSES[binary]
+            else None
         ),
     )
 
@@ -407,16 +431,26 @@ def extract(
     should_save_ghidra = (
         ctx.config.save_ghidra_projects if save_ghidra_project is None else save_ghidra_project
     )
+    analyzed_times = {
+        binary: read_analyze_timestamp(ctx.paths.analyze_meta_path(binary)) for binary in targets
+    }
     skippable = {
         binary: (
             not force
-            and database.is_extract_db_complete(ctx.paths.extract_db_path(binary), hashes[binary])
+            and database.is_extract_db_complete(
+                ctx.paths.extract_db_path(binary),
+                hashes[binary],
+                min_extracted_at=analyzed_times[binary],
+            )
         )
         for binary in targets
     }
     needs_ghidra_only = {
         binary: (
-            skippable[binary] and should_save_ghidra and not _is_enriched_ghidra_ready(ctx, binary)
+            skippable[binary]
+            and should_save_ghidra
+            and bool(ENRICH_PASSES[binary])
+            and not _is_enriched_ghidra_ready(ctx, binary)
         )
         for binary in targets
     }
@@ -464,7 +498,7 @@ def extract(
             )
             existing_proj = (
                 ctx.paths.extract_ghidra_gpr_path(binary)
-                if _is_enriched_ghidra_ready(ctx, binary)
+                if ENRICH_PASSES[binary] and _is_enriched_ghidra_ready(ctx, binary)
                 else None
             )
             results.append(_skipped_result(ctx, binary, ghidra_project_path=existing_proj))
@@ -491,9 +525,31 @@ def open_ghidra(
     redirect_java_stdout: bool = False,
     on_progress: ProgressCallback = noop_progress,
 ) -> OpenGhidraResult:
-    """Open `.twdll/extract/<binary>.gpr` in Ghidra GUI, building it from analyze if needed."""
+    """Open a binary's Ghidra project in GUI (`.twdll/analyze/` when no enrich passes exist)."""
     require_ghidra_toolchain(ctx)
     started = time.monotonic()
+
+    if not ENRICH_PASSES[binary]:
+        staged = ctx.paths.staged_binary_path(binary)
+        if not staged.is_file():
+            raise FileNotFoundError(f"Staged binary not found for {binary.value}: {staged}")
+        expected_sha256 = _require_sha256(staged)
+        if not _is_analyze_ready(ctx, binary, expected_sha256):
+            raise FileNotFoundError(
+                f"Analyzed Ghidra project not found or stale for {binary.value}; "
+                f"run 'twdll analyze {binary.value}' first."
+            )
+        gpr_path = ctx.paths.ghidra_gpr_path(binary)
+        _emit(on_progress, f"{binary.value}: launching Ghidra GUI...")
+        launch_ghidra_gui(ctx, gpr_path)
+        duration = round(time.monotonic() - started, 2)
+        return OpenGhidraResult(
+            binary=binary,
+            project_path=gpr_path,
+            built=False,
+            duration_seconds=duration,
+        )
+
     gpr_path = ctx.paths.extract_ghidra_gpr_path(binary)
     built = False
 
@@ -507,9 +563,8 @@ def open_ghidra(
                 f"Analyzed Ghidra project not found or stale for {binary.value}; "
                 f"run 'twdll analyze {binary.value}' first."
             )
-        if ENRICH_PASSES[binary]:
-            ghidra_dir = start_ghidra(ctx, redirect_stdout=redirect_java_stdout)
-            _emit(on_progress, f"Starting Ghidra ({ghidra_dir})...")
+        ghidra_dir = start_ghidra(ctx, redirect_stdout=redirect_java_stdout)
+        _emit(on_progress, f"Starting Ghidra ({ghidra_dir})...")
         _emit(on_progress, f"{binary.value}: building enriched Ghidra project...")
         gpr_path = _build_enriched_ghidra_project(
             ctx, binary, expected_sha256, binary.value, on_progress

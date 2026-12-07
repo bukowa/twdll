@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pefile
+from _pe32 import IMAGE_SCN_MEM_EXECUTE, inspect_pe32_pe, pe32_census_summary
 from elftools.common.exceptions import ELFError
 from elftools.elf.constants import SH_FLAGS
 from elftools.elf.dynamic import DynamicSection
@@ -28,9 +29,6 @@ from twdll.domain import (
     compute_file_sha256,
 )
 
-_IMAGE_SCN_MEM_EXECUTE = 0x20000000
-_IMAGE_SCN_MEM_READ = 0x40000000
-_IMAGE_SCN_MEM_WRITE = 0x80000000
 _IMAGE_DEBUG_TYPE_CODEVIEW = 2
 _WIN32_COMMON_DLLS = frozenset(
     {"kernel32.dll", "user32.dll", "gdi32.dll", "advapi32.dll"}
@@ -61,54 +59,6 @@ def _decode_latin1_z(raw: bytes) -> str:
     return raw.split(b"\x00", 1)[0].decode("latin-1", errors="replace")
 
 
-def _extract_pe32_sections(
-    pe: Any, image_base: int
-) -> tuple[list[dict[str, object]], list[tuple[int, int, int, int, str, int]]]:
-    sections: list[dict[str, object]] = []
-    sec_ranges: list[tuple[int, int, int, int, str, int]] = []
-    for sec in pe.sections:
-        name = _decode_latin1_z(bytes(sec.Name))
-        vrva = int(sec.VirtualAddress)
-        vsize = int(sec.Misc_VirtualSize)
-        raw_size = int(sec.SizeOfRawData)
-        raw_ptr = int(sec.PointerToRawData)
-        chars = int(sec.Characteristics)
-        span = max(vsize, raw_size)
-        sec_ranges.append((vrva, vrva + span, raw_ptr, raw_size, name, chars))
-        sections.append(
-            {
-                "name": name,
-                "rva": hex(vrva),
-                "va": hex(image_base + vrva),
-                "virtual_size": vsize,
-                "raw_size": raw_size,
-                "exec": bool(chars & _IMAGE_SCN_MEM_EXECUTE),
-                "read": bool(chars & _IMAGE_SCN_MEM_READ),
-                "write": bool(chars & _IMAGE_SCN_MEM_WRITE),
-            }
-        )
-    return sections, sec_ranges
-
-
-def _rva_to_off(
-    sec_ranges: Sequence[tuple[int, int, int, int, str, int]], rva: int
-) -> int | None:
-    for start, end, raw_ptr, raw_size, _, _ in sec_ranges:
-        if start <= rva < end:
-            delta = rva - start
-            return raw_ptr + delta if delta < raw_size else None
-    return None
-
-
-def _rva_to_sec(
-    sec_ranges: Sequence[tuple[int, int, int, int, str, int]], rva: int
-) -> str:
-    for start, end, _, _, name, _ in sec_ranges:
-        if start <= rva < end:
-            return name
-    return "<outside>"
-
-
 def _extract_pe32_debug(pe: Any, raw: memoryview) -> list[dict[str, object]]:
     pdb_info: list[dict[str, object]] = []
     for dbg in getattr(pe, "DIRECTORY_ENTRY_DEBUG", []) or []:
@@ -136,29 +86,6 @@ def _extract_pe32_debug(pe: Any, raw: memoryview) -> list[dict[str, object]]:
                 entry["guid_hex"] = bytes(raw[dbg_ptr + 4 : dbg_ptr + 20]).hex()
         pdb_info.append(entry)
     return pdb_info
-
-
-def _extract_pe32_tls_callbacks(
-    pe: Any,
-    raw: memoryview,
-    image_base: int,
-    sec_ranges: Sequence[tuple[int, int, int, int, str, int]],
-) -> int:
-    tls = getattr(pe, "DIRECTORY_ENTRY_TLS", None)
-    if tls is None:
-        return 0
-    cb_va = int(tls.struct.AddressOfCallBacks)
-    if cb_va < image_base:
-        return 0
-    cb_off = _rva_to_off(sec_ranges, cb_va - image_base)
-    callbacks = 0
-    while cb_off is not None and cb_off + 4 <= len(raw):
-        fn_va = int.from_bytes(raw[cb_off : cb_off + 4], "little")
-        if fn_va == 0:
-            break
-        callbacks += 1
-        cb_off += 4
-    return callbacks
 
 
 def _extract_pe32_load_config(pe: Any) -> dict[str, object] | None:
@@ -222,86 +149,6 @@ def _extract_pe32_imports(pe: Any) -> tuple[dict[str, int], dict[str, list[str]]
     return imports_summary, sample_imports
 
 
-def _extract_pe32_relocs(
-    pe: Any,
-    raw: memoryview,
-    image_base: int,
-    sec_ranges: Sequence[tuple[int, int, int, int, str, int]],
-) -> tuple[int, Counter[int], Counter[str], dict[int, int], set[int]]:
-    reloc_abs = pefile.RELOCATION_TYPE["IMAGE_REL_BASED_ABSOLUTE"]
-    reloc_highlow = pefile.RELOCATION_TYPE["IMAGE_REL_BASED_HIGHLOW"]
-    reloc_total = 0
-    reloc_types: Counter[int] = Counter()
-    sec_matrix: Counter[str] = Counter()
-    reloc_map: dict[int, int] = {}
-    data_to_text_unique_targets: set[int] = set()
-
-    for block in getattr(pe, "DIRECTORY_ENTRY_BASERELOC", []) or []:
-        for entry in block.entries:
-            rtype = int(entry.type)
-            if rtype == reloc_abs:
-                continue
-            reloc_types[rtype] += 1
-            if rtype != reloc_highlow:
-                continue
-            reloc_total += 1
-            src_rva = int(entry.rva)
-            src_file_off = _rva_to_off(sec_ranges, src_rva)
-            if src_file_off is None or src_file_off + 4 > len(raw):
-                continue
-            dst_va = int.from_bytes(raw[src_file_off : src_file_off + 4], "little")
-            dst_rva = dst_va - image_base
-            src_s = _rva_to_sec(sec_ranges, src_rva)
-            dst_s = _rva_to_sec(sec_ranges, dst_rva)
-            sec_matrix[f"{src_s} -> {dst_s}"] += 1
-            reloc_map[image_base + src_rva] = dst_va
-            if src_s in (".rdata", ".data") and dst_s == ".text":
-                data_to_text_unique_targets.add(dst_va)
-    return reloc_total, reloc_types, sec_matrix, reloc_map, data_to_text_unique_targets
-
-
-def _extract_pe32_rtti(
-    raw: memoryview,
-    image_base: int,
-    sec_ranges: Sequence[tuple[int, int, int, int, str, int]],
-    reloc_map: dict[int, int],
-) -> tuple[int, int, int]:
-    raw_bytes = bytes(raw)
-    td_vas: set[int] = set()
-    for start, _, raw_ptr, raw_size, sname, _ in sec_ranges:
-        if sname not in (".data", ".rdata") or raw_size <= 0:
-            continue
-        chunk = raw_bytes[raw_ptr : raw_ptr + raw_size]
-        idx = 0
-        while True:
-            pos = chunk.find(b".?A", idx)
-            if pos == -1:
-                break
-            if (
-                pos >= 8
-                and pos + 4 < len(chunk)
-                and chunk[pos + 3] in (ord("V"), ord("U"), ord("W"))
-            ):
-                td_vas.add(image_base + start + (pos - 8))
-            idx = pos + 3
-
-    col_vas: set[int] = set()
-    for start, _, raw_ptr, raw_size, sname, _ in sec_ranges:
-        if sname != ".rdata" or raw_size < 20:
-            continue
-        for off_in_sec in range(0, raw_size - 20, 4):
-            col_va = image_base + start + off_in_sec
-            if reloc_map.get(col_va + 12) in td_vas and (col_va + 16) in reloc_map:
-                sig = int.from_bytes(
-                    raw[raw_ptr + off_in_sec : raw_ptr + off_in_sec + 4], "little"
-                )
-                if sig == 0:
-                    col_vas.add(col_va)
-
-    rtti_backed_vptrs = sum(1 for dst_va in reloc_map.values() if dst_va in col_vas)
-    return len(td_vas), len(col_vas), rtti_backed_vptrs
-
-
 def verify_pe32_header(path: Path) -> tuple[list[str], str]:
     """Validate PE32 header and section table using `pefile` (`fast_load=True`)."""
     failures: list[str] = []
@@ -318,7 +165,7 @@ def verify_pe32_header(path: Path) -> tuple[list[str], str]:
         exec_secs = [
             sec
             for sec in pe.sections
-            if int(sec.Characteristics) & _IMAGE_SCN_MEM_EXECUTE
+            if int(sec.Characteristics) & IMAGE_SCN_MEM_EXECUTE
         ]
         if not exec_secs:
             failures.append("PE32 image has no executable section")
@@ -341,47 +188,44 @@ def verify_pe32_header(path: Path) -> tuple[list[str], str]:
 
 def inspect_pe32(path: Path) -> dict[str, object]:
     """Produce a full deterministic PE32 census report using `pefile`."""
-    pe = pefile.PE(str(path), fast_load=True)
+    pe = pefile.PE(str(path), fast_load=False)
     try:
+        info = inspect_pe32_pe(pe)
         machine = int(pe.FILE_HEADER.Machine)
-        magic = int(pe.OPTIONAL_HEADER.Magic)
-        if machine != pefile.MACHINE_TYPE["IMAGE_FILE_MACHINE_I386"]:
-            raise ValueError(f"Expected PE32 i386 machine 0x14c, got {machine:#x}")
-        if magic != pefile.OPTIONAL_HEADER_MAGIC_PE:
-            raise ValueError(f"Expected PE32 magic 0x10b, got {magic:#x}")
-
-        pe.parse_data_directories(
-            directories=[
-                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_EXPORT"],
-                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"],
-                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_BASERELOC"],
-                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_DEBUG"],
-                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_TLS"],
-                pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG"],
-            ]
+        timestamp = int(pe.FILE_HEADER.TimeDateStamp)
+        build_dt = datetime.fromtimestamp(timestamp, UTC).strftime(
+            "%Y-%m-%d %H:%M:%S UTC"
         )
-
         with memoryview(pe.__data__) as raw:
-            image_base = int(pe.OPTIONAL_HEADER.ImageBase)
-            entry_rva = int(pe.OPTIONAL_HEADER.AddressOfEntryPoint)
-            timestamp = int(pe.FILE_HEADER.TimeDateStamp)
-            build_dt = datetime.fromtimestamp(timestamp, UTC).strftime(
-                "%Y-%m-%d %H:%M:%S UTC"
-            )
-
-            sections, sec_ranges = _extract_pe32_sections(pe, image_base)
             pdb_info = _extract_pe32_debug(pe, raw)
-            tls_callbacks = _extract_pe32_tls_callbacks(pe, raw, image_base, sec_ranges)
-            load_cfg = _extract_pe32_load_config(pe)
-            exports_summary = _extract_pe32_exports(pe)
-            imports_summary, sample_imports = _extract_pe32_imports(pe)
-            reloc_total, reloc_types, sec_matrix, reloc_map, data_to_text = (
-                _extract_pe32_relocs(pe, raw, image_base, sec_ranges)
-            )
-            td_cnt, col_cnt, rtti_vptr_cnt = _extract_pe32_rtti(
-                raw, image_base, sec_ranges, reloc_map
-            )
             size_bytes = len(raw)
+
+        load_cfg = _extract_pe32_load_config(pe)
+        exports_summary = _extract_pe32_exports(pe)
+        imports_summary, sample_imports = _extract_pe32_imports(pe)
+        sections = [
+            {
+                "name": sec.name,
+                "rva": hex(sec.rva),
+                "va": hex(sec.va),
+                "virtual_size": sec.virtual_size,
+                "raw_size": sec.raw_size,
+                "exec": sec.is_exec,
+                "read": sec.is_read,
+                "write": sec.is_write,
+            }
+            for sec in info.sections
+        ]
+        sec_matrix = Counter(
+            f"{reloc.source_section} -> {reloc.target_section}" for reloc in info.relocs
+        )
+        non_exec_to_exec_targets = {
+            reloc.target_va
+            for reloc in info.relocs
+            if not reloc.source_is_exec and reloc.target_is_exec
+        }
+        col_vas = {col.col_va for col in info.rtti_cols}
+        rtti_vptr_cnt = sum(1 for reloc in info.relocs if reloc.target_va in col_vas)
 
         return {
             "file": path.name,
@@ -394,25 +238,26 @@ def inspect_pe32(path: Path) -> dict[str, object]:
                 f"{int(pe.OPTIONAL_HEADER.MajorLinkerVersion)}."
                 f"{int(pe.OPTIONAL_HEADER.MinorLinkerVersion)}"
             ),
-            "image_base": hex(image_base),
-            "entry_point_va": hex(image_base + entry_rva),
+            "image_base": hex(info.image_base),
+            "entry_point_va": hex(info.entry_point_va),
             "characteristics": hex(int(pe.FILE_HEADER.Characteristics)),
             "dll_characteristics": hex(int(pe.OPTIONAL_HEADER.DllCharacteristics)),
             "subsystem": int(pe.OPTIONAL_HEADER.Subsystem),
-            "tls_callbacks": tls_callbacks,
+            "tls_callbacks": len(info.tls_callback_vas),
             "load_config": load_cfg,
             "debug_entries": pdb_info,
             "sections": sections,
             "exports": exports_summary,
             "imports_dll_thunk_counts": imports_summary,
             "imports_non_win32_samples": sample_imports,
-            "reloc_highlow_total": reloc_total,
-            "reloc_types": {str(k): v for k, v in reloc_types.items()},
+            "reloc_highlow_total": len(info.relocs),
+            "reloc_types": {str(k): v for k, v in info.reloc_type_counts},
             "reloc_section_matrix": dict(sec_matrix.most_common()),
-            "reloc_data_rdata_to_text_unique_vas": len(data_to_text),
-            "rtti_type_descriptors": td_cnt,
-            "rtti_complete_object_locators": col_cnt,
+            "reloc_data_rdata_to_text_unique_vas": len(non_exec_to_exec_targets),
+            "rtti_type_descriptors": info.type_descriptor_count,
+            "rtti_complete_object_locators": len(info.rtti_cols),
             "rtti_backed_vtable_headers": rtti_vptr_cnt,
+            "pe32_census": pe32_census_summary(info),
         }
     finally:
         pe.close()

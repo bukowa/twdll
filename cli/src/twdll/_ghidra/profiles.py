@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from twdll._ghidra import runtime
 from twdll.domain import BinaryName
 
 
@@ -51,9 +52,24 @@ def apply_analyzer_profile(program: Any, profile: AnalyzerProfile) -> None:
     if not profile.analyzer_options:
         return
     tx_id = int(program.startTransaction(profile.description))
+    committed = False
     try:
         options = program.getOptions("Analyzers")
+        if hasattr(options, "getOptionNames") and not options.getOptionNames():
+            manager_cls = runtime.jclass("ghidra.app.plugin.core.analysis.AutoAnalysisManager")
+            manager_cls.getAnalysisManager(program)
+            options = program.getOptions("Analyzers")
+        missing = [
+            opt_name
+            for opt_name, _ in profile.analyzer_options
+            if not bool(options.contains(opt_name))
+        ]
+        if missing:
+            joined = ", ".join(missing)
+            msg = f"Unknown Ghidra analyzer option(s) for {profile.description!r}: {joined}"
+            raise ValueError(msg)
         for opt_name, enabled in profile.analyzer_options:
             options.setBoolean(opt_name, enabled)
+        committed = True
     finally:
-        program.endTransaction(tx_id, True)
+        program.endTransaction(tx_id, committed)

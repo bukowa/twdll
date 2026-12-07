@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from twdll._ghidra.enrich_passes.dwarf_layouts import _unwrap_global_element
 from twdll._ghidra.enrich_passes.dwarf_types import map_primitive
+from twdll._ghidra.extract_passes import pseudocode as pseudocode_mod
 from twdll._ghidra.runtime import (
     MAX_DECOMPILE_WORKERS,
     detect_available_ram_bytes,
@@ -17,7 +19,7 @@ from twdll._ghidra.runtime import (
     recommended_worker_count,
     split_cpp_namespace,
 )
-from twdll.domain import DwarfTypeRow, HostOS
+from twdll.domain import Address, DwarfTypeRow, HostOS, ProgressEvent, WorkspaceContext
 
 _GIB = 1024 * 1024 * 1024
 
@@ -163,3 +165,147 @@ def test_unwrap_global_element_follows_wrappers_and_stops_at_pointer() -> None:
     assert ptr_elem is not None
     assert ptr_elem.type_id == 5
     assert not ptr_elem.is_declaration
+
+
+def test_pseudocode_cached_bridge_fallback_warns_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeBlock:
+        def isInitialized(self) -> bool:
+            return True
+
+    class _FakeMemory:
+        def getBlock(self, _addr: object) -> _FakeBlock:
+            return _FakeBlock()
+
+    class _FakeAddrSpace:
+        def getAddress(self, val: int) -> int:
+            return val
+
+    class _FakeAddrFactory:
+        def getDefaultAddressSpace(self) -> _FakeAddrSpace:
+            return _FakeAddrSpace()
+
+    class _FakeFnMgr:
+        def getFunctionAt(self, addr: int) -> int:
+            return addr
+
+    class _FakeProgram:
+        def getAddressFactory(self) -> _FakeAddrFactory:
+            return _FakeAddrFactory()
+
+        def getMemory(self) -> _FakeMemory:
+            return _FakeMemory()
+
+        def getFunctionManager(self) -> _FakeFnMgr:
+            return _FakeFnMgr()
+
+    class _FakeDecompFn:
+        def getC(self) -> str:
+            return "void f(void) {}"
+
+    class _FakeRes:
+        def isTimedOut(self) -> bool:
+            return False
+
+        def decompileCompleted(self) -> bool:
+            return True
+
+        def getDecompiledFunction(self) -> _FakeDecompFn:
+            return _FakeDecompFn()
+
+    class _FakeDecompOpts:
+        def grabFromProgram(self, _prog: object) -> None:
+            return None
+
+        def setMaxPayloadMBytes(self, _mb: int) -> None:
+            return None
+
+    class _FakeMonitor:
+        def __init__(self, _cancellable: bool) -> None:
+            return None
+
+        def cancel(self) -> None:
+            return None
+
+    class _FakeDecompWithBrokenBridge:
+        def setOptions(self, _opts: object) -> None:
+            return None
+
+        def openProgram(self, _prog: object) -> None:
+            return None
+
+        def getClass(self) -> object:
+            raise RuntimeError("reflection blocked")
+
+        def decompileFunction(self, _fn: object, _timeout: int, _mon: object) -> _FakeRes:
+            return _FakeRes()
+
+        def dispose(self) -> None:
+            return None
+
+    class _FakeDecompNoGetClass:
+        def setOptions(self, _opts: object) -> None:
+            return None
+
+        def openProgram(self, _prog: object) -> None:
+            return None
+
+        def decompileFunction(self, _fn: object, _timeout: int, _mon: object) -> _FakeRes:
+            return _FakeRes()
+
+        def dispose(self) -> None:
+            return None
+
+    class _FakeWriter:
+        def load_function_addresses(self, *, order_by_size_desc: bool = True) -> list[Address]:
+            _ = order_by_size_desc
+            return [Address(0x1000), Address(0x1010), Address(0x1020)]
+
+        def insert_pseudocode_batch(self, _batch: object) -> None:
+            return None
+
+    def _make_jclass(decomp_cls: type[Any]) -> Any:
+        def _jclass(name: str) -> Any:
+            if name.endswith("DecompInterface"):
+                return decomp_cls
+            if name.endswith("TaskMonitorAdapter"):
+                return _FakeMonitor
+            if name.endswith("DecompileOptions"):
+                return _FakeDecompOpts
+            raise AssertionError(f"Unexpected jclass: {name}")
+
+        return _jclass
+
+    # Non-Java fake lacking getClass does not trigger fallback callback.
+    no_class_calls: list[Exception] = []
+    assert (
+        pseudocode_mod._try_build_cached_bridge(_FakeDecompNoGetClass(), no_class_calls.append)
+        is None
+    )
+    assert no_class_calls == []
+
+    # Real reflection exception across multiple worker creations emits exactly one progress warning.
+    monkeypatch.setattr(pseudocode_mod.runtime, "jclass", _make_jclass(_FakeDecompWithBrokenBridge))
+    monkeypatch.setattr(pseudocode_mod.runtime, "recommended_worker_count", lambda *_a: 2)
+    orig_opts_cls = pseudocode_mod.DecompileOptions
+
+    def _recycle_every_one(**kwargs: Any) -> Any:
+        kwargs["recycle_every"] = 1
+        return orig_opts_cls(**kwargs)
+
+    monkeypatch.setattr(pseudocode_mod, "DecompileOptions", _recycle_every_one)
+    events: list[ProgressEvent] = []
+    ctx = WorkspaceContext.from_root(tmp_path)
+    stats = pseudocode_mod.run_pseudocode(
+        _FakeProgram(),
+        _FakeWriter(),  # type: ignore[arg-type]
+        ctx,
+        prefix="[1/1] attila_windows_32",
+        on_progress=events.append,
+    )
+    assert dict(stats.counts)["ok"] == 3
+    fallback_msgs = [e.label for e in events if "cached decompiler bridge unavailable" in e.label]
+    assert len(fallback_msgs) == 1
+    assert "reflection blocked" in fallback_msgs[0]

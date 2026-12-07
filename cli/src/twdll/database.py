@@ -9,6 +9,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Iterable, Sequence
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Final, Self
@@ -586,12 +587,12 @@ def finalize_extract_staging_db(
         meta_rows.append(("dwarf_injection_report", meta.dwarf_injection_report))
 
     with closing(sqlite3.connect(staging_path)) as conn:
+        _verify_foreign_keys(conn, staging_path)
         conn.executemany(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
             meta_rows,
         )
         conn.commit()
-        _verify_foreign_keys(conn, staging_path)
         conn.executescript(CORE_EXTRACT_INDEXES_DDL)
         conn.commit()
         ckpt_row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
@@ -607,7 +608,12 @@ def finalize_extract_staging_db(
     staging_path.replace(final_path)
 
 
-def is_extract_db_complete(db_path: Path, expected_sha256: str) -> bool:
+def is_extract_db_complete(
+    db_path: Path,
+    expected_sha256: str,
+    *,
+    min_extracted_at: datetime | None = None,
+) -> bool:
     """Return True if `db_path` exists and `meta` marks completion for `expected_sha256`."""
     if not db_path.is_file():
         return False
@@ -615,12 +621,34 @@ def is_extract_db_complete(db_path: Path, expected_sha256: str) -> bool:
     try:
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             rows = conn.execute(
-                "SELECT key, value FROM meta WHERE key IN ('completed', 'binary_sha256')"
+                "SELECT key, value FROM meta "
+                "WHERE key IN ('completed', 'binary_sha256', 'extracted_at')"
             ).fetchall()
     except (sqlite3.Error, OSError):
         return False
     meta = {str(key): str(val) for key, val in rows}
-    return meta.get("completed") == "true" and meta.get("binary_sha256") == expected_sha256
+    if meta.get("completed") != "true" or meta.get("binary_sha256") != expected_sha256:
+        return False
+    if min_extracted_at is None:
+        return True
+    raw_ts = meta.get("extracted_at", "").strip()
+    if not raw_ts:
+        return False
+    try:
+        extracted_dt = datetime.fromisoformat(raw_ts)
+    except ValueError:
+        return False
+    extracted_utc = (
+        extracted_dt.replace(tzinfo=UTC)
+        if extracted_dt.tzinfo is None
+        else extracted_dt.astimezone(UTC)
+    )
+    min_utc = (
+        min_extracted_at.replace(tzinfo=UTC)
+        if min_extracted_at.tzinfo is None
+        else min_extracted_at.astimezone(UTC)
+    )
+    return extracted_utc >= min_utc
 
 
 def list_sqlite_tables(db_path: Path) -> tuple[str, ...]:

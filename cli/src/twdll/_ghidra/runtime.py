@@ -566,6 +566,45 @@ def remove_ghidra_project(gpr_path: Path, rep_dir: Path) -> None:
         shutil.rmtree(rep_dir)
 
 
+def replace_ghidra_project(src_gpr: Path, src_rep: Path, dst_gpr: Path, dst_rep: Path) -> None:
+    """Install a finished `.gpr`/`.rep` pair over `dst_*`, restoring the prior project on error."""
+    dst_gpr.parent.mkdir(parents=True, exist_ok=True)
+    new_gpr = dst_gpr.with_name(f"{dst_gpr.name}.new")
+    new_rep = dst_rep.with_name(f"{dst_rep.name}.new")
+    old_gpr = dst_gpr.with_name(f"{dst_gpr.name}.old")
+    old_rep = dst_rep.with_name(f"{dst_rep.name}.old")
+
+    remove_ghidra_project(new_gpr, new_rep)
+    remove_ghidra_project(old_gpr, old_rep)
+
+    moved_old_gpr = False
+    moved_old_rep = False
+    try:
+        shutil.copy2(src_gpr, new_gpr)
+        shutil.copytree(src_rep, new_rep)
+        if dst_gpr.exists():
+            dst_gpr.rename(old_gpr)
+            moved_old_gpr = True
+        if dst_rep.exists():
+            dst_rep.rename(old_rep)
+            moved_old_rep = True
+        new_gpr.rename(dst_gpr)
+        new_rep.rename(dst_rep)
+    except Exception:
+        remove_ghidra_project(new_gpr, new_rep)
+        if moved_old_gpr:
+            dst_gpr.unlink(missing_ok=True)
+            if old_gpr.exists():
+                old_gpr.rename(dst_gpr)
+        if moved_old_rep:
+            if dst_rep.exists():
+                shutil.rmtree(dst_rep)
+            if old_rep.exists():
+                old_rep.rename(dst_rep)
+        raise
+    remove_ghidra_project(old_gpr, old_rep)
+
+
 @contextmanager
 def ghidra_temp_dir(host_os: HostOS) -> Generator[Path]:
     """Yield a dot-free temporary directory for Ghidra project staging."""
@@ -825,7 +864,4 @@ def open_ghidra_program_copy(
                 clear_program_dwarf_types(program)
         if saved and save_to is not None:
             dst_gpr, dst_rep = save_to
-            dst_gpr.parent.mkdir(parents=True, exist_ok=True)
-            remove_ghidra_project(dst_gpr, dst_rep)
-            shutil.move(str(tmp_gpr), str(dst_gpr))
-            shutil.move(str(tmp_rep), str(dst_rep))
+            replace_ghidra_project(tmp_gpr, tmp_rep, dst_gpr, dst_rep)

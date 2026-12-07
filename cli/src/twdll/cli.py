@@ -691,6 +691,10 @@ def analyze_command(
         list[BinaryName] | None,
         typer.Argument(help="Binaries to analyze (defaults to all staged binaries)."),
     ] = None,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Rebuild Ghidra project even if already analyzed."),
+    ] = False,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit machine-readable JSON output."),
@@ -699,8 +703,12 @@ def analyze_command(
     """Run headless decompiler analysis on staged binaries into .twdll/analyze/."""
     ctx = _get_context(cli_ctx)
     targets = tuple(binaries) if binaries else ()
-    with _cli_progress(_resolve_progress_mode(cli_ctx, json_output=json_output)) as on_progress:
-        result = analyze(ctx=ctx, binaries=targets, on_progress=on_progress)
+    try:
+        with _cli_progress(_resolve_progress_mode(cli_ctx, json_output=json_output)) as on_progress:
+            result = analyze(ctx=ctx, binaries=targets, force=force, on_progress=on_progress)
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
     if json_output:
         typer.echo(json.dumps(result.to_dict(), indent=2))
         return

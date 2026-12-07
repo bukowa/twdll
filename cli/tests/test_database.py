@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -694,3 +695,36 @@ def test_finalize_rejects_foreign_key_violations_before_promotion(
     with pytest.raises(RuntimeError, match="foreign_key_check"):
         finalize_extract_staging_db(staging, final, meta=meta)
     assert not final.exists()
+    assert not is_extract_db_complete(staging, "deadbeef")
+
+
+def test_is_extract_db_complete_checks_min_extracted_at(tmp_path: Path) -> None:
+    paths = WorkspaceContext.from_root(tmp_path).paths
+    staging = paths.extract_staging_db_path(BinaryName.ATTILA_WINDOWS_32)
+    final = paths.extract_db_path(BinaryName.ATTILA_WINDOWS_32)
+    init_extract_staging_db(staging, include_dwarf=False)
+    meta = ExtractMeta(
+        binary=BinaryName.ATTILA_WINDOWS_32,
+        arch=BinaryArch.PE32,
+        pointer_size=4,
+        binary_sha256="abc123",
+        image_base=Address(0x10000000),
+        extracted_at="2026-12-07T12:00:00+00:00",
+    )
+    finalize_extract_staging_db(staging, final, meta=meta)
+
+    older = datetime(2026, 12, 7, 11, 0, 0, tzinfo=UTC)
+    equal = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+    newer = datetime(2026, 12, 7, 13, 0, 0, tzinfo=UTC)
+
+    assert is_extract_db_complete(final, "abc123") is True
+    assert is_extract_db_complete(final, "abc123", min_extracted_at=older) is True
+    assert is_extract_db_complete(final, "abc123", min_extracted_at=equal) is True
+    assert is_extract_db_complete(final, "abc123", min_extracted_at=newer) is False
+
+    # Missing or unparseable extracted_at returns False when min_extracted_at is given.
+    with closing(sqlite3.connect(final)) as conn:
+        conn.execute("UPDATE meta SET value = 'invalid-ts' WHERE key = 'extracted_at'")
+        conn.commit()
+    assert is_extract_db_complete(final, "abc123", min_extracted_at=older) is False
+    assert is_extract_db_complete(final, "abc123", min_extracted_at=None) is True
