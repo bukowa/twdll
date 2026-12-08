@@ -777,7 +777,9 @@ mod tests {
             is_referenced INTEGER NOT NULL DEFAULT 0 CHECK (is_referenced IN (0, 1)),
             abi_class TEXT CHECK (
                 abi_class IS NULL
-                OR abi_class IN ('int', 'sse', 'int,int', 'sse,sse', 'sse,int', 'int,sse', 'memory')
+                OR abi_class IN (
+                    'no_class', 'int', 'sse', 'int,int', 'sse,sse', 'sse,int', 'int,sse', 'memory'
+                )
             )
         ) STRICT;
         CREATE TABLE dwarf_members (

@@ -170,7 +170,9 @@ CREATE TABLE IF NOT EXISTS dwarf_types (
     is_referenced INTEGER NOT NULL DEFAULT 0 CHECK (is_referenced IN (0, 1)),
     abi_class TEXT CHECK (
         abi_class IS NULL
-        OR abi_class IN ('int', 'sse', 'int,int', 'sse,sse', 'sse,int', 'int,sse', 'memory')
+        OR abi_class IN (
+            'no_class', 'int', 'sse', 'int,int', 'sse,sse', 'sse,int', 'int,sse', 'memory'
+        )
     )
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_dwarf_types_qualified_name
@@ -879,7 +881,7 @@ def load_dwarf_struct_layouts(
             "FROM dwarf_inheritance AS i "
             "INNER JOIN dwarf_types AS t ON t.type_id = i.derived_type_id "
             "WHERE t.is_referenced = 1 AND t.is_stl_stub = 0 AND t.is_declaration = 0 "
-            "AND i.is_virtual = 0 AND i.is_empty_base = 0 AND i.has_tail_padding_overlap = 0 "
+            "AND i.is_virtual = 0 AND i.is_empty_base = 0 "
             "ORDER BY i.derived_type_id, i.byte_offset, i.inheritance_id"
         ).fetchall()
     vtables = tuple(
@@ -1092,22 +1094,3 @@ def load_dwarf_vtable_function_signatures(
         param = _row_to_dwarf_parameter(row)
         grouped_params.setdefault(param.function_id, []).append(param)
     return funcs, {fid: tuple(params) for fid, params in grouped_params.items()}
-
-
-def load_empty_struct_type_ids(staging_path: Path) -> frozenset[int]:
-    """Return `type_id`s of empty 1-byte `struct`/`class` types with no members or bases."""
-    with closing(sqlite3.connect(staging_path)) as conn:
-        rows = conn.execute(
-            "SELECT t.type_id "
-            "FROM dwarf_types AS t "
-            "WHERE t.kind IN ('struct', 'class') "
-            "  AND t.byte_size = 1 "
-            "  AND t.is_declaration = 0 "
-            "  AND NOT EXISTS ("
-            "      SELECT 1 FROM dwarf_members AS m WHERE m.parent_type_id = t.type_id"
-            "  ) "
-            "  AND NOT EXISTS ("
-            "      SELECT 1 FROM dwarf_inheritance AS i WHERE i.derived_type_id = t.type_id"
-            "  )"
-        ).fetchall()
-    return frozenset(int(str(row[0])) for row in rows)

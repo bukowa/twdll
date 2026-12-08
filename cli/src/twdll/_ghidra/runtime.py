@@ -21,6 +21,7 @@ from twdll.domain import (
     Address,
     BinaryName,
     DwarfInjectionReport,
+    DwarfParameterRow,
     DwarfPassName,
     DwarfTypeRow,
     HostOS,
@@ -147,6 +148,20 @@ def unwrap_type_size(tid: int | None, type_rows: dict[int, DwarfTypeRow]) -> int
     if t.kind == "ptr_to_member":
         return 16 if is_ptr_to_member_func(t, type_rows) else 8
     return t.byte_size
+
+
+def is_phantom_param(pr: DwarfParameterRow, type_rows: dict[int, DwarfTypeRow]) -> bool:
+    """Return True if a DWARF parameter occupies no SysV AMD64 ABI register or stack slot."""
+    if pr.name == "__in_chrg" and pr.is_artificial and not pr.is_object_pointer:
+        return True
+    if pr.storage_kind != "none":
+        return False
+    ut = unwrap_type_row(pr.type_id, type_rows)
+    if ut is None:
+        return False
+    if ut.kind == "primitive" and ut.qualified_name == "void":
+        return True
+    return ut.abi_class == "no_class"
 
 
 class _WindowsMemoryStatusEx(ctypes.Structure):

@@ -1281,3 +1281,175 @@ def test_check_extract_halt_baddata_allows_truncated_jumptable_but_rejects_real(
     out = capsys.readouterr().out
     assert "[FAIL] extract_health" in out
     assert "halt_baddata" in out
+
+
+def test_check_extract_dwarf_ghidra_roundtrip_catches_abi_and_vptr_bugs(
+    tmp_path: Path,
+) -> None:
+    check_extract = _load_tool_module("check_extract")
+    ctx = WorkspaceContext.from_root(tmp_path)
+    staging = ctx.paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
+    final = ctx.paths.extract_db_path(BinaryName.ATTILA_LINUX_64)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_LINUX_64])
+
+    with ExtractStagingWriter(staging) as writer:
+        writer.insert_sections_batch(
+            [
+                SectionRow(
+                    ".text", Address(0x401000), Address(0x402000), 0x1000, True, False, True, True
+                )
+            ]
+        )
+        writer.insert_functions_batch(
+            [
+                FunctionRow(
+                    Address(0x401000),
+                    Address(0x401020),
+                    32,
+                    "create_object",
+                    "SOUND_ENGINE",
+                    "HANDLE * create_object(HANDLE * __ret, SOUND_ENGINE * this, uint flags)",
+                    "__stdcall",
+                    False,
+                    None,
+                    False,
+                    False,
+                    True,
+                )
+            ]
+        )
+        writer.insert_pseudocode_batch(
+            [
+                PseudocodeRow(
+                    Address(0x401000),
+                    DecompileStatus.OK,
+                    "void create_object(void) { (*ship->_vptr_TOGGLE_OBJECT->enabled)(ship); }",
+                    None,
+                    1,
+                    5,
+                )
+            ]
+        )
+
+    with closing(sqlite3.connect(staging)) as conn:
+        conn.execute(
+            "INSERT INTO dwarf_units (unit_id, name, comp_dir, producer, language) "
+            "VALUES (1, 'a.cpp', '/src', 'clang', 4)"
+        )
+        conn.executemany(
+            "INSERT INTO dwarf_types "
+            "(type_id, kind, qualified_name, byte_size, target_type_id, is_declaration, "
+            "is_non_trivial_for_calls, is_stl_stub, is_referenced, abi_class) "
+            "VALUES (?, ?, ?, ?, ?, 0, ?, 0, 1, ?)",
+            (
+                (1, "class", "SOUND_ENGINE", 8, None, 1, "memory"),
+                (2, "pointer", "SOUND_ENGINE *", 8, 1, 0, "int"),
+                (3, "class", "EMPTY_BASE", 1, None, 0, "no_class"),
+                (4, "class", "EMPTY_DERIVED", 1, None, 0, "no_class"),
+                (5, "primitive", "unsigned int", 4, None, 0, "int"),
+                (6, "class", "HANDLE", 8, None, 1, "memory"),
+                (7, "class", "TOGGLE_OBJECT", 16, None, 1, "memory"),
+                (8, "class", "SHIP", 64, None, 1, "memory"),
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO dwarf_inheritance "
+            "(inheritance_id, derived_type_id, base_type_id, byte_offset, is_virtual, "
+            "is_empty_base, has_tail_padding_overlap) VALUES (?, ?, ?, ?, 0, 0, ?)",
+            (
+                (1, 4, 3, 0, 0),
+                (2, 8, 7, 16, 1),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO dwarf_members "
+            "(member_id, parent_type_id, ordinal, name, member_type_id, byte_offset, byte_size, "
+            "is_artificial, is_flattened_base_member, is_layout_conflict) "
+            "VALUES (1, 8, 0, '_vptr$TOGGLE_OBJECT', 2, 16, 8, 1, 1, 0)"
+        )
+        conn.execute(
+            "INSERT INTO dwarf_functions "
+            "(function_id, unit_id, address, byte_size, linkage_name, qualified_name, "
+            "containing_type_id, return_type_id, is_sret, has_object_pointer) "
+            "VALUES (10, 1, ?, 32, '_ZN12SOUND_ENGINE13create_objectE13EMPTY_DERIVEDj', "
+            "'SOUND_ENGINE::create_object', 1, 6, 1, 1)",
+            (0x401000,),
+        )
+        conn.executemany(
+            "INSERT INTO dwarf_parameters "
+            "(function_id, ordinal, name, type_id, is_artificial, is_object_pointer, storage_kind) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'none')",
+            (
+                (10, 0, "this", 2, 1, 1),
+                (10, 1, "tag", 4, 0, 0),
+                (10, 2, "flags", 5, 0, 0),
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO dwarf_vtable_entries "
+            "(class_type_id, slot_index, method_name, function_id, target_address, "
+            "is_pure_virtual) VALUES (?, ?, ?, ?, ?, 0)",
+            (
+                (1, 0, "create_object", 10, 0x401000),
+                (7, 0, "enabled", None, None),
+            ),
+        )
+        conn.commit()
+
+    finalize_extract_staging_db(
+        staging,
+        final,
+        meta=ExtractMeta(
+            binary=BinaryName.ATTILA_LINUX_64,
+            arch=BinaryArch.ELF64,
+            pointer_size=8,
+            binary_sha256="0" * 64,
+            image_base=Address(0x400000),
+            extracted_at="2026-12-08T00:00:00+00:00",
+        ),
+    )
+
+    def _run_rule() -> list[str]:
+        with closing(sqlite3.connect(f"{final.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            rctx = check_extract.ExtractCheckContext(
+                spec=BINARY_SPECS[BinaryName.ATTILA_LINUX_64],
+                db_path=final,
+                conn=conn,
+                binary_path=None,
+                tables=frozenset({"functions", "pseudocode", "dwarf_functions"}),
+                has_extract=True,
+            )
+            return list(check_extract._rule_dwarf_ghidra_roundtrip(rctx))
+
+    # Clean DB passes all 4 round-trip sub-checks.
+    assert _run_rule() == []
+
+    # Inject all 3 regressions and verify each is caught deterministically.
+    with closing(sqlite3.connect(final)) as conn:
+        conn.execute("UPDATE dwarf_types SET abi_class = 'int' WHERE type_id = 4")
+        conn.execute(
+            "UPDATE functions SET signature = ? WHERE address = ?",
+            (
+                "HANDLE * create_object("
+                "HANDLE * __ret, SOUND_ENGINE * this, EMPTY_DERIVED tag, uint flags)",
+                0x401000,
+            ),
+        )
+        conn.execute(
+            "UPDATE pseudocode SET c_code = ? WHERE function_address = ?",
+            ("void create_object(void) { (*ship->_vptr_TOGGLE_OBJECT[2])(ship); }", 0x401000),
+        )
+        conn.commit()
+
+    failures = _run_rule()
+    assert any("missing abi_class='no_class'" in msg for msg in failures)
+    assert any("untyped secondary _vptr_*[N](" in msg for msg in failures)
+
+    # Verify arity mismatch when abi_class is right but Ghidra kept a phantom arg.
+    with closing(sqlite3.connect(final)) as conn:
+        conn.execute("UPDATE dwarf_types SET abi_class = 'no_class' WHERE type_id = 4")
+        conn.commit()
+
+    failures_arity = _run_rule()
+    assert any("disagree on DWARF vs Ghidra signature arity" in msg for msg in failures_arity)
+    assert any("vtable slots disagree on canonical arity" in msg for msg in failures_arity)

@@ -88,7 +88,6 @@ class DwarfSignatureInputs:
     type_rows: dict[int, DwarfTypeRow]
     functions: tuple[DwarfFunctionRow, ...]
     parameters: tuple[DwarfParameterRow, ...]
-    empty_struct_type_ids: frozenset[int] = field(default_factory=frozenset)
 
 
 def resolve_dwarf_reg(program: Any, reg_name: str, byte_size: int | None) -> Any:
@@ -413,19 +412,6 @@ def _resolve_param_type_and_abi(
     return pdt, abi_class
 
 
-def _is_phantom_param(pr: DwarfParameterRow, inputs: DwarfSignatureInputs) -> bool:
-    if pr.name == "__in_chrg" and pr.is_artificial and not pr.is_object_pointer:
-        return True
-    if pr.storage_kind != "none":
-        return False
-    ut = runtime.unwrap_type_row(pr.type_id, inputs.type_rows)
-    if ut is None:
-        return False
-    if ut.kind == "primitive" and ut.qualified_name == "void":
-        return True
-    return ut.type_id in inputs.empty_struct_type_ids
-
-
 def _apply_single_function_sig(
     state: _ParamAllocState,
     gh_func: Any,
@@ -446,7 +432,7 @@ def _apply_single_function_sig(
         j_params.add(hidden_sret)
 
     for pr in params:
-        if _is_phantom_param(pr, inputs):
+        if runtime.is_phantom_param(pr, inputs.type_rows):
             continue
         pdt, abi_class = _resolve_param_type_and_abi(state, chosen, pr, inputs)
         pdt_len = max(int(pdt.getLength()), 1)
@@ -530,7 +516,6 @@ def run_dwarf_signatures(program: Any, db_path: Path) -> PassStats:
     """Enrich pass slot: load DWARF function signatures and apply onto `program`."""
     type_map, type_rows = runtime.get_program_dwarf_types(program)
     funcs, params = database.load_dwarf_function_signatures(db_path)
-    empty_struct_ids = database.load_empty_struct_type_ids(db_path)
     return pass3_signatures(
         program,
         DwarfSignatureInputs(
@@ -538,6 +523,5 @@ def run_dwarf_signatures(program: Any, db_path: Path) -> PassStats:
             type_rows=type_rows,
             functions=funcs,
             parameters=params,
-            empty_struct_type_ids=empty_struct_ids,
         ),
     )

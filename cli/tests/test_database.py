@@ -23,7 +23,6 @@ from twdll.database import (
     load_dwarf_struct_layouts,
     load_dwarf_type_shells,
     load_dwarf_vtable_function_signatures,
-    load_empty_struct_type_ids,
 )
 from twdll.domain import (
     BINARY_SPECS,
@@ -121,6 +120,7 @@ def _seed_sample_dwarf_rows(staging: Path) -> None:
                 (20, 1, 3, 8, None, 0, 0, 0),
                 (21, 1, 3, 0, None, 0, 1, 0),
                 (22, 1, 3, None, 24, 1, 0, 0),
+                (23, 1, 3, 16, None, 0, 0, 1),
             ),
         )
         conn.executemany(
@@ -477,7 +477,6 @@ def test_pass_scoped_dwarf_loaders_filter_and_roundtrip(tmp_path: Path) -> None:
     _seed_sample_dwarf_rows(staging)
 
     assert count_function_dwarf_overlap(staging, (Address(0x401000), Address(0x999999))) == 1
-    assert load_empty_struct_type_ids(staging) == frozenset()
 
     types, enumerators = load_dwarf_type_shells(staging)
     assert len(types) == 3
@@ -492,7 +491,8 @@ def test_pass_scoped_dwarf_loaders_filter_and_roundtrip(tmp_path: Path) -> None:
     assert len(vtables) == 2
     assert vtables[0].method_name == "~UNIT"
     assert [m.member_id for m in members] == [10]
-    assert [i.inheritance_id for i in inheritances] == [20]
+    assert [i.inheritance_id for i in inheritances] == [20, 23]
+    assert [i.has_tail_padding_overlap for i in inheritances] == [False, True]
 
     functions, params = load_dwarf_function_signatures(staging)
     assert [f.function_id for f in functions] == [100]

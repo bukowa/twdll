@@ -2714,16 +2714,29 @@ fn classify_sysv_abi_class(
             if sz <= 8 {
                 let label = match eb[0] {
                     EightbyteClass::Sse => "sse",
-                    EightbyteClass::Integer | EightbyteClass::NoClass => "int",
+                    EightbyteClass::Integer => "int",
+                    EightbyteClass::NoClass => {
+                        if t.is_stl_stub {
+                            "int"
+                        } else {
+                            "no_class"
+                        }
+                    }
                     EightbyteClass::Memory => "memory",
                 };
                 return Some(label.to_string());
             }
             let label = match (eb[0], eb[1]) {
+                (EightbyteClass::NoClass, EightbyteClass::NoClass) => {
+                    if t.is_stl_stub {
+                        "int,int"
+                    } else {
+                        "no_class"
+                    }
+                }
                 (EightbyteClass::Integer, EightbyteClass::Integer)
                 | (EightbyteClass::NoClass, EightbyteClass::Integer)
-                | (EightbyteClass::Integer, EightbyteClass::NoClass)
-                | (EightbyteClass::NoClass, EightbyteClass::NoClass) => "int,int",
+                | (EightbyteClass::Integer, EightbyteClass::NoClass) => "int,int",
                 (EightbyteClass::Sse, EightbyteClass::Sse) => "sse,sse",
                 (EightbyteClass::Sse, EightbyteClass::Integer)
                 | (EightbyteClass::Sse, EightbyteClass::NoClass) => "sse,int",
@@ -5799,6 +5812,11 @@ mod tests {
         let mut arr2_float = make_type(16, "array", "float[2]", Some(8), Some(3), false);
         arr2_float.array_count = Some(2);
 
+        let mut empty_nontriv = make_type(21, "class", "EmptyNonTriv", Some(1), None, false);
+        empty_nontriv.is_non_trivial_for_calls = true;
+        let mut empty_stl = make_type(23, "struct", "std::__detail::EmptyStub", Some(1), None, false);
+        empty_stl.is_stl_stub = true;
+
         let types = vec![
             make_type(1, "primitive", "void", Some(0), None, false),
             make_type(2, "primitive", "int", Some(4), None, false),
@@ -5819,6 +5837,10 @@ mod tests {
             make_type(17, "struct", "PackedFloat", Some(5), None, false),
             make_type(18, "struct", "TooBig", Some(24), None, false),
             make_type(19, "struct", "Empty1B", Some(1), None, false),
+            make_type(20, "struct", "EmptyDerived", Some(1), None, false),
+            empty_nontriv,
+            make_type(22, "struct", "EmptyWithEmptyMember", Some(2), None, false),
+            empty_stl,
         ];
 
         let mut raw_direct_members: FnvHashMap<i64, Vec<RawMemberSpec>> = FnvHashMap::default();
@@ -5854,9 +5876,15 @@ mod tests {
             17,
             vec![make_member("b", 2, 0, 1), make_member("f", 3, 1, 4)],
         );
+        raw_direct_members.insert(
+            22,
+            vec![make_member("a", 19, 0, 1), make_member("b", 19, 1, 1)],
+        );
 
         let mut raw_direct_inherits: RawDirectInheritsMap = FnvHashMap::default();
         raw_direct_inherits.insert(13, vec![(10, Some(0), None, false)]);
+        raw_direct_inherits.insert(20, vec![(19, Some(0), None, false)]);
+        raw_direct_inherits.insert(23, vec![(19, Some(0), None, false)]);
 
         let cls =
             |id| classify_sysv_abi_class(id, &types, &raw_direct_members, &raw_direct_inherits);
@@ -5877,7 +5905,11 @@ mod tests {
         assert_eq!(cls(15).as_deref(), Some("memory"));
         assert_eq!(cls(17).as_deref(), Some("memory"));
         assert_eq!(cls(18).as_deref(), Some("memory"));
-        assert_eq!(cls(19).as_deref(), Some("int"));
+        assert_eq!(cls(19).as_deref(), Some("no_class"));
+        assert_eq!(cls(20).as_deref(), Some("no_class"));
+        assert_eq!(cls(21).as_deref(), Some("memory"));
+        assert_eq!(cls(22).as_deref(), Some("no_class"));
+        assert_eq!(cls(23).as_deref(), Some("int"));
     }
 
     #[test]

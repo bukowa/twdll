@@ -8,19 +8,39 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from twdll._ghidra.enrich_passes.dwarf_layouts import _unwrap_global_element
+from twdll._ghidra.enrich_passes.dwarf_layouts import (
+    DwarfLayoutInputs,
+    _collect_effective_members,
+    _LayoutCtx,
+    _populate_vtable_slot_fn,
+    _unwrap_global_element,
+)
 from twdll._ghidra.enrich_passes.dwarf_types import map_primitive
 from twdll._ghidra.extract_passes import pseudocode as pseudocode_mod
 from twdll._ghidra.runtime import (
     MAX_DECOMPILE_WORKERS,
+    StatsCollector,
     detect_available_ram_bytes,
     detect_host_ram_bytes,
+    is_phantom_param,
     make_category_path,
     recommended_jvm_heap_gb,
     recommended_worker_count,
     split_cpp_namespace,
 )
-from twdll.domain import Address, DwarfTypeRow, HostOS, ProgressEvent, WorkspaceContext
+from twdll.domain import (
+    Address,
+    DwarfFunctionRow,
+    DwarfInheritanceRow,
+    DwarfMemberRow,
+    DwarfParameterRow,
+    DwarfPassName,
+    DwarfTypeRow,
+    DwarfVtableEntryRow,
+    HostOS,
+    ProgressEvent,
+    WorkspaceContext,
+)
 
 _GIB = 1024 * 1024 * 1024
 
@@ -555,3 +575,185 @@ def test_run_pseudocode_defaults_retry_timeout_to_600s(
     assert len(seen_options) == 1
     assert seen_options[0].timeout_seconds == 30
     assert seen_options[0].retry_timeout_seconds == 600
+
+
+def test_is_phantom_param_and_vtable_slot_skips_no_class() -> None:
+    def _t(
+        tid: int,
+        kind: str,
+        qname: str,
+        *,
+        size: int | None = 1,
+        target: int | None = None,
+        abi: str | None = "int",
+        nontriv: bool = False,
+    ) -> DwarfTypeRow:
+        return DwarfTypeRow(
+            type_id=tid,
+            kind=kind,
+            qualified_name=qname,
+            byte_size=size,
+            target_type_id=target,
+            array_count=None,
+            containing_type_id=None,
+            vtable_symbol=None,
+            vtable_address=None,
+            is_declaration=False,
+            is_non_trivial_for_calls=nontriv,
+            is_stl_stub=False,
+            is_referenced=True,
+            abi_class=abi,
+        )
+
+    type_rows = {
+        1: _t(1, "class", "EMPIRESOUND::SOUND_ENGINE", size=8, abi="memory"),
+        2: _t(2, "pointer", "EMPIRESOUND::SOUND_ENGINE *", size=8, target=1, abi="int"),
+        3: _t(3, "class", "EMPIRESOUND::SOUND_OBJECT_NAME", size=1, abi="no_class"),
+        4: _t(4, "const", "const SOUND_OBJECT_NAME", size=None, target=3, abi="no_class"),
+        5: _t(5, "primitive", "unsigned int", size=4, abi="int"),
+        6: _t(6, "class", "EMPIRESOUND::SOUND_OBJECT_HANDLE", size=8, abi="memory", nontriv=True),
+        7: _t(7, "primitive", "void", size=0, abi=None),
+    }
+
+    p_this = DwarfParameterRow(10, 0, "this", 2, True, True, "none", None, None, None)
+    p_empty = DwarfParameterRow(10, 1, "name", 4, False, False, "none", None, None, None)
+    p_flags = DwarfParameterRow(10, 2, "flags", 5, False, False, "none", None, None, None)
+    p_in_chrg = DwarfParameterRow(10, 3, "__in_chrg", 5, True, False, "register", 4, "RSI", None)
+    p_void = DwarfParameterRow(10, 4, None, 7, False, False, "none", None, None, None)
+    p_reg_empty = DwarfParameterRow(10, 5, "x", 3, False, False, "register", 1, "RDX", None)
+
+    assert is_phantom_param(p_this, type_rows) is False
+    assert is_phantom_param(p_empty, type_rows) is True
+    assert is_phantom_param(p_flags, type_rows) is False
+    assert is_phantom_param(p_in_chrg, type_rows) is True
+    assert is_phantom_param(p_void, type_rows) is True
+    assert is_phantom_param(p_reg_empty, type_rows) is False
+
+    # Pass 2 `_populate_vtable_slot_fn` must drop `no_class` params just like Pass 3.
+    void_dt = object()
+    dtm = MagicMock()
+    dtm.getPointer.side_effect = lambda dt, sz=8: ("ptr", dt, sz)
+    fn_row = DwarfFunctionRow(
+        function_id=10,
+        unit_id=1,
+        address=None,
+        byte_size=None,
+        linkage_name="_ZN11EMPIRESOUND12SOUND_ENGINE13create_objectENS_17SOUND_OBJECT_NAMEEj",
+        qualified_name="EMPIRESOUND::SOUND_ENGINE::create_object",
+        containing_type_id=1,
+        return_type_id=6,
+        vtable_slot_index=12,
+        virtuality=2,
+        is_inline=False,
+        is_declaration=True,
+        is_variadic=False,
+        has_object_pointer=True,
+        is_sret=True,
+        decl_file=None,
+        decl_line=None,
+    )
+    inputs = DwarfLayoutInputs(
+        type_map={1: "ENGINE", 2: "ENGINE*", 3: "NAME", 4: "CONST_NAME", 5: "u32", 6: "HANDLE"},
+        type_rows=type_rows,
+        members=(),
+        inheritances=(),
+        vtables=(),
+        secondary_vtables=(),
+        vtable_funcs={10: fn_row},
+        vtable_params={10: (p_this, p_empty, p_flags)},
+        globals_=(),
+    )
+    lctx = _LayoutCtx(
+        program=MagicMock(),
+        dtm=dtm,
+        listing=MagicMock(),
+        addr_space=MagicMock(),
+        mem=MagicMock(),
+        inputs=inputs,
+        vt_by_class={},
+        direct_members={},
+        direct_inhs={},
+        stats=StatsCollector(DwarfPassName.PASS2_LAYOUTS),
+        void_dt=void_dt,
+        default_ptr_dt="void*",
+        category_path_cls=MagicMock(),
+        struct_cls=MagicMock(),
+        func_def_cls=MagicMock(),
+        param_def_cls=lambda name, dt, _comment: (name, dt),
+        bitfield_cls=MagicMock(),
+        conflict_replace=MagicMock(),
+        undef1_dt=MagicMock(),
+        array_cls=MagicMock(),
+        vtbl_ptr_map={},
+    )
+    fdef = MagicMock()
+    entry = DwarfVtableEntryRow(1, 12, "create_object", fn_row.linkage_name, 10, None, True)
+    _populate_vtable_slot_fn(lctx, fdef, 1, entry)
+    fdef.setArguments.assert_called_once_with(
+        [
+            ("__return_storage_ptr__", ("ptr", "HANDLE", 8)),
+            ("this", "ENGINE*"),
+            ("flags", "u32"),
+        ]
+    )
+
+
+def test_collect_effective_members_resolves_tail_padding_secondary_vptr_without_duplicating() -> (
+    None
+):
+    void_dt = object()
+    raw_vptr_dt = "raw_int_fn_ptr_ptr"
+    toggle_vtbl_ptr = "TOGGLE_OBJECT_vtbl*"
+    ship_vtbl_ptr = "SHIP_vtbl*"
+
+    # SHIP (1) inherits TOGGLE_OBJECT (2) at offset 584 with has_tail_padding_overlap=True.
+    # twdll-dwarf already flattened _vptr$TOGGLE_OBJECT and m_enabled into SHIP's direct_members.
+    m_flat_vptr = DwarfMemberRow(
+        1, 1, 0, "_vptr$TOGGLE_OBJECT", 99, 584, 8, None, None, True, True, False
+    )
+    m_flat_en = DwarfMemberRow(2, 1, 1, "m_enabled", 98, 592, 1, None, None, False, True, False)
+    m_base_en = DwarfMemberRow(3, 2, 0, "m_enabled", 98, 8, 1, None, None, False, False, False)
+    inh_tp = DwarfInheritanceRow(10, 1, 2, 584, None, False, False, True)
+
+    inputs = DwarfLayoutInputs(
+        type_map={99: raw_vptr_dt, 98: "bool"},
+        type_rows={},
+        members=(m_flat_vptr, m_flat_en, m_base_en),
+        inheritances=(inh_tp,),
+        vtables=(),
+        secondary_vtables=(),
+        vtable_funcs={},
+        vtable_params={},
+        globals_=(),
+    )
+    lctx = _LayoutCtx(
+        program=MagicMock(),
+        dtm=MagicMock(),
+        listing=MagicMock(),
+        addr_space=MagicMock(),
+        mem=MagicMock(),
+        inputs=inputs,
+        vt_by_class={},
+        direct_members={1: [m_flat_vptr, m_flat_en], 2: [m_base_en]},
+        direct_inhs={1: [inh_tp]},
+        stats=StatsCollector(DwarfPassName.PASS2_LAYOUTS),
+        void_dt=void_dt,
+        default_ptr_dt="void*",
+        category_path_cls=MagicMock(),
+        struct_cls=MagicMock(),
+        func_def_cls=MagicMock(),
+        param_def_cls=MagicMock(),
+        bitfield_cls=MagicMock(),
+        conflict_replace=MagicMock(),
+        undef1_dt=MagicMock(),
+        array_cls=MagicMock(),
+        vtbl_ptr_map={1: ship_vtbl_ptr, 2: toggle_vtbl_ptr},
+    )
+
+    cands = _collect_effective_members(lctx, 1, lctx.vtbl_ptr_map)
+    by_off = {c.off: (c.name, c.mdt) for c in cands}
+    assert by_off[0] == ("_vptr", ship_vtbl_ptr)
+    assert by_off[584] == ("_vptr_TOGGLE_OBJECT", toggle_vtbl_ptr)
+    assert by_off[592] == ("m_enabled", "bool")
+    # Tail-padding base must not be walked again (would duplicate m_enabled at 592).
+    assert sum(1 for c in cands if c.off == 592) == 1

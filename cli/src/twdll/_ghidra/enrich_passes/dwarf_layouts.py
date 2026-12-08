@@ -94,7 +94,7 @@ def _populate_vtable_slot_fn(
         else:
             fdef.setReturnType(ret_dt)
         for pr in lctx.inputs.vtable_params.get(entry.function_id, ()):
-            if pr.name == "__in_chrg" and pr.is_artificial and not pr.is_object_pointer:
+            if runtime.is_phantom_param(pr, lctx.inputs.type_rows):
                 continue
             pdt = lctx.inputs.type_map.get(pr.type_id, lctx.default_ptr_dt)
             if pdt == lctx.void_dt:
@@ -421,7 +421,7 @@ def _collect_effective_members(
         seen.add(cur_tid)
         out: list[_StructCandidate] = []
         for inh in lctx.direct_inhs.get(cur_tid, ()):
-            if inh.byte_offset is not None:
+            if inh.byte_offset is not None and not inh.has_tail_padding_overlap:
                 out.extend(walk(inh.base_type_id, base_off + inh.byte_offset, seen))
         for m in lctx.direct_members.get(cur_tid, ()):
             cand = _member_to_candidate(lctx, tid, cur_tid, base_off, m)

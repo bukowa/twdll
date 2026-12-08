@@ -7,7 +7,7 @@ import re
 import sqlite3
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -29,8 +29,9 @@ from twdll.domain import (
 )
 
 _VALID_ABI_CLASSES = frozenset(
-    {"int", "sse", "int,int", "sse,sse", "sse,int", "int,sse", "memory"}
+    {"no_class", "int", "sse", "int,int", "sse,sse", "sse,int", "int,sse", "memory"}
 )
+_UNTYPED_SEC_VPTR_CALL_RE = re.compile(r"\(\*[^;\n]*->_vptr_[A-Za-z0-9_]+\[\d+\]\)\(")
 _PE32_TABLES = (
     "pe_imports",
     "pe_function_exits",
@@ -1183,6 +1184,356 @@ def _rule_dwarf_globals_and_types_integrity(rctx: ExtractCheckContext) -> list[s
             f"{len(unbounded_arr_globals)} unbounded-array dwarf_globals truncated vs ELF st_size: "
             f"{unbounded_arr_globals[:5]}"
         )
+    return failures
+
+
+def _count_ghidra_sig_params(sig: str | None) -> int | None:
+    if not sig:
+        return None
+    text = sig.rstrip()
+    if not text.endswith(")"):
+        return None
+    depth = 0
+    open_idx = -1
+    for i in range(len(text) - 1, -1, -1):
+        ch = text[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                open_idx = i
+                break
+    if open_idx < 0:
+        return None
+    inside = text[open_idx + 1 : -1].strip()
+    if not inside or inside == "void":
+        return 0
+    d_ang = d_par = d_brk = 0
+    count = 1
+    for ch in inside:
+        if ch == "<":
+            d_ang += 1
+        elif ch == ">":
+            d_ang = max(0, d_ang - 1)
+        elif ch == "(":
+            d_par += 1
+        elif ch == ")":
+            d_par = max(0, d_par - 1)
+        elif ch == "[":
+            d_brk += 1
+        elif ch == "]":
+            d_brk = max(0, d_brk - 1)
+        elif ch == "," and d_ang == 0 and d_par == 0 and d_brk == 0:
+            count += 1
+    return count
+
+
+@extract_rule(
+    "dwarf_ghidra_roundtrip",
+    binaries=(BinaryName.ATTILA_LINUX_64,),
+    requires_dwarf=True,
+    requires_extract=True,
+)
+def _rule_dwarf_ghidra_roundtrip(rctx: ExtractCheckContext) -> list[str]:
+    failures: list[str] = []
+
+    type_rows: dict[
+        int, tuple[str, str, int | None, int | None, int, int, int, str | None]
+    ] = {
+        int(tid): (
+            str(kind),
+            str(qname),
+            int(bsz) if bsz is not None else None,
+            int(tt) if tt is not None else None,
+            int(is_decl),
+            int(is_nt),
+            int(is_stl),
+            str(abi) if abi is not None else None,
+        )
+        for tid, kind, qname, bsz, tt, is_decl, is_nt, is_stl, abi in rctx.conn.execute(
+            "SELECT type_id, kind, qualified_name, byte_size, target_type_id, "
+            "is_declaration, is_non_trivial_for_calls, is_stl_stub, abi_class "
+            "FROM dwarf_types"
+        ).fetchall()
+    }
+
+    def _unwrap(
+        tid: int,
+    ) -> tuple[int, str, str, int | None, int | None, int, int, int, str | None] | None:
+        cur: int | None = tid
+        for _ in range(12):
+            if cur is None or cur not in type_rows:
+                return None
+            row = type_rows[cur]
+            if row[0] in ("typedef", "const", "volatile"):
+                cur = row[3]
+                continue
+            return (cur, *row)
+        return None
+
+    # 1. Verify recursive empty structs carry abi_class = 'no_class' (anti-circular check)
+    all_members_by_parent: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
+    for ptid, mtid, is_art, mname in rctx.conn.execute(
+        "SELECT parent_type_id, member_type_id, is_artificial, name FROM dwarf_members"
+    ).fetchall():
+        all_members_by_parent[int(ptid)].append((int(mtid), int(is_art), str(mname)))
+
+    all_inh_by_derived: dict[int, list[tuple[int, int | None, int, int, int]]] = (
+        defaultdict(list)
+    )
+    for dtid, btid, boff, is_virt, is_empty, has_tp in rctx.conn.execute(
+        "SELECT derived_type_id, base_type_id, byte_offset, is_virtual, "
+        "is_empty_base, has_tail_padding_overlap FROM dwarf_inheritance"
+    ).fetchall():
+        all_inh_by_derived[int(dtid)].append(
+            (
+                int(btid),
+                int(boff) if boff is not None else None,
+                int(is_virt),
+                int(is_empty),
+                int(has_tp),
+            )
+        )
+
+    empty_memo: dict[int, bool] = {}
+
+    def _is_recursive_empty(tid: int, visiting: set[int] | None = None) -> bool:
+        if tid in empty_memo:
+            return empty_memo[tid]
+        if visiting is None:
+            visiting = set()
+        if tid in visiting or tid not in type_rows:
+            return False
+        kind, _, bsz, _, is_decl, is_nt, is_stl, _ = type_rows[tid]
+        if (
+            kind not in ("struct", "class")
+            or is_decl != 0
+            or is_nt != 0
+            or is_stl != 0
+            or bsz is None
+            or bsz <= 0
+            or bsz > 16
+        ):
+            empty_memo[tid] = False
+            return False
+        visiting.add(tid)
+        ok_bases = all(
+            is_virt == 0 and _is_recursive_empty(btid, visiting)
+            for btid, _, is_virt, _, _ in all_inh_by_derived.get(tid, ())
+        )
+        ok_members = True
+        for mtid, is_art, mname in all_members_by_parent.get(tid, ()):
+            if is_art and mname.startswith("_vptr"):
+                ok_members = False
+                break
+            um = _unwrap(mtid)
+            if um is None or not _is_recursive_empty(um[0], visiting):
+                ok_members = False
+                break
+        visiting.remove(tid)
+        empty_memo[tid] = ok_bases and ok_members
+        return empty_memo[tid]
+
+    misclassified_empty = [
+        (tid, type_rows[tid][1], type_rows[tid][7])
+        for tid in type_rows
+        if _is_recursive_empty(tid) and type_rows[tid][7] != "no_class"
+    ]
+    if misclassified_empty:
+        failures.append(
+            f"{len(misclassified_empty)} recursive empty structs missing abi_class='no_class': "
+            f"{misclassified_empty[:5]}"
+        )
+
+    def _is_phantom(
+        pname: str | None, is_art: int, is_obj: int, skind: str, ptid: int
+    ) -> bool:
+        if pname == "__in_chrg" and is_art and not is_obj:
+            return True
+        if skind != "none":
+            return False
+        ut = _unwrap(ptid)
+        if ut is None:
+            return False
+        if ut[1] == "primitive" and ut[2] == "void":
+            return True
+        return ut[8] == "no_class"
+
+    # 2. DWARF canonical arity <-> Ghidra `functions.signature` on concrete functions
+    gh_sigs: dict[int, str | None] = {
+        int(addr): str(sig) if sig is not None else None
+        for addr, sig in rctx.conn.execute(
+            "SELECT address, signature FROM functions"
+        ).fetchall()
+    }
+    conc_by_addr: dict[int, list[tuple[int, str, int, int]]] = defaultdict(list)
+    for fid, addr, qname, is_sret, is_var in rctx.conn.execute(
+        "SELECT function_id, address, qualified_name, is_sret, is_variadic "
+        "FROM dwarf_functions WHERE address IS NOT NULL AND is_declaration = 0"
+    ).fetchall():
+        conc_by_addr[int(addr)].append(
+            (int(fid), str(qname), int(is_sret), int(is_var))
+        )
+
+    params_by_fid: dict[int, list[tuple[str | None, int, int, str, int]]] = defaultdict(
+        list
+    )
+    for fid, pname, is_art, is_obj, skind, ptid in rctx.conn.execute(
+        "SELECT function_id, name, is_artificial, is_object_pointer, storage_kind, type_id "
+        "FROM dwarf_parameters ORDER BY function_id, ordinal"
+    ).fetchall():
+        params_by_fid[int(fid)].append(
+            (
+                str(pname) if pname is not None else None,
+                int(is_art),
+                int(is_obj),
+                str(skind),
+                int(ptid),
+            )
+        )
+
+    arity_mismatches: list[tuple[str, str, int, int]] = []
+    for addr, cands in conc_by_addr.items():
+        if len(cands) != 1 or addr not in gh_sigs:
+            continue
+        fid, qname, is_sret, is_var = cands[0]
+        if is_var:
+            continue
+        gh_cnt = _count_ghidra_sig_params(gh_sigs[addr])
+        if gh_cnt is None:
+            continue
+        exp_cnt = 1 if is_sret else 0
+        for pname, is_art, is_obj, skind, ptid in params_by_fid.get(fid, ()):
+            if not _is_phantom(pname, is_art, is_obj, skind, ptid):
+                exp_cnt += 1
+        if exp_cnt != gh_cnt:
+            arity_mismatches.append((hex(addr), qname, exp_cnt, gh_cnt))
+    if arity_mismatches:
+        failures.append(
+            f"{len(arity_mismatches)} concrete functions disagree on DWARF vs Ghidra signature arity: "
+            f"{arity_mismatches[:5]}"
+        )
+
+    # 3. Vtable slot canonical arity <-> concrete target `functions.signature`
+    vt_arity_diffs: list[tuple[str, int, str, int, int]] = []
+    vt_sret_by_fid = {
+        int(fid): (int(is_sret), int(is_var))
+        for fid, is_sret, is_var in rctx.conn.execute(
+            "SELECT DISTINCT f.function_id, f.is_sret, f.is_variadic "
+            "FROM dwarf_functions AS f "
+            "INNER JOIN dwarf_vtable_entries AS v ON v.function_id = f.function_id"
+        ).fetchall()
+    }
+    for ctid, slot, mname, fid, taddr in rctx.conn.execute(
+        "SELECT class_type_id, slot_index, method_name, function_id, target_address "
+        "FROM dwarf_vtable_entries "
+        "WHERE function_id IS NOT NULL AND target_address IS NOT NULL AND is_pure_virtual = 0"
+    ).fetchall():
+        fid_i = int(fid)
+        taddr_i = int(taddr)
+        if fid_i not in vt_sret_by_fid or taddr_i not in gh_sigs:
+            continue
+        is_sret, is_var = vt_sret_by_fid[fid_i]
+        if is_var:
+            continue
+        gh_cnt = _count_ghidra_sig_params(gh_sigs[taddr_i])
+        if gh_cnt is None:
+            continue
+        slot_cnt = 1 if is_sret else 0
+        for pname, is_art, is_obj, skind, ptid in params_by_fid.get(fid_i, ()):
+            if not _is_phantom(pname, is_art, is_obj, skind, ptid):
+                slot_cnt += 1
+        if slot_cnt != gh_cnt:
+            cname = type_rows[int(ctid)][1] if int(ctid) in type_rows else str(ctid)
+            vt_arity_diffs.append((cname, int(slot), str(mname), slot_cnt, gh_cnt))
+    if vt_arity_diffs:
+        failures.append(
+            f"{len(vt_arity_diffs)} vtable slots disagree on canonical arity vs target signature: "
+            f"{vt_arity_diffs[:5]}"
+        )
+
+    # 4. Secondary `_vptr` owner resolution + zero untyped `_vptr_*[N](` calls in pseudocode
+    vt_classes = {
+        int(r[0])
+        for r in rctx.conn.execute(
+            "SELECT DISTINCT class_type_id FROM dwarf_vtable_entries"
+        ).fetchall()
+    }
+    untyped_vptr_calls = [
+        (hex(int(addr)), m.group(0))
+        for addr, code in rctx.conn.execute(
+            "SELECT function_address, c_code FROM pseudocode "
+            "WHERE status = 'ok' AND c_code LIKE '%_vptr_%[%'"
+        ).fetchall()
+        if code and (m := _UNTYPED_SEC_VPTR_CALL_RE.search(str(code))) is not None
+    ]
+    if untyped_vptr_calls:
+        failures.append(
+            f"{len(untyped_vptr_calls)} pseudocode functions invoke untyped secondary _vptr_*[N](: "
+            f"{untyped_vptr_calls[:5]}"
+        )
+
+    direct_vptrs: dict[int, list[int]] = defaultdict(list)
+    for ptid, moff in rctx.conn.execute(
+        "SELECT m.parent_type_id, m.byte_offset "
+        "FROM dwarf_members AS m "
+        "INNER JOIN dwarf_types AS t ON t.type_id = m.parent_type_id "
+        "WHERE t.is_referenced = 1 AND t.is_stl_stub = 0 AND t.is_declaration = 0 "
+        "  AND m.is_layout_conflict = 0 AND m.is_artificial = 1 AND m.name LIKE '_vptr%'"
+    ).fetchall():
+        direct_vptrs[int(ptid)].append(int(moff))
+
+    unresolved_sec_vptrs: list[tuple[str, int]] = []
+    for root_tid, row in type_rows.items():
+        if row[0] not in ("struct", "class") or row[4] != 0 or row[6] != 0:
+            continue
+        vptr_offs: set[int] = set()
+
+        def _collect_vptr_offs(
+            cur_tid: int, base_off: int, seen: set[int], out: set[int] = vptr_offs
+        ) -> None:
+            if cur_tid in seen:
+                return
+            seen.add(cur_tid)
+            for btid, boff, is_virt, is_empty, has_tp in all_inh_by_derived.get(
+                cur_tid, ()
+            ):
+                if is_virt == 0 and is_empty == 0 and has_tp == 0 and boff is not None:
+                    _collect_vptr_offs(btid, base_off + boff, seen, out)
+            for moff in direct_vptrs.get(cur_tid, ()):
+                off = base_off + moff
+                if off > 0:
+                    out.add(off)
+            seen.remove(cur_tid)
+
+        _collect_vptr_offs(root_tid, 0, set())
+        for target_off in sorted(vptr_offs):
+            queue: deque[tuple[int, int]] = deque([(root_tid, 0)])
+            visited: set[tuple[int, int]] = {(root_tid, 0)}
+            found_owner = False
+            while queue:
+                tid_q, boff_q = queue.popleft()
+                if tid_q != root_tid and boff_q == target_off and tid_q in vt_classes:
+                    found_owner = True
+                    break
+                for btid, boff, is_virt, is_empty, _ in all_inh_by_derived.get(
+                    tid_q, ()
+                ):
+                    if is_virt != 0 or is_empty != 0 or boff is None:
+                        continue
+                    nxt = (btid, boff_q + boff)
+                    if nxt[1] <= target_off and nxt not in visited:
+                        visited.add(nxt)
+                        queue.append(nxt)
+            if not found_owner:
+                unresolved_sec_vptrs.append((row[1], target_off))
+    if unresolved_sec_vptrs:
+        failures.append(
+            f"{len(unresolved_sec_vptrs)} non-zero _vptr fields have no vtable-bearing owner base: "
+            f"{unresolved_sec_vptrs[:5]}"
+        )
+
     return failures
 
 
