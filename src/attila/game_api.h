@@ -172,6 +172,9 @@ extern uintptr_t g_character_kill_instant_addr;
 extern uintptr_t g_ai_recruit_region_pick_addr;
 // Skill card level pips: first of the two pip-setter calls (world.EnableThirdSkillLevelPip)
 extern uintptr_t g_skill_pip_site_addr;
+// Character attribute getters: the final level is clamped to at least 1 (world.AllowAttributeLevelZero)
+extern uintptr_t g_attr_clamp_a_addr;
+extern uintptr_t g_attr_clamp_b_addr;
 // UIDLL::HudClanButton (campaign HUD faction button): Initialise entry point and the
 // faction-flag image setter it calls (thiscall, callback in ecx, no arguments).
 extern uintptr_t g_hud_clan_button_init_addr;

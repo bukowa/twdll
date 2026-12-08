@@ -91,6 +91,12 @@
 // setter (push 1 / mov ecx,edi / call setter ; push 2 / mov ecx,edi / call setter), then tests
 // the card state. The setter looks up the component "level<n>" and activates it when the skill
 // level is >= n. The second call (+0x0D) is redirected by world.EnableThirdSkillLevelPip.
+// Character attribute level getter (two variants, one per bonus-value source): level = base +
+// bonus values, then "mov ecx, 1 / cmp eax, ecx / cmovl eax, ecx" clamps it to at least 1. The
+// imm32 of the mov is the minimum; world.AllowAttributeLevelZero lowers it to 0. A: the
+// imm byte is at +10 of the signature; B: at +1. "?" keeps the signatures matching a patched copy.
+#define ATTR_CLAMP_A_SIG "8B 84 85 F8 00 00 00 03 C1 B9 ? 00 00 00 3B C1 5D 0F 4C C1"
+#define ATTR_CLAMP_B_SIG "B9 ? 00 00 00 5F 5E 8B 84 83 FC 02 00 00 03 C5 3B C1 5D 0F 4C C1"
 #define SKILL_PIP_SIG "6A 01 8B CF E8 ? ? ? ? 6A 02 8B CF E8 ? ? ? ? 80 7B 08 00 74 3F"
 #define AI_RECRUIT_REGION_PICK_SIG "FF 74 24 44 FF 36 E8 ? ? ? ? 83 C4 08 8B C8 E8 ? ? ? ? 8B 4E 04 89 4C 24 18 8B 4E 0C 89 4C 24 4C 8B 4E 08 89 4C 24 48 8B 8C 24 88 00 00 00"
 // EMPIREBATTLE::UNIT::calculate_engine_hit_points(card32& current, card32& max) (thiscall):
@@ -140,6 +146,8 @@ uintptr_t          g_settlement_pre_change_hands_addr = 0;
 uintptr_t          g_character_kill_instant_addr = 0;
 uintptr_t          g_ai_recruit_region_pick_addr = 0;
 uintptr_t          g_skill_pip_site_addr = 0;
+uintptr_t          g_attr_clamp_a_addr = 0;
+uintptr_t          g_attr_clamp_b_addr = 0;
 uintptr_t          g_hud_clan_button_init_addr = 0;
 FnHudFactionFlagSetImage g_hud_faction_flag_set_image = nullptr;
 static uintptr_t   g_max_units_init_insn_addr = 0;
@@ -258,6 +266,8 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"EMPIREBATTLE::BUILDING setup (world matrix set)",    (void**)&g_building_world_matrix_set_addr, BUILDING_WORLD_MATRIX_SET_SIG},
     {"EMPIREBATTLE::BUILDING_LITE ctor (world matrix set)", (void**)&g_building_lite_world_matrix_set_addr, BUILDING_LITE_WORLD_MATRIX_SET_SIG},
     {"SHADOW_MAP_VIEW::update_shadow_near_far_distances",  (void**)&g_shadow_near_far_update_addr, SHADOW_NEAR_FAR_UPDATE_SIG},
+    {"Character attribute level getter clamp A",         (void**)&g_attr_clamp_a_addr, ATTR_CLAMP_A_SIG},
+    {"Character attribute level getter clamp B",         (void**)&g_attr_clamp_b_addr, ATTR_CLAMP_B_SIG},
     {"UIDLL::SkillTreeEntry level pip calls",              (void**)&g_skill_pip_site_addr, SKILL_PIP_SIG},
     {"UIDLL::HudClanButton::Initialise",                   (void**)&g_hud_clan_button_init_addr, HUD_CLAN_BUTTON_INIT_SIG},
     {"UIDLL::HudClanButton faction flag set image",        (void**)&g_hud_faction_flag_set_image, HUD_FACTION_FLAG_SET_IMAGE_SIG},
