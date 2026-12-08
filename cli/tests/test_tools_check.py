@@ -34,7 +34,11 @@ from twdll.domain import (
     PeRelocCodePtrRow,
     PseudocodeRow,
     SectionRow,
+    StringEncoding,
+    StringRow,
     WorkspaceContext,
+    XrefKind,
+    XrefRow,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -133,6 +137,27 @@ def _seed_valid_extract_db(tmp_path: Path) -> Path:
                     target_address=Address(0x10001000),
                     source_section=".rdata",
                     target_function_address=Address(0x10001000),
+                )
+            ]
+        )
+        writer.insert_strings_batch(
+            [
+                StringRow(
+                    address=Address(0x10003200),
+                    value="sample_string",
+                    encoding=StringEncoding.ASCII,
+                    byte_length=14,
+                    section_name=".rdata",
+                )
+            ]
+        )
+        writer.insert_xrefs_batch(
+            [
+                XrefRow(
+                    from_address=Address(0x10003100),
+                    to_address=Address(0x10001000),
+                    ref_type=XrefKind.DATA_OFFSET,
+                    from_function_address=None,
                 )
             ]
         )

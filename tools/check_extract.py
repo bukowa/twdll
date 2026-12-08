@@ -200,7 +200,7 @@ def _rule_extract_health(rctx: ExtractCheckContext) -> list[str]:
     if meta.get("completed") != "true":
         failures.append(f"meta.completed={meta.get('completed')!r} (expected 'true')")
 
-    for tbl in ("sections", "functions", "pseudocode"):
+    for tbl in ("sections", "functions", "pseudocode", "strings", "xrefs"):
         cnt = int(rctx.conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
         if cnt == 0:
             failures.append(f"table '{tbl}' is empty")
