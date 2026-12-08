@@ -1,7 +1,7 @@
 # Windows 32-bit Static Analyze and Extract Pipeline
 
 * **Author:** Bukowa
-* **Status:** Proposed
+* **Status:** Implemented
 * **Date:** 2026-12-07
 
 --------------------------------------------------------------------------------

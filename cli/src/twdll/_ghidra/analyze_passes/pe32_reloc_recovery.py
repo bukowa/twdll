@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, cast
 
-from iced_x86 import Decoder, FlowControl
+from iced_x86 import Decoder, FlowControl, OpKind
 
 from twdll._ghidra import runtime
 from twdll.domain import AnalyzePassName, PassStats
@@ -118,8 +118,10 @@ def _load_exec_block_bytes(program: Any) -> list[tuple[int, int, bytes]]:
     return chunks
 
 
-def _collect_highlow_d2e(program: Any) -> tuple[list[tuple[int, int]], list[int]]:
-    """Return `(d2e_pairs, d2e_targets)` for non-exec -> exec `HIGHLOW` relocations.
+def _collect_highlow_relocs(
+    program: Any,
+) -> tuple[list[tuple[int, int]], list[int], dict[int, int]]:
+    """Return `(d2e_pairs, d2e_targets, e2e_by_slot)` for PE32 `HIGHLOW` relocations.
 
     Excludes targets that are themselves `HIGHLOW` relocation slots (embedded pointer tables
     inside executable sections).
@@ -154,14 +156,33 @@ def _collect_highlow_d2e(program: Any) -> tuple[list[tuple[int, int]], list[int]
         if not src_exec and dst_exec and target_va not in reloc_slots
     ]
     d2e_targets = sorted({target_va for _, target_va in d2e_pairs})
-    return d2e_pairs, d2e_targets
+    e2e_by_slot = {
+        slot_va: target_va
+        for slot_va, target_va, src_exec, dst_exec in highlow
+        if src_exec and dst_exec and target_va not in reloc_slots
+    }
+    return d2e_pairs, d2e_targets, e2e_by_slot
 
 
-def _find_direct_branch_gaps(
+def _match_e2e_imm32_target(insn: Any, e2e_by_slot: dict[int, int]) -> int | None:
+    """Return relocated exec target VA when `insn` carries a `.text->.text` `IMMEDIATE32`."""
+    if not e2e_by_slot:
+        return None
+    if insn.op0_kind == OpKind.IMMEDIATE32 or insn.op1_kind == OpKind.IMMEDIATE32:
+        imm_val = int(insn.immediate32) & 0xFFFFFFFF
+        ip_va = int(insn.ip)
+        for off in range(1, int(insn.len)):
+            if e2e_by_slot.get(ip_va + off) == imm_val:
+                return imm_val
+    return None
+
+
+def _find_direct_branch_and_imm_gaps(
     program: Any,
     exec_blocks: Sequence[tuple[int, int, bytes]],
-) -> tuple[set[int], set[int]]:
-    """Find direct near `CALL` (excluding `call $+5`) and `JMP`/`Jcc` targets missing closure."""
+    e2e_by_slot: dict[int, int],
+) -> tuple[set[int], set[int], set[int], list[tuple[int, int]]]:
+    """Find direct near `CALL`/`JMP`/`Jcc` gaps and `.text->.text` `IMMEDIATE32` code targets."""
     fm = program.getFunctionManager()
     listing = program.getListing()
     addr_space = program.getAddressFactory().getDefaultAddressSpace()
@@ -192,14 +213,26 @@ def _find_direct_branch_gaps(
     branch_candidates: list[tuple[int, int]] = []
     missing_call_targets: set[int] = set()
     missing_branch_targets: set[int] = set()
+    missing_e2e_imm_targets: set[int] = set()
+    e2e_imm_edges: list[tuple[int, int]] = []
 
     for lo, hi in merged_bodies:
         chunk = _slice_block_bytes(exec_blocks, lo, hi)
         if not chunk:
             continue
         for insn in Decoder(32, chunk, ip=lo):
+            if insn.is_invalid:
+                continue
             ip_va = int(insn.ip)
             decoded_starts.add(ip_va)
+            imm_target = _match_e2e_imm32_target(insn, e2e_by_slot)
+            if (
+                imm_target is not None
+                and listing.getInstructionAt(addr_space.getAddress(ip_va)) is not None
+            ):
+                e2e_imm_edges.append((ip_va, imm_target))
+                if fm.getFunctionContaining(addr_space.getAddress(imm_target)) is None:
+                    missing_e2e_imm_targets.add(imm_target)
             fc = insn.flow_control
             target = int(insn.near_branch_target)
             if target == 0:
@@ -223,7 +256,7 @@ def _find_direct_branch_gaps(
         if listing.getInstructionAt(t_addr) is None or fm.getFunctionContaining(t_addr) is None:
             missing_branch_targets.add(target)
 
-    # Also close direct branches originating from loose instructions outside any function body.
+    # Also close direct branches and imm32 code refs from loose instructions outside any function.
     addr_set_cls = program.getMemory().getLoadedAndInitializedAddressSet()
     for start, end, _ in exec_blocks:
         if end <= start:
@@ -239,6 +272,13 @@ def _find_direct_branch_gaps(
             if not chunk:
                 continue
             insn = Decoder(32, chunk, ip=src_va).decode()
+            if insn.is_invalid:
+                continue
+            imm_target = _match_e2e_imm32_target(insn, e2e_by_slot)
+            if imm_target is not None:
+                e2e_imm_edges.append((src_va, imm_target))
+                if fm.getFunctionContaining(addr_space.getAddress(imm_target)) is None:
+                    missing_e2e_imm_targets.add(imm_target)
             fc = insn.flow_control
             target = int(insn.near_branch_target)
             if target == 0:
@@ -254,7 +294,7 @@ def _find_direct_branch_gaps(
                 ):
                     missing_branch_targets.add(target)
 
-    return missing_call_targets, missing_branch_targets
+    return missing_call_targets, missing_branch_targets, missing_e2e_imm_targets, e2e_imm_edges
 
 
 def run_pe32_reloc_recovery(
@@ -264,10 +304,10 @@ def run_pe32_reloc_recovery(
 ) -> PassStats:
     """Recover PE32 `.reloc` code targets, direct branch targets, and missing `DATA` xrefs."""
     started = time.monotonic()
-    d2e_pairs, d2e_targets = _collect_highlow_d2e(program)
+    d2e_pairs, d2e_targets, e2e_by_slot = _collect_highlow_relocs(program)
     exec_blocks = _load_exec_block_bytes(program)
 
-    if not d2e_targets and not exec_blocks:
+    if not d2e_targets and not e2e_by_slot and not exec_blocks:
         return PassStats(
             pass_name=AnalyzePassName.PE32_RELOC_RECOVERY,
             duration_seconds=round(time.monotonic() - started, 3),
@@ -276,6 +316,7 @@ def run_pe32_reloc_recovery(
                 ("cleared_data", 0),
                 ("disasm_seeds", 0),
                 ("d2e_functions_created", 0),
+                ("e2e_imm_functions_created", 0),
                 ("branch_functions_created", 0),
                 ("xrefs_added", 0),
             ),
@@ -297,8 +338,10 @@ def run_pe32_reloc_recovery(
     total_cleared = 0
     total_disasm_seeds = 0
     total_d2e_fns = 0
+    total_e2e_imm_fns = 0
     total_branch_fns = 0
     xrefs_added = 0
+    converged_e2e_edges: list[tuple[int, int]] = []
 
     tx_id = program.startTransaction("PE32 relocation and direct-branch recovery")
     committed = False
@@ -308,6 +351,7 @@ def run_pe32_reloc_recovery(
             rnd_cleared = 0
             rnd_disasm = 0
             rnd_d2e_fns = 0
+            rnd_e2e_imm_fns = 0
             rnd_branch_fns = 0
 
             if rnd == 1 and d2e_targets:
@@ -338,9 +382,12 @@ def run_pe32_reloc_recovery(
                     ):
                         rnd_d2e_fns += 1
 
-            missing_calls, missing_branches = _find_direct_branch_gaps(program, exec_blocks)
+            missing_calls, missing_branches, missing_e2e_imm, e2e_imm_edges = (
+                _find_direct_branch_and_imm_gaps(program, exec_blocks, e2e_by_slot)
+            )
+            converged_e2e_edges = e2e_imm_edges
             branch_seeds = address_set_cls()
-            for va in sorted(missing_calls):
+            for va in sorted(missing_calls | missing_e2e_imm):
                 addr = addr_space.getAddress(va)
                 if listing.getInstructionAt(addr) is None:
                     data = listing.getDefinedDataContaining(addr)
@@ -363,6 +410,14 @@ def run_pe32_reloc_recovery(
                     program, task_monitor_cls.DUMMY
                 )
 
+            for va in sorted(missing_e2e_imm):
+                addr = addr_space.getAddress(va)
+                if (
+                    listing.getInstructionAt(addr) is not None
+                    and fm.getFunctionContaining(addr) is None
+                    and bool(create_fn_cmd_cls(addr).applyTo(program, task_monitor_cls.DUMMY))
+                ):
+                    rnd_e2e_imm_fns += 1
             for va in sorted(missing_calls):
                 addr = addr_space.getAddress(va)
                 if (
@@ -383,13 +438,20 @@ def run_pe32_reloc_recovery(
             total_cleared += rnd_cleared
             total_disasm_seeds += rnd_disasm
             total_d2e_fns += rnd_d2e_fns
+            total_e2e_imm_fns += rnd_e2e_imm_fns
             total_branch_fns += rnd_branch_fns
 
-            if rnd_cleared == 0 and rnd_disasm == 0 and rnd_d2e_fns == 0 and rnd_branch_fns == 0:
+            if (
+                rnd_cleared == 0
+                and rnd_disasm == 0
+                and rnd_d2e_fns == 0
+                and rnd_e2e_imm_fns == 0
+                and rnd_branch_fns == 0
+            ):
                 break
 
-        for slot_va, target_va in d2e_pairs:
-            s_addr = addr_space.getAddress(slot_va)
+        for src_va, target_va in (*d2e_pairs, *sorted(set(converged_e2e_edges))):
+            s_addr = addr_space.getAddress(src_va)
             t_addr = addr_space.getAddress(target_va)
             exists = False
             for ref in _iter_java_or_py(rm.getReferencesFrom(s_addr)):
@@ -415,6 +477,7 @@ def run_pe32_reloc_recovery(
             ("cleared_data", total_cleared),
             ("disasm_seeds", total_disasm_seeds),
             ("d2e_functions_created", total_d2e_fns),
+            ("e2e_imm_functions_created", total_e2e_imm_fns),
             ("branch_functions_created", total_branch_fns),
             ("xrefs_added", xrefs_added),
         ),

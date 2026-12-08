@@ -29,12 +29,13 @@ from twdll.domain import (
 
 _MIN_DECOMPILE_PAYLOAD_MB = 512
 _BATCH_SIZE = 500
+_DEFAULT_RETRY_TIMEOUT_SECONDS = 600
 
 
 @dataclass(frozen=True, slots=True)
 class DecompileOptions:
     timeout_seconds: int = 30
-    retry_timeout_seconds: int = 90
+    retry_timeout_seconds: int = _DEFAULT_RETRY_TIMEOUT_SECONDS
     recycle_every: int = 2000
     max_workers: int = 1
     max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB
@@ -387,7 +388,7 @@ def run_pseudocode(
     on_progress: ProgressCallback = noop_progress,
     max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB,
     decompile_timeout: int = 30,
-    min_retry_timeout: int = 0,
+    min_retry_timeout: int = _DEFAULT_RETRY_TIMEOUT_SECONDS,
 ) -> PassStats:
     """Extract decompiled pseudocode for all staged `functions` rows into `writer`."""
     stats = runtime.StatsCollector(ExtractPassName.PSEUDOCODE)

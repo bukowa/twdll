@@ -10,11 +10,6 @@
 
 ## 2. Active Stage 2.5 Queue
 
-- [ ] **[B1]** Measure raw PE32 Ghidra baseline and harden `tools/check_analyze.py` across all 3 physical reachability channels (exports/entry/TLS, data + `.text` `IMAGE_REL_BASED_HIGHLOW` `.reloc` targets landing on function entry points, transitive `CALL`/`JMP` closure, `0` overlaps, and `.text` byte accounting).
-- [ ] **[B2]** Empirically benchmark Windows 32-bit `ANALYZER_PROFILES`.
-- [ ] **[B3]** Implement address-free PE32 function and `.reloc` `switch` jump-table recovery pass(es) in `_ghidra/analyze_passes/` passing `./tools/check analyze` across all 3 PE32 targets.
-- [ ] **[B4]** Implement single-binary PE32 physical extractors (`.reloc` vtables, `C2 imm16` `callee_pop_bytes`, function exit kinds) paired with `@extract_rule` gates.
-- [ ] **[B5]** Run full 3-game PE32 `analyze` + `extract` + `./tools/check` (`0` violations) and record `SHA256`-backed censuses in `docs/re/<binary>/analysis.md`.
 - [ ] **[C1]** Ship read-only `twdll sql` (CLI) attaching completed `.twdll/extract/<binary>.sqlite` files via `?mode=ro` with `PRAGMA query_only = ON`, `set_authorizer` SELECT-only allowlist, timeout, and row cap.
 
 ## 3. Shelved Post-Extract Plans (`docs/plans/`)
@@ -38,7 +33,7 @@
 ## 5. Decisions That Still Hold
 
 1. **Ghidra-Only Toolchain:** No IDA support (`--decompiler`, `.i64`); `twdll init` provisions portable Ghidra 12.2, Temurin JDK 25, and Rust 1.95 automatically.
-2. **19-Table `STRICT` SQLite Schema:** 7 core + 12 `dwarf_*` tables enforce `STRICT`, domain `CHECK`s, `PRAGMA foreign_keys = OFF` during staging bulk loads, and atomic `PRAGMA foreign_key_check` before promotion. No speculative tables until empirically driven.
+2. **`STRICT` SQLite Schema (7 Core + 12 `dwarf_*` + 3 `pe_*`):** All tables enforce `STRICT`, domain `CHECK`s, `PRAGMA foreign_keys = OFF` during staging bulk loads, and atomic `PRAGMA foreign_key_check` before promotion. No speculative tables until empirically driven.
 3. **Zero-Token Verification:** `./tools/check [all|py|rust|docs|binaries|analyze|extract]` is the sole definition of done.
 
 ## 6. Rejected Paths (Do Not Revisit Without New Evidence)

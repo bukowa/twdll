@@ -1150,3 +1150,134 @@ def test_check_extract_rejects_non_external_function_in_non_exec_section(
     assert passed is False
     assert "[FAIL] function_section_bounds" in out
     assert "non-exec or uninitialized sections" in out
+
+
+def test_pe32_reloc_text_imm32_defined_checks_imm_and_ignores_mem_disp() -> None:
+    check_analyze = _load_tool_module("check_analyze")
+    base = 0x10001000
+    # +0x00: push 0x10001020 (68 20 10 00 10)          -> IMMEDIATE32 callback target
+    # +0x05: jmp [eax*4 + 0x10001030] (ff 24 85 ...)   -> MEMORY disp32 switch table (ignored)
+    # +0x20: ret (c3)
+    code = bytearray(b"\x90" * 0x40)
+    code[0x00:0x05] = b"\x68" + (base + 0x20).to_bytes(4, "little")
+    code[0x05:0x0C] = b"\xff\x24\x85" + (base + 0x30).to_bytes(4, "little")
+    code[0x20:0x21] = b"\xc3"
+    e2e_by_slot = {
+        base + 0x01: base + 0x20,
+        base + 0x08: base + 0x30,
+    }
+    sec_bytes = [(base, base + len(code), bytes(code))]
+
+    class _AddrSet:
+        def __init__(self, addrs: set[int] | None = None) -> None:
+            self.addrs: set[int] = set(addrs or ())
+
+        def clear(self) -> None:
+            self.addrs.clear()
+
+        def add(self, item: object) -> None:
+            if isinstance(item, _AddrSet):
+                self.addrs.update(item.addrs)
+            elif hasattr(item, "getAddressRanges"):
+                for r in item.getAddressRanges():  # type: ignore[union-attr]
+                    self.addrs.update(
+                        range(r.getMinAddress().getOffset(), r.getMaxAddress().getOffset() + 1)
+                    )
+
+        def intersectRange(self, lo: object, hi: object) -> _AddrSet:
+            return _AddrSet(
+                {a for a in self.addrs if lo.getOffset() <= a <= hi.getOffset()}  # type: ignore[union-attr]
+            )
+
+        def subtract(self, other: _AddrSet) -> _AddrSet:
+            return _AddrSet(self.addrs - other.addrs)
+
+    class _ImmProgram(_FakeProgram):
+        def __init__(
+            self,
+            funcs: list[_FakeFunction],
+            insns: list[_FakeInstruction],
+            base_va: int,
+            data: bytes,
+        ) -> None:
+            super().__init__(funcs, insns, base_va, data)
+            self._imm_insns = insns
+
+        def getAddressFactory(self) -> object:
+            af = super().getAddressFactory()
+            af.getAddressSet = lambda _lo, _hi: _AddrSet()  # type: ignore[attr-defined]
+            return af
+
+        def getMemory(self) -> object:
+            mem = super().getMemory()
+            mem.getLoadedAndInitializedAddressSet = lambda: _AddrSet(  # type: ignore[attr-defined]
+                set(range(base, base + len(code)))
+            )
+            return mem
+
+        def getListing(self) -> object:
+            listing = super().getListing()
+            listing.getInstructions = lambda aset, _fwd: [  # type: ignore[attr-defined]
+                ins for ins in self._imm_insns if ins.getMinAddress().getOffset() in aset.addrs
+            ]
+            return listing
+
+    ok_insns = [
+        _FakeInstruction(base + 0x00, bytes(code[0x00:0x05])),
+        _FakeInstruction(base + 0x05, bytes(code[0x05:0x0C])),
+        _FakeInstruction(base + 0x20, b"\xc3"),
+    ]
+    ok_funcs = [
+        _FakeFunction(base + 0x00, "caller", [(base + 0x00, base + 0x0C)]),
+        _FakeFunction(base + 0x20, "cb", [(base + 0x20, base + 0x21)]),
+    ]
+    ok_prog = _ImmProgram(ok_funcs, ok_insns, base, bytes(code))
+    assert (
+        check_analyze._check_pe32_reloc_text_imm32_defined(
+            ok_prog, e2e_by_slot, sec_bytes_map=sec_bytes
+        )
+        == []
+    )
+
+    bad_prog = _ImmProgram([ok_funcs[0]], ok_insns[:2], base, bytes(code))
+    failures = check_analyze._check_pe32_reloc_text_imm32_defined(
+        bad_prog, e2e_by_slot, sec_bytes_map=sec_bytes
+    )
+    assert len(failures) == 2
+    assert "0x10001020" in failures[0]
+    assert "0x10001030" not in failures[0]
+
+
+def test_check_extract_halt_baddata_allows_truncated_jumptable_but_rejects_real(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_extract = _load_tool_module("check_extract")
+    check_fn = cast("_CheckExtractFn", check_extract.check_single_extract_db)
+    ctx = WorkspaceContext.from_root(tmp_path)
+    db_path = _seed_valid_extract_db(tmp_path)
+
+    # Verified upstream Ghidra negatively-biased 1-based jumptable truncation quirk passes.
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "UPDATE pseudocode SET c_code = ? WHERE function_address = ?",
+            (
+                "/* WARNING (jumptable): Sanity check requires truncation of jumptable */\n"
+                "void FUN_10001000(void) { halt_baddata(); }",
+                0x10001000,
+            ),
+        )
+        conn.commit()
+    assert check_fn(ctx, db_path, BINARY_SPECS[BinaryName.ROME2_WINDOWS_32]) is True
+    capsys.readouterr()
+
+    # Genuine halt_baddata without jumptable truncation still fails extract_health.
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "UPDATE pseudocode SET c_code = ? WHERE function_address = ?",
+            ("void FUN_10001000(void) { halt_baddata(); }", 0x10001000),
+        )
+        conn.commit()
+    assert check_fn(ctx, db_path, BINARY_SPECS[BinaryName.ROME2_WINDOWS_32]) is False
+    out = capsys.readouterr().out
+    assert "[FAIL] extract_health" in out
+    assert "halt_baddata" in out

@@ -530,3 +530,28 @@ def test_run_pe32_metadata_extracts_imports_relocs_and_exits(tmp_path: Path) -> 
     assert captured_exits[1] == PeFunctionExitRow(
         Address(text_base + 0x10), 0, None, False, False, True, True
     )
+
+
+def test_run_pseudocode_defaults_retry_timeout_to_600s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_options: list[pseudocode_mod.DecompileOptions] = []
+
+    def _fake_iter(
+        _program: object,
+        _addrs: object,
+        options: pseudocode_mod.DecompileOptions,
+        **_kwargs: object,
+    ) -> list[object]:
+        seen_options.append(options)
+        return []
+
+    monkeypatch.setattr(pseudocode_mod, "iter_pseudocode", _fake_iter)
+    writer = MagicMock()
+    writer.load_function_addresses.return_value = [Address(0x10001000)]
+
+    pseudocode_mod.run_pseudocode(MagicMock(), writer, WorkspaceContext.from_root(tmp_path))
+
+    assert len(seen_options) == 1
+    assert seen_options[0].timeout_seconds == 30
+    assert seen_options[0].retry_timeout_seconds == 600

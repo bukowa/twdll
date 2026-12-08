@@ -555,20 +555,25 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
 ) -> None:
     text_base = 0x10001000
     rdata_base = 0x10002000
-    # Layout in .text (0x10001000..0x10001040):
+    # Layout in .text (0x10001000..0x10001060):
     # +0x00: embedded reloc slot (pointer table in .text -> must be skipped!)
     # +0x10: d2e target fn (not disassembled yet):
-    #        call $+5 (e8 00 00 00 00) -> exempted
-    #        call +0x20 (e8 06 00 00 00) -> blocked by undefined1 at +0x20
-    #        jmp  +0x28 (eb 0c)          -> loose insn at +0x28
-    # +0x20: blocked CALL target: ret (c3)
+    #        call $+5 (e8 00 00 00 00)                 -> exempted
+    #        call +0x30 (e8 16 00 00 00)               -> blocked by undefined1 at +0x30
+    #        push imm32 (+0x40) (68 40 10 00 10)       -> e2e imm32 callback at +0x40
+    #        jmp [eax*4 + 0x10001050] (ff 24 85 ...)   -> memory disp32 switch table -> skipped!
     # +0x28: loose JMP target: ret (c3)
-    text_bytes = bytearray(b"\x90" * 0x40)
+    # +0x30: blocked CALL target: jmp +0x28 (eb f6)
+    # +0x40: e2e imm32 callback target: ret (c3)
+    # +0x50: switch jump-table data (not an imm32 target)
+    text_bytes = bytearray(b"\x90" * 0x60)
     text_bytes[0x10:0x15] = b"\xe8\x00\x00\x00\x00"
-    text_bytes[0x15:0x1A] = b"\xe8\x06\x00\x00\x00"
-    text_bytes[0x1A:0x1C] = b"\xeb\x0c"
-    text_bytes[0x20:0x21] = b"\xc3"
+    text_bytes[0x15:0x1A] = b"\xe8\x16\x00\x00\x00"
+    text_bytes[0x1A:0x1F] = b"\x68" + (text_base + 0x40).to_bytes(4, "little")
+    text_bytes[0x1F:0x26] = b"\xff\x24\x85" + (text_base + 0x50).to_bytes(4, "little")
     text_bytes[0x28:0x29] = b"\xc3"
+    text_bytes[0x30:0x32] = b"\xeb\xf6"
+    text_bytes[0x40:0x41] = b"\xc3"
 
     class _Addr:
         def __init__(self, va: int) -> None:
@@ -724,21 +729,25 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
         text_base + 0x00: rdata_base + 0x10,  # makes text_base+0x00 itself a reloc slot
         rdata_base + 0x04: text_base + 0x10,  # valid d2e target (needs disasm + fn + xref)
         rdata_base + 0x08: text_base + 0x10,  # duplicate target, already has xref
+        text_base + 0x1B: text_base + 0x40,  # e2e IMMEDIATE32 in push -> recover fn + xref!
+        text_base + 0x22: text_base + 0x50,  # e2e MEMORY disp32 in jmp [eax*4+disp] -> skip!
     }
     relocs = [_Reloc(slot, 3) for slot in reloc_targets] + [_Reloc(rdata_base + 0x0C, 0)]
 
     insns: dict[int, _InsnUnit] = {text_base + 0x28: _InsnUnit(text_base + 0x28, 1)}
     defined_data: dict[int, _DataUnit] = {
         text_base + 0x10: _DataUnit("string", text_base + 0x10, text_base + 0x15),
-        text_base + 0x20: _DataUnit("undefined1", text_base + 0x20),
+        text_base + 0x30: _DataUnit("undefined1", text_base + 0x30),
     }
     funcs: dict[int, _Func] = {}
     mem_refs: dict[int, list[int]] = {rdata_base + 0x08: [text_base + 0x10]}
 
     fn_spans = {
-        text_base + 0x10: set(range(text_base + 0x10, text_base + 0x1C)),
-        text_base + 0x20: {text_base + 0x20},
+        text_base + 0x10: set(range(text_base + 0x10, text_base + 0x26)),
         text_base + 0x28: {text_base + 0x28},
+        text_base + 0x30: set(range(text_base + 0x30, text_base + 0x32)),
+        text_base + 0x40: {text_base + 0x40},
+        text_base + 0x50: {text_base + 0x50},  # must NOT be created!
     }
 
     class _DisasmCmd:
@@ -750,9 +759,14 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
                 if va == text_base + 0x10:
                     insns[text_base + 0x10] = _InsnUnit(text_base + 0x10, 5)
                     insns[text_base + 0x15] = _InsnUnit(text_base + 0x15, 5)
-                    insns[text_base + 0x1A] = _InsnUnit(text_base + 0x1A, 2)
-                elif va == text_base + 0x20:
-                    insns[text_base + 0x20] = _InsnUnit(text_base + 0x20, 1)
+                    insns[text_base + 0x1A] = _InsnUnit(text_base + 0x1A, 5)
+                    insns[text_base + 0x1F] = _InsnUnit(text_base + 0x1F, 7)
+                elif va == text_base + 0x30:
+                    insns[text_base + 0x30] = _InsnUnit(text_base + 0x30, 2)
+                elif va == text_base + 0x40:
+                    insns[text_base + 0x40] = _InsnUnit(text_base + 0x40, 1)
+                elif va == text_base + 0x50:
+                    insns[text_base + 0x50] = _InsnUnit(text_base + 0x50, 1)
             return True
 
     class _CreateFnCmd:
@@ -791,14 +805,14 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
             mem.getBlocks.return_value = [text_block, rdata_block]
             mem.getBlock.side_effect = lambda a: (
                 text_block
-                if text_base <= a.getOffset() < text_base + 0x40
+                if text_base <= a.getOffset() < text_base + 0x60
                 else rdata_block
                 if rdata_base <= a.getOffset() < rdata_base + 0x20
                 else None
             )
             mem.getInt.side_effect = lambda a: reloc_targets[a.getOffset()]
             mem.getLoadedAndInitializedAddressSet.return_value = _AddrSet(
-                set(range(text_base, text_base + 0x40))
+                set(range(text_base, text_base + 0x60))
             )
             return mem
 
@@ -869,15 +883,17 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
 
     assert prog.committed is True
     assert stats.pass_name == AnalyzePassName.PE32_RELOC_RECOVERY
-    # text_base+0x00 (reloc slot in .text) skipped; +0x10 (string cleared),
-    # +0x20 (undefined1 cleared), +0x28 recovered.
-    assert set(funcs) == {text_base + 0x10, text_base + 0x20, text_base + 0x28}
+    # text_base+0x00 (reloc slot in .text) and +0x50 (memory disp32 switch table) skipped;
+    # +0x10 (string cleared), +0x30 (undefined1 cleared), +0x28 (jmp), +0x40 (imm32) recovered.
+    assert set(funcs) == {text_base + 0x10, text_base + 0x28, text_base + 0x30, text_base + 0x40}
     assert counts["cleared_data"] == 2
     assert counts["d2e_functions_created"] == 1
+    assert counts["e2e_imm_functions_created"] == 1
     assert counts["branch_functions_created"] == 2
-    assert counts["xrefs_added"] == 1
+    assert counts["xrefs_added"] == 2
     assert mem_refs[rdata_base + 0x04] == [text_base + 0x10]
     assert mem_refs[rdata_base + 0x08] == [text_base + 0x10]
+    assert mem_refs[text_base + 0x1A] == [text_base + 0x40]
 
     # Pointer types like "undefined *" must never be treated as clearable blocking data.
     from twdll._ghidra.analyze_passes.pe32_reloc_recovery import _is_clearable_blocking_data

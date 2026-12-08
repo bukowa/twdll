@@ -17,7 +17,7 @@ from _pe32 import Pe32Info, inspect_pe32_file
 from elftools.elf.constants import SH_FLAGS
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
-from iced_x86 import Decoder, FlowControl, Mnemonic
+from iced_x86 import Decoder, FlowControl, Mnemonic, OpKind
 from twdll._ghidra import open_ghidra_program_readonly, start_ghidra
 from twdll.domain import (
     BINARY_SPECS,
@@ -798,6 +798,130 @@ def _rule_pe32_direct_branch_closure(
     )
     sec_bytes_map = _load_exec_section_bytes(actx.binary_path, binary_sections)
     return _check_pe32_direct_branch_closure(program, sec_bytes_map=sec_bytes_map)
+
+
+def _check_pe32_reloc_text_imm32_defined(
+    program: Any,
+    e2e_by_slot: dict[int, int],
+    *,
+    sec_bytes_map: Sequence[tuple[int, int, bytes]],
+) -> list[str]:
+    """Verify every `.text->.text` `IMMEDIATE32` reloc target is defined inside a function."""
+    if not e2e_by_slot:
+        return []
+    fm = program.getFunctionManager()
+    listing = program.getListing()
+    addr_space = program.getAddressFactory().getDefaultAddressSpace()
+
+    body_intervals: list[tuple[int, int]] = []
+    zero_addr = addr_space.getAddress(0)
+    body_set = program.getAddressFactory().getAddressSet(zero_addr, zero_addr)
+    body_set.clear()
+
+    for fn in _iter_java_or_py(fm.getFunctions(True)):
+        if bool(fn.isExternal()):
+            continue
+        body = fn.getBody()
+        body_set.add(body)
+        for r in _iter_java_or_py(body.getAddressRanges()):
+            lo = int(r.getMinAddress().getOffset())
+            hi = int(r.getMaxAddress().getOffset()) + 1
+            if hi > lo:
+                body_intervals.append((lo, hi))
+
+    merged_bodies = _merge_intervals(body_intervals)
+    imm_targets: set[int] = set()
+
+    def _collect_imm(insn: Any, *, confirm_src: bool) -> None:
+        if insn.is_invalid:
+            return
+        if insn.op0_kind == OpKind.IMMEDIATE32 or insn.op1_kind == OpKind.IMMEDIATE32:
+            imm_val = int(insn.immediate32) & 0xFFFFFFFF
+            ip_va = int(insn.ip)
+            if any(
+                e2e_by_slot.get(ip_va + off) == imm_val
+                for off in range(1, int(insn.len))
+            ):
+                if (
+                    confirm_src
+                    and listing.getInstructionAt(addr_space.getAddress(ip_va)) is None
+                ):
+                    return
+                imm_targets.add(imm_val)
+
+    for lo, hi in merged_bodies:
+        chunk = _slice_sec_bytes(sec_bytes_map, lo, hi)
+        if not chunk:
+            continue
+        for insn in Decoder(32, chunk, ip=lo):
+            _collect_imm(insn, confirm_src=True)
+
+    addr_set_cls = program.getMemory().getLoadedAndInitializedAddressSet()
+    for start, end, _ in sec_bytes_map:
+        if end <= start:
+            continue
+        sec_set = addr_set_cls.intersectRange(
+            addr_space.getAddress(start), addr_space.getAddress(end - 1)
+        )
+        uncovered = sec_set.subtract(body_set)
+        for cu in _iter_java_or_py(listing.getInstructions(uncovered, True)):
+            src_va = int(cu.getMinAddress().getOffset())
+            cu_len = int(cu.getLength())
+            chunk = _slice_sec_bytes(sec_bytes_map, src_va, src_va + cu_len)
+            if not chunk:
+                continue
+            _collect_imm(Decoder(32, chunk, ip=src_va).decode(), confirm_src=False)
+
+    missing_insn: list[int] = []
+    missing_func: list[int] = []
+    for va in sorted(imm_targets):
+        addr = addr_space.getAddress(va)
+        if listing.getInstructionAt(addr) is None:
+            missing_insn.append(va)
+        if fm.getFunctionContaining(addr) is None:
+            missing_func.append(va)
+
+    failures: list[str] = []
+    if missing_insn:
+        sample = [hex(x) for x in missing_insn[:8]]
+        failures.append(
+            f"{len(missing_insn)}/{len(imm_targets)} exec->exec IMMEDIATE32 HIGHLOW target(s) "
+            f"lack a defined Ghidra instruction: {sample}"
+        )
+    if missing_func:
+        sample = [hex(x) for x in missing_func[:8]]
+        failures.append(
+            f"{len(missing_func)}/{len(imm_targets)} exec->exec IMMEDIATE32 HIGHLOW target(s) "
+            f"not inside any Ghidra function: {sample}"
+        )
+    return failures
+
+
+@analyze_rule(
+    "pe32_reloc_text_imm32_defined",
+    arch=BinaryArch.PE32,
+    requires_program=True,
+)
+def _rule_pe32_reloc_text_imm32_defined(
+    actx: AnalyzeCheckContext, program: Any | None
+) -> list[str]:
+    assert program is not None
+    pe_info = _get_pe32_info(actx.binary_path)
+    reloc_slots = {reloc.slot_va for reloc in pe_info.relocs}
+    e2e_by_slot = {
+        reloc.slot_va: reloc.target_va
+        for reloc in pe_info.relocs
+        if reloc.source_is_exec
+        and reloc.target_is_exec
+        and reloc.target_va not in reloc_slots
+    }
+    binary_sections = _extract_binary_sections(
+        actx.spec, actx.binary_path, pe_info=pe_info
+    )
+    sec_bytes_map = _load_exec_section_bytes(actx.binary_path, binary_sections)
+    return _check_pe32_reloc_text_imm32_defined(
+        program, e2e_by_slot, sec_bytes_map=sec_bytes_map
+    )
 
 
 def _check_pe32_ret_imm16_boundary_consistency(

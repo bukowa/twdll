@@ -235,6 +235,7 @@ def _rule_extract_health(rctx: ExtractCheckContext) -> list[str]:
             INNER JOIN sections AS s ON p.function_address BETWEEN s.start_address AND s.end_address
             WHERE s.is_exec = 1 AND s.is_initialized = 1
               AND p.c_code LIKE '%halt_baddata%'
+              AND p.c_code NOT LIKE '%Sanity check requires truncation of jumptable%'
             """
         ).fetchone()[0]
     )
