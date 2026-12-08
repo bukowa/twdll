@@ -292,7 +292,7 @@ def _build_enriched_ghidra_project(
 
     with tempfile.TemporaryDirectory(prefix="twdll_dwarf_enrich_") as tmp_str:
         tmp_db = Path(tmp_str) / f"{binary.value}.sqlite"
-        database.init_extract_staging_db(tmp_db, include_dwarf=spec.has_dwarf)
+        database.init_extract_staging_db(tmp_db, spec=spec)
         if spec.has_dwarf:
             _run_dwarf_exporter(ctx, binary, tmp_db, prefix, on_progress)
         with open_ghidra_program_copy(
@@ -324,7 +324,7 @@ def _extract_single_binary(
 
     started = time.monotonic()
     _emit(on_progress, f"{prefix}: extracting...", completed=index - 1, total=total)
-    database.init_extract_staging_db(staging_path, include_dwarf=spec.has_dwarf)
+    database.init_extract_staging_db(staging_path, spec=spec)
     if spec.has_dwarf:
         _run_dwarf_exporter(ctx, binary, staging_path, prefix, on_progress)
 

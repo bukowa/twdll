@@ -14,8 +14,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from _pe32 import inspect_pe32_file
 from elftools.elf.constants import SH_FLAGS
 from elftools.elf.elffile import ELFFile
+from iced_x86 import Decoder, Mnemonic
 from twdll._ghidra.runtime import make_category_path, split_cpp_namespace
 from twdll.domain import (
     BINARY_SPECS,
@@ -28,6 +30,11 @@ from twdll.domain import (
 
 _VALID_ABI_CLASSES = frozenset(
     {"int", "sse", "int,int", "sse,sse", "sse,int", "int,sse", "memory"}
+)
+_PE32_TABLES = (
+    "pe_imports",
+    "pe_function_exits",
+    "pe_reloc_code_ptrs",
 )
 _DWARF_TABLES = (
     "dwarf_units",
@@ -285,6 +292,168 @@ def _rule_function_section_bounds(rctx: ExtractCheckContext) -> list[str]:
     )
     if outside_sec > 0:
         failures.append(f"{outside_sec} functions lie outside all recorded sections")
+
+    non_exec_or_uninit = int(
+        rctx.conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM functions AS f
+            INNER JOIN sections AS s
+                ON f.address BETWEEN s.start_address AND s.end_address
+            WHERE s.name != 'EXTERNAL'
+              AND (s.is_exec = 0 OR s.is_initialized = 0)
+            """
+        ).fetchone()[0]
+    )
+    if non_exec_or_uninit > 0:
+        failures.append(
+            f"{non_exec_or_uninit} non-EXTERNAL functions lie in non-exec or uninitialized sections"
+        )
+    return failures
+
+
+@extract_rule(
+    "pe32_tables_and_physics",
+    arch=BinaryArch.PE32,
+    requires_extract=True,
+)
+def _rule_pe32_tables_and_physics(rctx: ExtractCheckContext) -> list[str]:
+    failures: list[str] = []
+    existing_tables = {
+        str(row[0])
+        for row in rctx.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        ).fetchall()
+    }
+    missing_tables = [tbl for tbl in _PE32_TABLES if tbl not in existing_tables]
+    if missing_tables:
+        return [f"missing PE32 tables: {missing_tables}"]
+
+    for tbl in _PE32_TABLES:
+        cnt = int(rctx.conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+        if cnt == 0:
+            failures.append(f"PE32 table '{tbl}' is empty")
+
+    fn_cnt = int(rctx.conn.execute("SELECT COUNT(*) FROM functions").fetchone()[0])
+    exit_cnt = int(
+        rctx.conn.execute("SELECT COUNT(*) FROM pe_function_exits").fetchone()[0]
+    )
+    if exit_cnt != fn_cnt:
+        failures.append(
+            f"pe_function_exits conservation mismatch: COUNT={exit_cnt} != functions={fn_cnt}"
+        )
+
+    null_reloc_fn = int(
+        rctx.conn.execute(
+            "SELECT COUNT(*) FROM pe_reloc_code_ptrs WHERE target_function_address IS NULL"
+        ).fetchone()[0]
+    )
+    if null_reloc_fn > 0:
+        failures.append(
+            f"{null_reloc_fn} pe_reloc_code_ptrs rows have NULL target_function_address"
+        )
+
+    staged_path = rctx.binary_path
+    if staged_path is None or not staged_path.is_file():
+        return failures
+
+    pe_info = inspect_pe32_file(staged_path)
+
+    # 1. Exact IAT slot parity
+    db_iat_slots = {
+        int(row[0])
+        for row in rctx.conn.execute(
+            "SELECT iat_slot_address FROM pe_imports"
+        ).fetchall()
+    }
+    pe_iat_slots = {imp.iat_slot_va for imp in pe_info.imports}
+    if db_iat_slots != pe_iat_slots:
+        missing_iat = sorted(pe_iat_slots - db_iat_slots)
+        extra_iat = sorted(db_iat_slots - pe_iat_slots)
+        failures.append(
+            f"pe_imports IAT mismatch vs PE32: missing={len(missing_iat)} "
+            f"({[hex(x) for x in missing_iat[:5]]}), extra={len(extra_iat)} "
+            f"({[hex(x) for x in extra_iat[:5]]})"
+        )
+
+    # 2. Exact non-exec -> exec HIGHLOW relocation parity (excluding reloc-slot-at-target)
+    reloc_slots = {reloc.slot_va for reloc in pe_info.relocs}
+    pe_reloc_pairs = {
+        (reloc.slot_va, reloc.target_va)
+        for reloc in pe_info.relocs
+        if not reloc.source_is_exec
+        and reloc.target_is_exec
+        and reloc.target_va not in reloc_slots
+    }
+    db_reloc_pairs = {
+        (int(row[0]), int(row[1]))
+        for row in rctx.conn.execute(
+            "SELECT slot_address, target_address FROM pe_reloc_code_ptrs"
+        ).fetchall()
+    }
+    if db_reloc_pairs != pe_reloc_pairs:
+        missing_r = sorted(pe_reloc_pairs - db_reloc_pairs)
+        extra_r = sorted(db_reloc_pairs - pe_reloc_pairs)
+        failures.append(
+            f"pe_reloc_code_ptrs mismatch vs PE32: missing={len(missing_r)}, extra={len(extra_r)}"
+        )
+
+    # 3. Independent iced-x86 verification of callee_pop_bytes on contiguous functions
+    exec_secs = [
+        sec for sec in pe_info.sections if sec.is_exec and sec.initialized_size > 0
+    ]
+    sec_bytes: list[tuple[int, int, bytes]] = []
+    with staged_path.open("rb") as stream:
+        for sec in exec_secs:
+            if sec.raw_offset <= 0:
+                continue
+            stream.seek(sec.raw_offset)
+            data = stream.read(sec.initialized_size)
+            sec_bytes.append((sec.va, sec.va + len(data), data))
+
+    mismatches: list[str] = []
+    rows = rctx.conn.execute(
+        """
+        SELECT f.address, f.end_address, f.byte_size, e.callee_pop_bytes
+        FROM functions AS f
+        INNER JOIN pe_function_exits AS e ON e.function_address = f.address
+        WHERE (f.end_address - f.address + 1) = f.byte_size
+        """
+    ).fetchall()
+    for addr_i, end_i, size_i, db_pop in rows:
+        lo = int(addr_i)
+        hi = int(end_i) + 1
+        chunk: bytes | None = None
+        for s_lo, s_hi, data in sec_bytes:
+            if s_lo <= lo and hi <= s_hi:
+                chunk = data[lo - s_lo : hi - s_lo]
+                break
+        if chunk is None or len(chunk) != int(size_i):
+            continue
+        imms: set[int] = set()
+        has_ret0 = False
+        for insn in Decoder(32, chunk, ip=lo):
+            if insn.mnemonic == Mnemonic.RET:
+                if insn.op_count == 1 and insn.immediate16 > 0:
+                    imms.add(int(insn.immediate16))
+                else:
+                    has_ret0 = True
+        expected_pop: int | None
+        if len(imms) == 1:
+            expected_pop = next(iter(imms))
+        elif len(imms) == 0 and has_ret0:
+            expected_pop = 0
+        else:
+            expected_pop = None
+        actual_pop = int(db_pop) if db_pop is not None else None
+        if actual_pop != expected_pop:
+            mismatches.append(f"{hex(lo)} (db={actual_pop}, raw={expected_pop})")
+
+    if mismatches:
+        failures.append(
+            f"{len(mismatches)} contiguous function(s) disagree with raw iced-x86 callee_pop_bytes: "
+            f"{mismatches[:8]}"
+        )
     return failures
 
 

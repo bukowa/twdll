@@ -498,6 +498,14 @@ No production files for Steps 3–4 are created or modified until Phase 2 comple
   4. Add missing `RefType.DATA` (`SourceType.ANALYSIS`) memory references for all non-exec-to-exec `HIGHLOW` code-pointer slots.
 * **Prototype Measurement (`attila_windows_32.gpr` copy):** Converged in `3` rounds (`42.72s`), raising `ram_functions` from `86,295` to `113,969` (`+27,674`), `.text` function coverage from `86.91%` to `95.34%`, `undefined_non_pad` from `450,691` B to `51,600` B, adding `8,438` `DATA` xrefs, and passing **`8/8` `@analyze_rule` gates (`0` violations)**.
 
+#### Locked Step 4 Additive PE32 SQLite Tables (`PE_EXTRACT_DDL`)
+* **Gating:** `database.init_extract_staging_db(staging_path, *, spec: BinarySpec)` applies `PE_EXTRACT_DDL` strictly when `spec.arch == BinaryArch.PE32` (`CORE_EXTRACT_DDL` and `attila_linux_64.sqlite` untouched).
+* **Tables (`STRICT`):**
+  1. `pe_imports(iat_slot_address PK, dll_name, import_name, ordinal)` — exact IAT slots from Ghidra non-exec `ExternalReference`s (`Ordinal_<N>` parsed into `ordinal`).
+  2. `pe_function_exits(function_address PK FK -> functions, ret_count, callee_pop_bytes, has_ret_zero, has_ret_imm16, has_tail_jump, has_int3_or_ud2)` — raw `iced_x86` exit mechanics per memory function (`functions.calling_convention` untouched).
+  3. `pe_reloc_code_ptrs(slot_address PK, target_address, source_section, target_function_address FK -> functions)` — flat non-exec-to-exec `HIGHLOW` pointer table rows (excluding targets that are themselves `HIGHLOW` slots; zero vtable grouping heuristics).
+* **Pass Schedule & Gates:** `cli/src/twdll/_ghidra/extract_passes/pe32_metadata.py` (`ExtractPassName.PE32_METADATA`) runs after `run_core_tables` and before `run_pseudocode`. `tools/check_extract.py` enforces non-`EXTERNAL` `is_exec = 1 AND is_initialized = 1` in `function_section_bounds` plus `pe32_tables_and_physics` (1:1 IAT parity, 1:1 `pe_reloc_code_ptrs` parity, and independent raw-byte `iced_x86` verification of `callee_pop_bytes` on contiguous functions).
+
 --------------------------------------------------------------------------------
 
 *Drafted with EGM*

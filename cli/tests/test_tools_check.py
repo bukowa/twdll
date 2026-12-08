@@ -29,6 +29,9 @@ from twdll.domain import (
     DecompileStatus,
     ExtractMeta,
     FunctionRow,
+    PeFunctionExitRow,
+    PeImportRow,
+    PeRelocCodePtrRow,
     PseudocodeRow,
     SectionRow,
     WorkspaceContext,
@@ -61,7 +64,7 @@ def _load_tool_module(module_name: str) -> ModuleType:
 def _seed_valid_extract_db(tmp_path: Path) -> Path:
     staging_path = tmp_path / "rome2_windows_32.sqlite.staging"
     final_path = tmp_path / "rome2_windows_32.sqlite"
-    init_extract_staging_db(staging_path, include_dwarf=False)
+    init_extract_staging_db(staging_path, spec=BINARY_SPECS[BinaryName.ROME2_WINDOWS_32])
     with ExtractStagingWriter(staging_path) as writer:
         writer.insert_sections_batch(
             [
@@ -104,6 +107,32 @@ def _seed_valid_extract_db(tmp_path: Path) -> Path:
                     error_message=None,
                     line_count=1,
                     decompile_ms=2,
+                )
+            ]
+        )
+        writer.insert_pe_imports_batch(
+            [PeImportRow(Address(0x10003000), "KERNEL32.DLL", "Sleep", None)]
+        )
+        writer.insert_pe_function_exits_batch(
+            [
+                PeFunctionExitRow(
+                    function_address=Address(0x10001000),
+                    ret_count=1,
+                    callee_pop_bytes=0,
+                    has_ret_zero=True,
+                    has_ret_imm16=False,
+                    has_tail_jump=False,
+                    has_int3_or_ud2=False,
+                )
+            ]
+        )
+        writer.insert_pe_reloc_code_ptrs_batch(
+            [
+                PeRelocCodePtrRow(
+                    slot_address=Address(0x10003100),
+                    target_address=Address(0x10001000),
+                    source_section=".rdata",
+                    target_function_address=Address(0x10001000),
                 )
             ]
         )
@@ -196,7 +225,7 @@ def test_check_extract_report_named_explicit_and_unknown_flag(
     # Seed a richer DB in workspace .twdll/extract/rome2_windows_32.sqlite.
     staging_path = ctx.paths.extract_staging_db_path(BinaryName.ROME2_WINDOWS_32)
     final_path = ctx.paths.extract_db_path(BinaryName.ROME2_WINDOWS_32)
-    init_extract_staging_db(staging_path, include_dwarf=False)
+    init_extract_staging_db(staging_path, spec=BINARY_SPECS[BinaryName.ROME2_WINDOWS_32])
     with ExtractStagingWriter(staging_path) as writer:
         writer.insert_sections_batch(
             [
@@ -1076,3 +1105,48 @@ def test_pe32_ret_imm16_boundary_consistency() -> None:
     assert len(failures) == 1
     assert "fn_conflict" in failures[0]
     assert "[4, 8]" in failures[0]
+
+
+def test_check_extract_rejects_non_external_function_in_non_exec_section(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_extract = _load_tool_module("check_extract")
+    check_fn = cast("_CheckExtractFn", check_extract.check_single_extract_db)
+    ctx = WorkspaceContext.from_root(tmp_path)
+    db_path = _seed_valid_extract_db(tmp_path)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO sections "
+            "(name, start_address, end_address, byte_size, is_read, is_write, "
+            "is_exec, is_initialized) "
+            "VALUES ('.data', ?, ?, 4096, 1, 1, 0, 1)",
+            (0x10005000, 0x10005FFF),
+        )
+        conn.execute(
+            "INSERT INTO functions "
+            "(address, end_address, byte_size, name, namespace, signature, calling_convention, "
+            "is_thunk, thunk_target_address, is_noreturn, is_variadic, is_default_name) "
+            "VALUES (?, ?, 16, 'BAD_DATA_FN', 'Global', 'void BAD_DATA_FN()', "
+            "'__cdecl', 0, NULL, 0, 0, 1)",
+            (0x10005000, 0x1000500F),
+        )
+        conn.execute(
+            "INSERT INTO pseudocode "
+            "(function_address, status, c_code, error_message, line_count, decompile_ms) "
+            "VALUES (?, 'ok', 'void BAD_DATA_FN() {}', NULL, 1, 1)",
+            (0x10005000,),
+        )
+        conn.execute(
+            "INSERT INTO pe_function_exits "
+            "(function_address, ret_count, callee_pop_bytes, has_ret_zero, has_ret_imm16, "
+            "has_tail_jump, has_int3_or_ud2) VALUES (?, 1, 0, 1, 0, 0, 0)",
+            (0x10005000,),
+        )
+        conn.commit()
+
+    passed = check_fn(ctx, db_path, BINARY_SPECS[BinaryName.ROME2_WINDOWS_32])
+    out = capsys.readouterr().out
+    assert passed is False
+    assert "[FAIL] function_section_bounds" in out
+    assert "non-exec or uninitialized sections" in out

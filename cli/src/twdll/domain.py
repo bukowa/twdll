@@ -966,7 +966,35 @@ class DwarfPassName(StrEnum):
 
 class ExtractPassName(StrEnum):
     CORE_TABLES = "core_tables"
+    PE32_METADATA = "pe32_metadata"
     PSEUDOCODE = "pseudocode"
+
+
+@dataclass(frozen=True, slots=True)
+class PeImportRow:
+    iat_slot_address: Address
+    dll_name: str
+    import_name: str | None
+    ordinal: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class PeFunctionExitRow:
+    function_address: Address
+    ret_count: int
+    callee_pop_bytes: int | None
+    has_ret_zero: bool
+    has_ret_imm16: bool
+    has_tail_jump: bool
+    has_int3_or_ud2: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PeRelocCodePtrRow:
+    slot_address: Address
+    target_address: Address
+    source_section: str
+    target_function_address: Address | None
 
 
 @dataclass(frozen=True)

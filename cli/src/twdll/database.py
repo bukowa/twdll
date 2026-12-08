@@ -16,6 +16,8 @@ from typing import Final, Self
 
 from twdll.domain import (
     Address,
+    BinaryArch,
+    BinarySpec,
     DwarfEnumeratorRow,
     DwarfFunctionRow,
     DwarfGlobalRow,
@@ -29,6 +31,9 @@ from twdll.domain import (
     DwarfVtableEntryRow,
     ExtractMeta,
     FunctionRow,
+    PeFunctionExitRow,
+    PeImportRow,
+    PeRelocCodePtrRow,
     PseudocodeRow,
     SectionRow,
     StringRow,
@@ -340,6 +345,41 @@ CREATE TABLE IF NOT EXISTS dwarf_globals (
 ) STRICT;
 """
 
+PE_EXTRACT_DDL: Final[str] = """
+CREATE TABLE IF NOT EXISTS pe_imports (
+    iat_slot_address INTEGER PRIMARY KEY,
+    dll_name TEXT NOT NULL,
+    import_name TEXT,
+    ordinal INTEGER CHECK (ordinal IS NULL OR ordinal >= 0),
+    CHECK (import_name IS NOT NULL OR ordinal IS NOT NULL)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_pe_imports_dll_name
+    ON pe_imports (dll_name, import_name);
+
+CREATE TABLE IF NOT EXISTS pe_function_exits (
+    function_address INTEGER PRIMARY KEY
+        REFERENCES functions (address),
+    ret_count INTEGER NOT NULL CHECK (ret_count >= 0),
+    callee_pop_bytes INTEGER CHECK (callee_pop_bytes IS NULL OR callee_pop_bytes >= 0),
+    has_ret_zero INTEGER NOT NULL CHECK (has_ret_zero IN (0, 1)),
+    has_ret_imm16 INTEGER NOT NULL CHECK (has_ret_imm16 IN (0, 1)),
+    has_tail_jump INTEGER NOT NULL CHECK (has_tail_jump IN (0, 1)),
+    has_int3_or_ud2 INTEGER NOT NULL CHECK (has_int3_or_ud2 IN (0, 1))
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS pe_reloc_code_ptrs (
+    slot_address INTEGER PRIMARY KEY,
+    target_address INTEGER NOT NULL,
+    source_section TEXT NOT NULL,
+    target_function_address INTEGER
+        REFERENCES functions (address)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_pe_reloc_code_ptrs_target
+    ON pe_reloc_code_ptrs (target_address);
+CREATE INDEX IF NOT EXISTS idx_pe_reloc_code_ptrs_target_fn
+    ON pe_reloc_code_ptrs (target_function_address);
+"""
+
 
 def _unlink_staging_files(staging_path: Path) -> None:
     for candidate in (
@@ -354,8 +394,8 @@ def _readonly_uri(db_path: Path) -> str:
     return f"{db_path.resolve().as_uri()}?mode=ro"
 
 
-def init_extract_staging_db(staging_path: Path, *, include_dwarf: bool = False) -> None:
-    """Create a fresh `.sqlite.staging` database initialized with core (and optional DWARF) DDL."""
+def init_extract_staging_db(staging_path: Path, *, spec: BinarySpec) -> None:
+    """Create a fresh `.sqlite.staging` database initialized for `spec`."""
     _unlink_staging_files(staging_path)
     staging_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(staging_path)) as conn:
@@ -363,8 +403,10 @@ def init_extract_staging_db(staging_path: Path, *, include_dwarf: bool = False) 
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.executescript(CORE_EXTRACT_DDL)
-        if include_dwarf:
+        if spec.has_dwarf:
             conn.executescript(DWARF_EXTRACT_DDL)
+        if spec.arch == BinaryArch.PE32:
+            conn.executescript(PE_EXTRACT_DDL)
         conn.commit()
 
 
@@ -530,6 +572,71 @@ class ExtractStagingWriter:
                         r.ref_type.value,
                         int(r.from_function_address)
                         if r.from_function_address is not None
+                        else None,
+                    )
+                    for r in rows
+                ],
+            )
+
+    def insert_pe_imports_batch(self, rows: Sequence[PeImportRow]) -> None:
+        if not rows:
+            return
+        conn = self._require_conn()
+        with conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO pe_imports "
+                "(iat_slot_address, dll_name, import_name, ordinal) VALUES (?, ?, ?, ?)",
+                [
+                    (
+                        int(r.iat_slot_address),
+                        r.dll_name,
+                        r.import_name,
+                        r.ordinal,
+                    )
+                    for r in rows
+                ],
+            )
+
+    def insert_pe_function_exits_batch(self, rows: Sequence[PeFunctionExitRow]) -> None:
+        if not rows:
+            return
+        conn = self._require_conn()
+        with conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO pe_function_exits "
+                "(function_address, ret_count, callee_pop_bytes, has_ret_zero, "
+                "has_ret_imm16, has_tail_jump, has_int3_or_ud2) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        int(r.function_address),
+                        r.ret_count,
+                        r.callee_pop_bytes,
+                        int(r.has_ret_zero),
+                        int(r.has_ret_imm16),
+                        int(r.has_tail_jump),
+                        int(r.has_int3_or_ud2),
+                    )
+                    for r in rows
+                ],
+            )
+
+    def insert_pe_reloc_code_ptrs_batch(self, rows: Sequence[PeRelocCodePtrRow]) -> None:
+        if not rows:
+            return
+        conn = self._require_conn()
+        with conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO pe_reloc_code_ptrs "
+                "(slot_address, target_address, source_section, target_function_address) "
+                "VALUES (?, ?, ?, ?)",
+                [
+                    (
+                        int(r.slot_address),
+                        int(r.target_address),
+                        r.source_section,
+                        int(r.target_function_address)
+                        if r.target_function_address is not None
                         else None,
                     )
                     for r in rows

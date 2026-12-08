@@ -26,6 +26,7 @@ from twdll.database import (
     load_empty_struct_type_ids,
 )
 from twdll.domain import (
+    BINARY_SPECS,
     Address,
     BinaryArch,
     BinaryName,
@@ -33,6 +34,9 @@ from twdll.domain import (
     ExtractMeta,
     FunctionRow,
     HostOS,
+    PeFunctionExitRow,
+    PeImportRow,
+    PeRelocCodePtrRow,
     PseudocodeRow,
     SectionRow,
     StringEncoding,
@@ -222,7 +226,7 @@ def test_staging_db_lifecycle_and_wal_cleanup(tmp_path: Path, host_os: HostOS) -
     staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
     final = paths.extract_db_path(BinaryName.ATTILA_LINUX_64)
 
-    init_extract_staging_db(staging, include_dwarf=True)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_LINUX_64])
     assert staging.is_file()
     assert not is_extract_db_complete(final, "abc123")
 
@@ -298,10 +302,13 @@ def test_staging_db_lifecycle_and_wal_cleanup(tmp_path: Path, host_os: HostOS) -
 def test_core_only_ddl_and_staging_writer_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(BinaryName.ATTILA_WINDOWS_32)
-    init_extract_staging_db(staging, include_dwarf=False)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32])
     assert list_sqlite_tables(staging) == (
         "functions",
         "meta",
+        "pe_function_exits",
+        "pe_imports",
+        "pe_reloc_code_ptrs",
         "pseudocode",
         "sections",
         "strings",
@@ -403,7 +410,7 @@ def test_load_function_addresses_orders_by_size_desc(tmp_path: Path) -> None:
     staging = WorkspaceContext.from_root(tmp_path).paths.extract_staging_db_path(
         BinaryName.ATTILA_WINDOWS_32
     )
-    init_extract_staging_db(staging, include_dwarf=False)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32])
     with ExtractStagingWriter(staging) as writer:
         writer.insert_functions_batch(
             [
@@ -466,7 +473,7 @@ def test_load_function_addresses_orders_by_size_desc(tmp_path: Path) -> None:
 def test_pass_scoped_dwarf_loaders_filter_and_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
-    init_extract_staging_db(staging, include_dwarf=True)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_LINUX_64])
     _seed_sample_dwarf_rows(staging)
 
     assert count_function_dwarf_overlap(staging, (Address(0x401000), Address(0x999999))) == 1
@@ -502,7 +509,7 @@ def test_pass_scoped_dwarf_loaders_filter_and_roundtrip(tmp_path: Path) -> None:
 def test_dwarf_globals_and_vtable_function_signatures_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
-    init_extract_staging_db(staging, include_dwarf=True)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_LINUX_64])
     _seed_sample_dwarf_rows(staging)
 
     globals_ = load_dwarf_globals(staging)
@@ -520,7 +527,7 @@ def test_dwarf_globals_and_vtable_function_signatures_roundtrip(tmp_path: Path) 
 def test_dwarf_globals_unique_address_constraint(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
-    init_extract_staging_db(staging, include_dwarf=True)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_LINUX_64])
     _seed_sample_dwarf_rows(staging)
 
     with closing(sqlite3.connect(staging)) as conn, pytest.raises(sqlite3.IntegrityError):
@@ -535,7 +542,7 @@ def test_dwarf_globals_unique_address_constraint(tmp_path: Path) -> None:
 def test_dwarf_secondary_vtables_loader_roundtrip(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
-    init_extract_staging_db(staging, include_dwarf=True)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_LINUX_64])
     _seed_sample_dwarf_rows(staging)
 
     with closing(sqlite3.connect(staging)) as conn:
@@ -588,7 +595,7 @@ def test_core_enum_check_constraints_match_domain_enums(tmp_path: Path) -> None:
     staging = WorkspaceContext.from_root(tmp_path).paths.extract_staging_db_path(
         BinaryName.ATTILA_WINDOWS_32
     )
-    init_extract_staging_db(staging, include_dwarf=False)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32])
     with ExtractStagingWriter(staging) as writer:
         funcs = [
             _make_function_row(0x401000 + i * 0x20, name=f"fn_{i}")
@@ -630,7 +637,7 @@ def test_forward_thunk_promotes_cleanly_on_finalize(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(BinaryName.ATTILA_WINDOWS_32)
     final = paths.extract_db_path(BinaryName.ATTILA_WINDOWS_32)
-    init_extract_staging_db(staging, include_dwarf=False)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32])
 
     with ExtractStagingWriter(staging) as writer:
         writer.insert_functions_batch(
@@ -678,7 +685,7 @@ def test_finalize_rejects_foreign_key_violations_before_promotion(
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(binary)
     final = paths.extract_db_path(binary)
-    init_extract_staging_db(staging, include_dwarf=include_dwarf)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[binary])
 
     with closing(sqlite3.connect(staging)) as conn:
         conn.execute(orphan_sql)
@@ -702,7 +709,7 @@ def test_is_extract_db_complete_checks_min_extracted_at(tmp_path: Path) -> None:
     paths = WorkspaceContext.from_root(tmp_path).paths
     staging = paths.extract_staging_db_path(BinaryName.ATTILA_WINDOWS_32)
     final = paths.extract_db_path(BinaryName.ATTILA_WINDOWS_32)
-    init_extract_staging_db(staging, include_dwarf=False)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32])
     meta = ExtractMeta(
         binary=BinaryName.ATTILA_WINDOWS_32,
         arch=BinaryArch.PE32,
@@ -728,3 +735,56 @@ def test_is_extract_db_complete_checks_min_extracted_at(tmp_path: Path) -> None:
         conn.commit()
     assert is_extract_db_complete(final, "abc123", min_extracted_at=older) is False
     assert is_extract_db_complete(final, "abc123", min_extracted_at=None) is True
+
+
+def test_pe32_tables_writer_roundtrip_and_fk_enforcement(tmp_path: Path) -> None:
+    paths = WorkspaceContext.from_root(tmp_path).paths
+    staging = paths.extract_staging_db_path(BinaryName.ATTILA_WINDOWS_32)
+    final = paths.extract_db_path(BinaryName.ATTILA_WINDOWS_32)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32])
+
+    with ExtractStagingWriter(staging) as writer:
+        writer.insert_functions_batch([_make_function_row(0x10001000, name="vfunc_0")])
+        writer.insert_pe_imports_batch(
+            [
+                PeImportRow(Address(0x11AF0000), "KERNEL32.DLL", "Sleep", None),
+                PeImportRow(Address(0x11AF0004), "LIBEAY32.DLL", None, 656),
+            ]
+        )
+        writer.insert_pe_function_exits_batch(
+            [
+                PeFunctionExitRow(
+                    function_address=Address(0x10001000),
+                    ret_count=1,
+                    callee_pop_bytes=8,
+                    has_ret_zero=False,
+                    has_ret_imm16=True,
+                    has_tail_jump=False,
+                    has_int3_or_ud2=False,
+                )
+            ]
+        )
+        writer.insert_pe_reloc_code_ptrs_batch(
+            [
+                PeRelocCodePtrRow(
+                    slot_address=Address(0x11AF1000),
+                    target_address=Address(0x10001000),
+                    source_section=".rdata",
+                    target_function_address=Address(0x10001000),
+                )
+            ]
+        )
+
+    meta = ExtractMeta(
+        binary=BinaryName.ATTILA_WINDOWS_32,
+        arch=BinaryArch.PE32,
+        pointer_size=4,
+        binary_sha256="deadbeef",
+        image_base=Address(0x10000000),
+        extracted_at="2026-12-08T00:00:00+00:00",
+    )
+    finalize_extract_staging_db(staging, final, meta=meta)
+    with closing(sqlite3.connect(final)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM pe_imports").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM pe_function_exits").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM pe_reloc_code_ptrs").fetchone()[0] == 1

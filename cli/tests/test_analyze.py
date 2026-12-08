@@ -678,11 +678,19 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
             return self._name
 
     class _DataUnit:
-        def __init__(self, name: str) -> None:
+        def __init__(self, name: str, start_va: int, end_va: int | None = None) -> None:
             self._dt = _DataType(name)
+            self._start = start_va
+            self._end = start_va if end_va is None else end_va
 
         def getDataType(self) -> _DataType:
             return self._dt
+
+        def getMinAddress(self) -> _Addr:
+            return _Addr(self._start)
+
+        def getMaxAddress(self) -> _Addr:
+            return _Addr(self._end)
 
     class _InsnUnit:
         def __init__(self, va: int, length: int) -> None:
@@ -720,7 +728,10 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
     relocs = [_Reloc(slot, 3) for slot in reloc_targets] + [_Reloc(rdata_base + 0x0C, 0)]
 
     insns: dict[int, _InsnUnit] = {text_base + 0x28: _InsnUnit(text_base + 0x28, 1)}
-    defined_data: dict[int, _DataUnit] = {text_base + 0x20: _DataUnit("undefined1")}
+    defined_data: dict[int, _DataUnit] = {
+        text_base + 0x10: _DataUnit("string", text_base + 0x10, text_base + 0x15),
+        text_base + 0x20: _DataUnit("undefined1", text_base + 0x20),
+    }
     funcs: dict[int, _Func] = {}
     mem_refs: dict[int, list[int]] = {rdata_base + 0x08: [text_base + 0x10]}
 
@@ -803,9 +814,21 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
             listing = MagicMock()
             listing.getInstructionAt.side_effect = lambda a: insns.get(a.getOffset())
             listing.getDefinedDataAt.side_effect = lambda a: defined_data.get(a.getOffset())
-            listing.clearCodeUnits.side_effect = lambda lo, _hi, _clear: defined_data.pop(
-                lo.getOffset(), None
+            listing.getDefinedDataContaining.side_effect = lambda a: next(
+                (
+                    unit
+                    for unit in defined_data.values()
+                    if unit.getMinAddress().getOffset()
+                    <= a.getOffset()
+                    <= unit.getMaxAddress().getOffset()
+                ),
+                None,
             )
+            listing.clearCodeUnits.side_effect = lambda lo, hi, _clear: [
+                defined_data.pop(k)
+                for k, unit in list(defined_data.items())
+                if lo.getOffset() <= unit.getMinAddress().getOffset() <= hi.getOffset()
+            ]
             listing.getInstructions.side_effect = lambda aset, _fwd: [
                 insns[va] for va in sorted(aset.addrs) if va in insns
             ]
@@ -846,11 +869,19 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
 
     assert prog.committed is True
     assert stats.pass_name == AnalyzePassName.PE32_RELOC_RECOVERY
-    # text_base+0x00 (reloc slot in .text) skipped; +0x10, +0x20 (cleared), +0x28 recovered!
+    # text_base+0x00 (reloc slot in .text) skipped; +0x10 (string cleared),
+    # +0x20 (undefined1 cleared), +0x28 recovered.
     assert set(funcs) == {text_base + 0x10, text_base + 0x20, text_base + 0x28}
-    assert counts["cleared_data"] == 1
+    assert counts["cleared_data"] == 2
     assert counts["d2e_functions_created"] == 1
     assert counts["branch_functions_created"] == 2
     assert counts["xrefs_added"] == 1
     assert mem_refs[rdata_base + 0x04] == [text_base + 0x10]
     assert mem_refs[rdata_base + 0x08] == [text_base + 0x10]
+
+    # Pointer types like "undefined *" must never be treated as clearable blocking data.
+    from twdll._ghidra.analyze_passes.pe32_reloc_recovery import _is_clearable_blocking_data
+
+    assert _is_clearable_blocking_data(_DataUnit("undefined *", text_base)) is False
+    assert _is_clearable_blocking_data(_DataUnit("undefined1", text_base)) is True
+    assert _is_clearable_blocking_data(_DataUnit("string", text_base)) is True

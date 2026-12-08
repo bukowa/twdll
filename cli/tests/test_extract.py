@@ -314,6 +314,9 @@ def test_extract_pe32_skip_and_force(
     assert list_sqlite_tables(t.db_path) == (
         "functions",
         "meta",
+        "pe_function_exits",
+        "pe_imports",
+        "pe_reloc_code_ptrs",
         "pseudocode",
         "sections",
         "strings",

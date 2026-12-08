@@ -25,12 +25,19 @@ def _iter_java_or_py(obj: Any) -> Iterator[Any]:
             yield obj.next()
 
 
-def _is_undefined_data(data: Any) -> bool:
+_CLEARABLE_STRING_TYPES = frozenset({"string", "terminatedcstring", "unicode", "terminatedunicode"})
+
+
+def _is_clearable_blocking_data(data: Any) -> bool:
     if data is None:
         return False
     dt = data.getDataType()
-    name = str(dt.getName()).lower() if dt is not None else ""
-    return name == "undefined" or name.startswith("undefined")
+    name = str(dt.getName()).strip().lower() if dt is not None else ""
+    if name == "undefined":
+        return True
+    if name.startswith("undefined") and name[len("undefined") :].isdigit():
+        return True
+    return name in _CLEARABLE_STRING_TYPES
 
 
 def _merge_intervals(intervals: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -308,9 +315,11 @@ def run_pe32_reloc_recovery(
                 for va in d2e_targets:
                     addr = addr_space.getAddress(va)
                     if listing.getInstructionAt(addr) is None:
-                        data = listing.getDefinedDataAt(addr)
-                        if _is_undefined_data(data):
-                            listing.clearCodeUnits(addr, addr, False)
+                        data = listing.getDefinedDataContaining(addr)
+                        if _is_clearable_blocking_data(data):
+                            listing.clearCodeUnits(
+                                data.getMinAddress(), data.getMaxAddress(), False
+                            )
                             rnd_cleared += 1
                             d2e_seeds.add(addr)
                         elif data is None:
@@ -334,9 +343,9 @@ def run_pe32_reloc_recovery(
             for va in sorted(missing_calls):
                 addr = addr_space.getAddress(va)
                 if listing.getInstructionAt(addr) is None:
-                    data = listing.getDefinedDataAt(addr)
-                    if _is_undefined_data(data):
-                        listing.clearCodeUnits(addr, addr, False)
+                    data = listing.getDefinedDataContaining(addr)
+                    if _is_clearable_blocking_data(data):
+                        listing.clearCodeUnits(data.getMinAddress(), data.getMaxAddress(), False)
                         rnd_cleared += 1
                         branch_seeds.add(addr)
                     elif data is None:
@@ -345,7 +354,7 @@ def run_pe32_reloc_recovery(
                 addr = addr_space.getAddress(va)
                 if (
                     listing.getInstructionAt(addr) is None
-                    and listing.getDefinedDataAt(addr) is None
+                    and listing.getDefinedDataContaining(addr) is None
                 ):
                     branch_seeds.add(addr)
             if not bool(branch_seeds.isEmpty()):

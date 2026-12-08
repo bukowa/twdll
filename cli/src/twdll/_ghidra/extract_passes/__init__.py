@@ -12,6 +12,12 @@ from twdll._ghidra.extract_passes.core_tables import (
     iter_xrefs,
     run_core_tables,
 )
+from twdll._ghidra.extract_passes.pe32_metadata import (
+    iter_pe_function_exits,
+    iter_pe_imports,
+    iter_pe_reloc_code_ptrs,
+    run_pe32_metadata,
+)
 from twdll._ghidra.extract_passes.pseudocode import (
     DecompileOptions,
     iter_pseudocode,
@@ -60,14 +66,18 @@ def _run_pseudocode_linux_64(
     )
 
 
-_DEFAULT_EXTRACT_PASSES: tuple[ExtractPass, ...] = (run_core_tables, run_pseudocode)
+_PE32_EXTRACT_PASSES: tuple[ExtractPass, ...] = (
+    run_core_tables,
+    run_pe32_metadata,
+    run_pseudocode,
+)
 _LINUX_64_EXTRACT_PASSES: tuple[ExtractPass, ...] = (run_core_tables, _run_pseudocode_linux_64)
 
 EXTRACT_PASSES: dict[BinaryName, tuple[ExtractPass, ...]] = {
     BinaryName.ATTILA_LINUX_64: _LINUX_64_EXTRACT_PASSES,
-    BinaryName.ATTILA_WINDOWS_32: _DEFAULT_EXTRACT_PASSES,
-    BinaryName.ROME2_WINDOWS_32: _DEFAULT_EXTRACT_PASSES,
-    BinaryName.TOB_WINDOWS_32: _DEFAULT_EXTRACT_PASSES,
+    BinaryName.ATTILA_WINDOWS_32: _PE32_EXTRACT_PASSES,
+    BinaryName.ROME2_WINDOWS_32: _PE32_EXTRACT_PASSES,
+    BinaryName.TOB_WINDOWS_32: _PE32_EXTRACT_PASSES,
 }
 
 __all__ = [
@@ -75,11 +85,15 @@ __all__ = [
     "DecompileOptions",
     "ExtractPass",
     "iter_functions",
+    "iter_pe_function_exits",
+    "iter_pe_imports",
+    "iter_pe_reloc_code_ptrs",
     "iter_pseudocode",
     "iter_sections",
     "iter_strings",
     "iter_symbols",
     "iter_xrefs",
     "run_core_tables",
+    "run_pe32_metadata",
     "run_pseudocode",
 ]
