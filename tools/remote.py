@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -494,48 +495,140 @@ def normalize_binary_target(target: str) -> str:
     return target
 
 
-def pull_databases(
-    root: Path,
-    cfg: RemoteConfig,
-    targets: list[str],
+def _ensure_cli_import(root: Path) -> None:
+    cli_src = root / "cli" / "src"
+    if str(cli_src) not in sys.path:
+        sys.path.insert(0, str(cli_src))
+
+
+def resolve_target_binaries(
+    root: Path, targets: Sequence[str]
+) -> tuple[list[str], bool]:
+    """Resolve CLI target names into validated binary names and an `is_all` flag."""
+    _ensure_cli_import(root)
+    from twdll.domain import BinaryName, WorkspaceContext, active_binaries
+
+    if not targets or any(t.lower() == "all" for t in targets):
+        try:
+            ctx = WorkspaceContext.from_root(root)
+            active = [b.value for b in active_binaries(ctx.config)]
+            all_known = [b.value for b in BinaryName]
+            ordered = list(dict.fromkeys([*active, *all_known]))
+            return ordered, True
+        except (OSError, ValueError, KeyError):
+            return [b.value for b in BinaryName], True
+
+    valid_names = set(BinaryName._value2member_map_)
+    resolved: list[str] = []
+    for raw in targets:
+        name = normalize_binary_target(raw)
+        if name not in valid_names:
+            valid_str = ", ".join(sorted(valid_names))
+            raise SystemExit(
+                f"Unknown binary target '{raw}'. Valid binaries: {valid_str} (or 'all')."
+            )
+        if name not in resolved:
+            resolved.append(name)
+    return resolved, False
+
+
+def build_pack_script(
+    remote_os: Literal["windows", "linux"],
+    binaries: Sequence[str],
     *,
-    only: Literal["all", "analyze", "extract"] = "all",
-) -> int:
-    """Pack and download `.twdll/analyze` and/or `.twdll/extract` artifacts from remote."""
-    remote_os = detect_remote_os(cfg)
-    binaries = [normalize_binary_target(t) for t in targets]
-
-    required_groups: list[list[str]] = []
-    optional_paths: list[str] = []
-    for name in binaries:
-        if only in ("all", "extract"):
-            required_groups.append([f".twdll/extract/{name}.sqlite"])
-            optional_paths.extend(
-                [
-                    f".twdll/extract/{name}.report.json",
-                    f".twdll/extract/{name}.gpr",
-                    f".twdll/extract/{name}.rep",
-                ]
-            )
-        if only in ("all", "analyze"):
-            required_groups.append(
-                [f".twdll/analyze/{name}.gpr", f".twdll/analyze/{name}.rep"]
-            )
-            optional_paths.extend(
-                [
-                    f".twdll/analyze/{name}.meta.json",
-                    f".twdll/analyze/{name}.report.json",
-                ]
-            )
-
-    remote_archive = ".twdll-pull.tar.zst"
+    is_all: bool,
+    only: Literal["all", "analyze", "extract"],
+    remote_archive: str,
+) -> tuple[str, str]:
+    """Generate (pack_body, cleanup_body) scripts for remote database pulling."""
     if remote_os == "windows":
-        ps_groups = ", ".join(
-            "@(" + ", ".join(_ps_quote(p) for p in group) + ")"
-            for group in required_groups
-        )
-        ps_optional = ", ".join(_ps_quote(p) for p in optional_paths)
-        pack_body = f"""
+        if is_all:
+            checks: list[str] = []
+            for name in binaries:
+                if only in ("all", "extract"):
+                    opt = ", ".join(
+                        _ps_quote(p)
+                        for p in [
+                            f".twdll/extract/{name}.report.json",
+                            f".twdll/extract/{name}.gpr",
+                            f".twdll/extract/{name}.rep",
+                        ]
+                    )
+                    checks.append(
+                        f"""if (Test-Path {_ps_quote(f".twdll/extract/{name}.sqlite")}) {{
+    $files.Add({_ps_quote(f".twdll/extract/{name}.sqlite")})
+    foreach ($opt in @({opt})) {{
+        if (Test-Path $opt) {{ $files.Add($opt) }}
+    }}
+}}"""
+                    )
+                if only in ("all", "analyze"):
+                    opt = ", ".join(
+                        _ps_quote(p)
+                        for p in [
+                            f".twdll/analyze/{name}.meta.json",
+                            f".twdll/analyze/{name}.report.json",
+                        ]
+                    )
+                    checks.append(
+                        f"""if (Test-Path {_ps_quote(f".twdll/analyze/{name}.gpr")}) {{
+    $files.Add({_ps_quote(f".twdll/analyze/{name}.gpr")})
+    if (Test-Path {_ps_quote(f".twdll/analyze/{name}.rep")}) {{
+        $files.Add({_ps_quote(f".twdll/analyze/{name}.rep")})
+    }}
+    foreach ($opt in @({opt})) {{
+        if (Test-Path $opt) {{ $files.Add($opt) }}
+    }}
+}}"""
+                    )
+            checks_body = "\n".join(checks)
+            pack_body = f"""
+$files = New-Object System.Collections.Generic.List[string]
+{checks_body}
+if ($files.Count -eq 0) {{
+    Write-Error "No remote database artifacts found to pull."
+    exit 1
+}}
+$arc = Join-Path $env:USERPROFILE {_ps_quote(remote_archive)}
+[Console]::WriteLine("[twdll-remote] Packing $($files.Count) artifact(s) with zstd:")
+foreach ($f in $files) {{
+    [Console]::WriteLine("  + $f")
+}}
+& tar --zstd -cf $arc @files
+if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}
+$mb = [math]::Round((Get-Item $arc).Length / 1MB, 1)
+[Console]::WriteLine("[twdll-remote] Archive ready: $mb MB")
+exit 0
+"""
+        else:
+            required_groups: list[list[str]] = []
+            optional_paths: list[str] = []
+            for name in binaries:
+                if only in ("all", "extract"):
+                    required_groups.append([f".twdll/extract/{name}.sqlite"])
+                    optional_paths.extend(
+                        [
+                            f".twdll/extract/{name}.report.json",
+                            f".twdll/extract/{name}.gpr",
+                            f".twdll/extract/{name}.rep",
+                        ]
+                    )
+                if only in ("all", "analyze"):
+                    required_groups.append(
+                        [f".twdll/analyze/{name}.gpr", f".twdll/analyze/{name}.rep"]
+                    )
+                    optional_paths.extend(
+                        [
+                            f".twdll/analyze/{name}.meta.json",
+                            f".twdll/analyze/{name}.report.json",
+                        ]
+                    )
+            ps_groups = ", ".join(
+                "@(" + ", ".join(_ps_quote(p) for p in group) + ")"
+                for group in required_groups
+            )
+            ps_optional = ", ".join(_ps_quote(p) for p in optional_paths)
+            pack_body = f"""
 $files = New-Object System.Collections.Generic.List[string]
 foreach ($group in @({ps_groups})) {{
     foreach ($f in $group) {{
@@ -552,7 +645,10 @@ foreach ($f in @({ps_optional})) {{
     }}
 }}
 $arc = Join-Path $env:USERPROFILE {_ps_quote(remote_archive)}
-[Console]::WriteLine("[twdll-remote] Packing $($files.Count) artifact(s) with zstd...")
+[Console]::WriteLine("[twdll-remote] Packing $($files.Count) artifact(s) with zstd:")
+foreach ($f in $files) {{
+    [Console]::WriteLine("  + $f")
+}}
 & tar --zstd -cf $arc @files
 if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}
 $mb = [math]::Round((Get-Item $arc).Length / 1MB, 1)
@@ -564,11 +660,99 @@ exit 0
             f"(Join-Path $env:USERPROFILE {_ps_quote(remote_archive)})"
         )
     else:
-        required_flat = [path for group in required_groups for path in group]
-        q_req = " ".join(shlex.quote(p) for p in required_flat)
-        q_opt = " ".join(shlex.quote(p) for p in optional_paths)
-        q_arc = shlex.quote(remote_archive)
-        pack_body = f"""
+        if is_all:
+            checks = []
+            for name in binaries:
+                if only in ("all", "extract"):
+                    q_sql = shlex.quote(f".twdll/extract/{name}.sqlite")
+                    q_opts = " ".join(
+                        shlex.quote(p)
+                        for p in [
+                            f".twdll/extract/{name}.report.json",
+                            f".twdll/extract/{name}.gpr",
+                            f".twdll/extract/{name}.rep",
+                        ]
+                    )
+                    checks.append(
+                        f"""if [ -e {q_sql} ]; then
+    set -- "$@" {q_sql}
+    for opt in {q_opts}; do
+        if [ -e "$opt" ]; then
+            set -- "$@" "$opt"
+        fi
+    done
+fi"""
+                    )
+                if only in ("all", "analyze"):
+                    q_gpr = shlex.quote(f".twdll/analyze/{name}.gpr")
+                    q_rep = shlex.quote(f".twdll/analyze/{name}.rep")
+                    q_opts = " ".join(
+                        shlex.quote(p)
+                        for p in [
+                            f".twdll/analyze/{name}.meta.json",
+                            f".twdll/analyze/{name}.report.json",
+                        ]
+                    )
+                    checks.append(
+                        f"""if [ -e {q_gpr} ]; then
+    set -- "$@" {q_gpr}
+    if [ -e {q_rep} ]; then
+        set -- "$@" {q_rep}
+    fi
+    for opt in {q_opts}; do
+        if [ -e "$opt" ]; then
+            set -- "$@" "$opt"
+        fi
+    done
+fi"""
+                    )
+            q_arc = shlex.quote(remote_archive)
+            checks_body = "\n".join(checks)
+            pack_body = f"""
+set -e
+set --
+{checks_body}
+if [ $# -eq 0 ]; then
+    echo "No remote database artifacts found to pull." >&2
+    exit 1
+fi
+arc="$HOME/{q_arc}"
+echo "[twdll-remote] Packing $# artifact(s) with zstd:"
+for f in "$@"; do
+    echo "  + $f"
+done
+tar --zstd -cf "$arc" "$@"
+mb=$(du -m "$arc" | cut -f1)
+echo "[twdll-remote] Archive ready: ${{mb}} MB"
+"""
+        else:
+            required_groups = []
+            optional_paths = []
+            for name in binaries:
+                if only in ("all", "extract"):
+                    required_groups.append([f".twdll/extract/{name}.sqlite"])
+                    optional_paths.extend(
+                        [
+                            f".twdll/extract/{name}.report.json",
+                            f".twdll/extract/{name}.gpr",
+                            f".twdll/extract/{name}.rep",
+                        ]
+                    )
+                if only in ("all", "analyze"):
+                    required_groups.append(
+                        [f".twdll/analyze/{name}.gpr", f".twdll/analyze/{name}.rep"]
+                    )
+                    optional_paths.extend(
+                        [
+                            f".twdll/analyze/{name}.meta.json",
+                            f".twdll/analyze/{name}.report.json",
+                        ]
+                    )
+            required_flat = [path for group in required_groups for path in group]
+            q_req = " ".join(shlex.quote(p) for p in required_flat)
+            q_opt = " ".join(shlex.quote(p) for p in optional_paths)
+            q_arc = shlex.quote(remote_archive)
+            pack_body = f"""
 set -e
 set --
 for f in {q_req}; do
@@ -584,12 +768,38 @@ for f in {q_opt}; do
     fi
 done
 arc="$HOME/{q_arc}"
-echo "[twdll-remote] Packing $# artifact(s) with zstd..."
+echo "[twdll-remote] Packing $# artifact(s) with zstd:"
+for f in "$@"; do
+    echo "  + $f"
+done
 tar --zstd -cf "$arc" "$@"
 mb=$(du -m "$arc" | cut -f1)
 echo "[twdll-remote] Archive ready: ${{mb}} MB"
 """
         cleanup_body = f'rm -f "$HOME/{q_arc}"'
+
+    return pack_body, cleanup_body
+
+
+def pull_databases(
+    root: Path,
+    cfg: RemoteConfig,
+    targets: Sequence[str],
+    *,
+    only: Literal["all", "analyze", "extract"] = "all",
+) -> int:
+    """Pack and download `.twdll/analyze` and/or `.twdll/extract` artifacts from remote."""
+    remote_os = detect_remote_os(cfg)
+    binaries, is_all = resolve_target_binaries(root, targets)
+
+    remote_archive = ".twdll-pull.tar.zst"
+    pack_body, cleanup_body = build_pack_script(
+        remote_os,
+        binaries,
+        is_all=is_all,
+        only=only,
+        remote_archive=remote_archive,
+    )
 
     rc = run_remote_shell(cfg, remote_os, pack_body, keep_awake=True)
     if rc != 0:
@@ -683,7 +893,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Which database artifact set to pull (default: all).",
     )
     pull_p.add_argument(
-        "targets", nargs="+", help="Binary names (e.g. attila_linux_64)."
+        "targets",
+        nargs="*",
+        default=["all"],
+        help="Binary names (e.g. attila_linux_64) or 'all' (default: all).",
     )
 
     shell_p = sub.add_parser(

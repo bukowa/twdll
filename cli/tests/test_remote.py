@@ -101,3 +101,93 @@ def test_normalize_binary_target_and_parser_aliases() -> None:
     assert push_parsed.force is True
     assert push_parsed.branch == "feature-x"
     assert push_parsed.no_stash is False
+
+
+def test_pull_db_parser_and_target_resolution() -> None:
+    remote = _load_remote_module()
+    parser = remote.build_parser()
+
+    # Default targets should be ["all"] when omitted
+    parsed_default = parser.parse_args(["--host", "box", "pull-db"])
+    assert parsed_default.cmd == "pull-db"
+    assert parsed_default.only == "all"
+    assert parsed_default.targets == ["all"]
+
+    # Explicit "all"
+    parsed_all = parser.parse_args(["--host", "box", "pull-db", "--only", "extract", "all"])
+    assert parsed_all.only == "extract"
+    assert parsed_all.targets == ["all"]
+
+    # Explicit single target
+    parsed_target = parser.parse_args(["--host", "box", "pull-db", "attila_windows_32"])
+    assert parsed_target.targets == ["attila_windows_32"]
+
+    # Target resolution: "all" expands to active binaries with is_all=True
+    binaries, is_all = remote.resolve_target_binaries(_REPO_ROOT, ["all"])
+    assert is_all is True
+    assert "attila_linux_64" in binaries
+    assert "attila_windows_32" in binaries
+    assert "rome2_windows_32" in binaries
+    assert "tob_windows_32" in binaries
+
+    # Target resolution: empty targets expands to active binaries with is_all=True
+    binaries_empty, is_all_empty = remote.resolve_target_binaries(_REPO_ROOT, [])
+    assert is_all_empty is True
+    assert binaries_empty == binaries
+
+    # Target resolution: explicit target
+    single_binaries, is_all_single = remote.resolve_target_binaries(
+        _REPO_ROOT, ["attila_windows_32.sqlite"]
+    )
+    assert is_all_single is False
+    assert single_binaries == ["attila_windows_32"]
+
+    # Target resolution: invalid target raises SystemExit
+    with pytest.raises(SystemExit, match="Unknown binary target"):
+        remote.resolve_target_binaries(_REPO_ROOT, ["nonexistent_binary"])
+
+
+def test_build_pack_script_prints_packed_artifacts() -> None:
+    remote = _load_remote_module()
+
+    # Windows script includes file iteration output
+    win_pack, win_clean = remote.build_pack_script(
+        "windows",
+        ["attila_windows_32"],
+        is_all=True,
+        only="all",
+        remote_archive=".twdll-pull.tar.zst",
+    )
+    assert '[Console]::WriteLine("  + $f")' in win_pack
+    assert "Packing $($files.Count) artifact(s) with zstd:" in win_pack
+    assert "Remove-Item" in win_clean
+
+    win_pack_single, _ = remote.build_pack_script(
+        "windows",
+        ["attila_windows_32"],
+        is_all=False,
+        only="extract",
+        remote_archive=".twdll-pull.tar.zst",
+    )
+    assert '[Console]::WriteLine("  + $f")' in win_pack_single
+
+    # Linux script includes file iteration output
+    linux_pack, linux_clean = remote.build_pack_script(
+        "linux",
+        ["attila_linux_64"],
+        is_all=True,
+        only="all",
+        remote_archive=".twdll-pull.tar.zst",
+    )
+    assert 'echo "  + $f"' in linux_pack
+    assert "Packing $# artifact(s) with zstd:" in linux_pack
+    assert 'rm -f "$HOME/.twdll-pull.tar.zst"' in linux_clean
+
+    linux_pack_single, _ = remote.build_pack_script(
+        "linux",
+        ["attila_linux_64"],
+        is_all=False,
+        only="extract",
+        remote_archive=".twdll-pull.tar.zst",
+    )
+    assert 'echo "  + $f"' in linux_pack_single
