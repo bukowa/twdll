@@ -114,6 +114,13 @@ class BinarySource(StrEnum):
     MISSING = "missing"
 
 
+class ArtifactState(StrEnum):
+    READY = "ready"
+    STALE = "stale"
+    INCOMPLETE = "incomplete"
+    MISSING = "missing"
+
+
 class ProgressKind(StrEnum):
     DOWNLOAD = "download"
     EXTRACT_ARCHIVE = "extract_archive"
@@ -498,6 +505,28 @@ class StepSummary:
 
 
 @dataclass(frozen=True)
+class AnalyzeStatus:
+    binary: BinaryName
+    state: ArtifactState
+    ready: bool
+    project_path: Path | None
+    ghidra_version: str | None = None
+    analyzed_at: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ExtractStatus:
+    binary: BinaryName
+    state: ArtifactState
+    ready: bool
+    db_path: Path | None
+    ghidra_version: str | None = None
+    extracted_at: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
 class WorkspaceStatus:
     root: Path
     config_file: Path
@@ -506,6 +535,8 @@ class WorkspaceStatus:
     toolchain: ToolchainStatus
     binaries: tuple[BinaryStatus, ...]
     steps: tuple[StepSummary, ...]
+    analyzed: tuple[AnalyzeStatus, ...] = ()
+    extracted: tuple[ExtractStatus, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return to_dict(self)
@@ -938,6 +969,33 @@ def is_analyze_project_ready(
     )
 
 
+def read_analyze_meta(meta_path: Path) -> dict[str, str] | None:
+    """Return string metadata fields from an analyze `.meta.json` file, or `None` if unreadable."""
+    data = _read_json_dict(meta_path)
+    if data is None:
+        return None
+    result: dict[str, str] = {}
+    for key, value in data.items():
+        stripped = _optional_nonempty_str(value)
+        if stripped is not None:
+            result[key] = stripped
+    return result
+
+
+def parse_utc_timestamp(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp into UTC, returning `None` if absent or invalid."""
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = datetime.fromisoformat(stripped)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
 def read_analyze_timestamp_raw(meta_path: Path) -> str | None:
     """Return raw stripped UTC `analyzed_at` string from `.meta.json`, or None if invalid."""
     data = _read_json_dict(meta_path)
@@ -948,14 +1006,7 @@ def read_analyze_timestamp_raw(meta_path: Path) -> str | None:
 
 def read_analyze_timestamp(meta_path: Path) -> datetime | None:
     """Parse UTC `analyzed_at` ISO-8601 timestamp from `.meta.json`, or `None` if absent/invalid."""
-    stripped = read_analyze_timestamp_raw(meta_path)
-    if stripped is None:
-        return None
-    try:
-        parsed = datetime.fromisoformat(stripped)
-    except ValueError:
-        return None
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return parse_utc_timestamp(read_analyze_timestamp_raw(meta_path))
 
 
 def is_extract_ghidra_meta_valid(

@@ -41,11 +41,14 @@ from twdll.domain import (
     REFERENCE_BINARIES,
     SELECTABLE_TARGETS,
     STEAM_CONSOLE_URL,
+    AnalyzeStatus,
+    ArtifactState,
     BinaryArch,
     BinaryName,
     BinarySpec,
     BinaryStatus,
     CleanTarget,
+    ExtractStatus,
     HostOS,
     ProgressCallback,
     ProgressEvent,
@@ -60,6 +63,7 @@ from twdll.domain import (
     WorkspaceContext,
     noop_progress,
     normalize_targets,
+    parse_utc_timestamp,
     verify_binary_header,
 )
 from twdll.extract import extract, open_ghidra
@@ -365,6 +369,70 @@ def _print_binaries(binaries: Sequence[BinaryStatus]) -> None:
         if binary.instruction is not None:
             color = "yellow" if binary.staged and binary.sha256_match is False else "cyan"
             _console.print(f"  [{color}]-> {binary.name.value}:[/] {binary.instruction}")
+
+
+def _artifact_state_badge(state: ArtifactState) -> str:
+    match state:
+        case ArtifactState.READY:
+            return "[bold green]ready[/]"
+        case ArtifactState.STALE:
+            return "[bold yellow]stale[/]"
+        case ArtifactState.INCOMPLETE:
+            return "[bold yellow]incomplete[/]"
+        case ArtifactState.MISSING:
+            return "[bold red]missing[/]"
+
+
+def _format_utc_timestamp(raw: str | None) -> str:
+    if raw is None:
+        return "-"
+    parsed = parse_utc_timestamp(raw)
+    if parsed is None:
+        return raw
+    return parsed.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _print_artifact_table(
+    title_prefix: str,
+    timestamp_column: str,
+    items: Sequence[AnalyzeStatus | ExtractStatus],
+) -> None:
+    ready_count = sum(1 for item in items if item.ready)
+    if items and ready_count == len(items):
+        count_style = "green"
+    elif ready_count > 0:
+        count_style = "yellow"
+    else:
+        count_style = "red"
+    table = Table(
+        title=f"{title_prefix} ([bold {count_style}]{ready_count}/{len(items)} ready[/])",
+        title_justify="left",
+        show_header=True,
+        header_style="bold cyan",
+    )
+    table.add_column("Binary", style="bold", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Ghidra", style="dim", no_wrap=True)
+    table.add_column(timestamp_column, style="dim", no_wrap=True)
+    table.add_column("Location")
+    for item in items:
+        if isinstance(item, AnalyzeStatus):
+            timestamp = item.analyzed_at
+            loc_path = item.project_path
+        else:
+            timestamp = item.extracted_at
+            loc_path = item.db_path
+        table.add_row(
+            item.binary.value,
+            _artifact_state_badge(item.state),
+            item.ghidra_version or "-",
+            _format_utc_timestamp(timestamp),
+            str(loc_path) if loc_path is not None else "-",
+        )
+    _console.print(table)
+    for item in items:
+        if item.reason is not None:
+            _console.print(f"  [yellow]-> {item.binary.value}:[/] {item.reason}")
 
 
 def _print_steps(steps: Sequence[StepSummary]) -> None:
@@ -689,6 +757,8 @@ def status_command(
     )
     _print_binaries(result.binaries)
     _print_toolchain(result.toolchain)
+    _print_artifact_table("Analyzed", "Analyzed At", result.analyzed)
+    _print_artifact_table("Extracted", "Extracted At", result.extracted)
     _print_steps(result.steps)
 
 

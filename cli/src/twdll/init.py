@@ -22,6 +22,7 @@ from typing import cast
 import certifi
 import vdf
 
+from twdll.database import read_extract_db_meta
 from twdll.domain import (
     BINARY_SPECS,
     C_TOOLCHAIN_PORTABLE_SPECS,
@@ -33,6 +34,8 @@ from twdll.domain import (
     JDK_PORTABLE_SPECS,
     RUST_PORTABLE_SPECS,
     STEAM_CONSOLE_URL,
+    AnalyzeStatus,
+    ArtifactState,
     BinaryArch,
     BinaryName,
     BinarySource,
@@ -40,6 +43,7 @@ from twdll.domain import (
     BinaryStatus,
     CleanResult,
     CleanTarget,
+    ExtractStatus,
     HostOS,
     InitResult,
     PortableArchiveSpec,
@@ -60,6 +64,9 @@ from twdll.domain import (
     default_steamapps_subdirs,
     noop_progress,
     optional_path,
+    parse_utc_timestamp,
+    read_analyze_meta,
+    read_ghidra_version,
     resolve_toolchain,
     verify_binary_header,
 )
@@ -1041,6 +1048,180 @@ def resolve_all_binaries(
     return tuple(results)
 
 
+def _expected_ghidra_version(toolchain: ToolchainStatus) -> str | None:
+    for tool in toolchain.tools:
+        if tool.name is ToolName.GHIDRA and tool.ready and tool.path is not None:
+            return read_ghidra_version(tool.path)
+    return None
+
+
+def _artifact_mismatch_reason(
+    binary: BinaryStatus,
+    recorded_sha256: str | None,
+    recorded_ghidra_version: str | None,
+    expected_ghidra_version: str | None,
+) -> str | None:
+    if not binary.staged or binary.sha256 is None:
+        return "binary not staged"
+    if recorded_sha256 != binary.sha256:
+        return "binary SHA-256 mismatch"
+    if (
+        expected_ghidra_version is not None
+        and recorded_ghidra_version is not None
+        and recorded_ghidra_version != expected_ghidra_version
+    ):
+        return f"Ghidra version mismatch ({recorded_ghidra_version} != {expected_ghidra_version})"
+    return None
+
+
+def _inspect_analyze_status(
+    ctx: WorkspaceContext,
+    binary: BinaryStatus,
+    expected_ghidra_version: str | None,
+) -> AnalyzeStatus:
+    gpr_path = ctx.paths.ghidra_gpr_path(binary.name)
+    rep_dir = ctx.paths.ghidra_rep_dir(binary.name)
+    meta_path = ctx.paths.analyze_meta_path(binary.name)
+    if not (gpr_path.exists() or rep_dir.exists() or meta_path.exists()):
+        return AnalyzeStatus(
+            binary=binary.name,
+            state=ArtifactState.MISSING,
+            ready=False,
+            project_path=None,
+        )
+
+    meta = read_analyze_meta(meta_path)
+    ghidra_version = meta.get("ghidra_version") if meta else None
+    analyzed_at = meta.get("analyzed_at") if meta else None
+    present_gpr = gpr_path if gpr_path.is_file() else None
+
+    missing_parts: list[str] = []
+    if present_gpr is None:
+        missing_parts.append(gpr_path.name)
+    if not rep_dir.is_dir():
+        missing_parts.append(f"{rep_dir.name}/")
+    if not meta_path.is_file():
+        missing_parts.append(meta_path.name)
+    if missing_parts:
+        return AnalyzeStatus(
+            binary=binary.name,
+            state=ArtifactState.INCOMPLETE,
+            ready=False,
+            project_path=present_gpr,
+            ghidra_version=ghidra_version,
+            analyzed_at=analyzed_at,
+            reason=f"missing {', '.join(missing_parts)}",
+        )
+
+    if meta is None or meta.get("binary") != binary.name.value:
+        return AnalyzeStatus(
+            binary=binary.name,
+            state=ArtifactState.INCOMPLETE,
+            ready=False,
+            project_path=present_gpr,
+            ghidra_version=ghidra_version,
+            analyzed_at=analyzed_at,
+            reason=f"invalid {meta_path.name}",
+        )
+
+    mismatch = _artifact_mismatch_reason(
+        binary,
+        meta.get("binary_sha256"),
+        ghidra_version,
+        expected_ghidra_version,
+    )
+    if mismatch is not None:
+        return AnalyzeStatus(
+            binary=binary.name,
+            state=ArtifactState.STALE,
+            ready=False,
+            project_path=present_gpr,
+            ghidra_version=ghidra_version,
+            analyzed_at=analyzed_at,
+            reason=mismatch,
+        )
+
+    return AnalyzeStatus(
+        binary=binary.name,
+        state=ArtifactState.READY,
+        ready=True,
+        project_path=present_gpr,
+        ghidra_version=ghidra_version,
+        analyzed_at=analyzed_at,
+    )
+
+
+def _inspect_extract_status(
+    ctx: WorkspaceContext,
+    binary: BinaryStatus,
+    analyze_status: AnalyzeStatus,
+    expected_ghidra_version: str | None,
+) -> ExtractStatus:
+    db_path = ctx.paths.extract_db_path(binary.name)
+    if not db_path.exists():
+        return ExtractStatus(
+            binary=binary.name,
+            state=ArtifactState.MISSING,
+            ready=False,
+            db_path=None,
+        )
+
+    meta = read_extract_db_meta(db_path)
+    present_db = db_path if db_path.is_file() else None
+    ghidra_version = (meta.get("ghidra_version") or None) if meta else None
+    extracted_at = (meta.get("extracted_at") or None) if meta else None
+
+    if meta is None or meta.get("completed") != "true" or meta.get("binary") != binary.name.value:
+        return ExtractStatus(
+            binary=binary.name,
+            state=ArtifactState.INCOMPLETE,
+            ready=False,
+            db_path=present_db,
+            ghidra_version=ghidra_version,
+            extracted_at=extracted_at,
+            reason="incomplete or unreadable SQLite DB",
+        )
+
+    mismatch = _artifact_mismatch_reason(
+        binary,
+        meta.get("binary_sha256") or None,
+        ghidra_version,
+        expected_ghidra_version,
+    )
+    if mismatch is not None:
+        return ExtractStatus(
+            binary=binary.name,
+            state=ArtifactState.STALE,
+            ready=False,
+            db_path=present_db,
+            ghidra_version=ghidra_version,
+            extracted_at=extracted_at,
+            reason=mismatch,
+        )
+
+    analyzed_dt = parse_utc_timestamp(analyze_status.analyzed_at)
+    extracted_dt = parse_utc_timestamp(extracted_at)
+    if analyzed_dt is not None and (extracted_dt is None or extracted_dt < analyzed_dt):
+        return ExtractStatus(
+            binary=binary.name,
+            state=ArtifactState.STALE,
+            ready=False,
+            db_path=present_db,
+            ghidra_version=ghidra_version,
+            extracted_at=extracted_at,
+            reason="older than latest analyze",
+        )
+
+    return ExtractStatus(
+        binary=binary.name,
+        state=ArtifactState.READY,
+        ready=True,
+        db_path=present_db,
+        ghidra_version=ghidra_version,
+        extracted_at=extracted_at,
+    )
+
+
 def status(
     ctx: WorkspaceContext,
     steam_roots: Sequence[Path] | None = None,
@@ -1048,14 +1229,26 @@ def status(
     """Read-only workspace status inspection (`twdll status`)."""
     roots = tuple(steam_roots) if steam_roots is not None else candidate_steam_roots(ctx.host_os)
     steamapps_dirs = discover_steamapps_dirs(roots, host_os=ctx.host_os)
+    toolchain = resolve_toolchain(ctx)
+    binaries = resolve_all_binaries(ctx, steamapps_dirs, stage=False)
+    expected_ghidra_version = _expected_ghidra_version(toolchain)
+    analyzed = tuple(
+        _inspect_analyze_status(ctx, binary, expected_ghidra_version) for binary in binaries
+    )
+    extracted = tuple(
+        _inspect_extract_status(ctx, binary, analyze_item, expected_ghidra_version)
+        for binary, analyze_item in zip(binaries, analyzed, strict=True)
+    )
     return WorkspaceStatus(
         root=ctx.root,
         config_file=ctx.paths.config_file,
         config_exists=ctx.paths.config_file.is_file(),
         host_os=ctx.host_os,
-        toolchain=resolve_toolchain(ctx),
-        binaries=resolve_all_binaries(ctx, steamapps_dirs, stage=False),
+        toolchain=toolchain,
+        binaries=binaries,
         steps=inspect_step_directories(ctx),
+        analyzed=analyzed,
+        extracted=extracted,
     )
 
 

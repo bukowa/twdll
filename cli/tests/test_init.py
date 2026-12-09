@@ -18,15 +18,22 @@ from typer.testing import CliRunner
 
 import twdll.init as init_mod
 from twdll.cli import app, parse_target_selection
-from twdll.database import list_sqlite_tables
+from twdll.database import (
+    finalize_extract_staging_db,
+    init_extract_staging_db,
+    list_sqlite_tables,
+)
 from twdll.domain import (
     BINARY_SPECS,
     SELECTABLE_TARGETS,
     STEAM_CONSOLE_URL,
+    Address,
+    ArtifactState,
     BinaryArch,
     BinaryName,
     BinarySource,
     CleanTarget,
+    ExtractMeta,
     HostOS,
     ProgressCallback,
     ProgressEvent,
@@ -880,3 +887,124 @@ def test_create_ssl_context_keeps_system_certs_when_present(
     result = init_mod._create_ssl_context()
     assert result is fake_ctx
     assert loaded == []
+
+
+def test_status_reports_analyzed_and_extracted_states(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(init_mod, "candidate_steam_roots", lambda _host_os: ())
+    ctx = WorkspaceContext.from_root(tmp_path)
+    init_mod.save_config(ctx)
+
+    linux_bin = make_fake_elf64(ctx.paths.staged_binary_path(BinaryName.ATTILA_LINUX_64))
+    linux_sha = compute_file_sha256(linux_bin)
+    assert linux_sha is not None
+
+    win_bin = make_fake_pe32(ctx.paths.staged_binary_path(BinaryName.ATTILA_WINDOWS_32))
+    win_sha = compute_file_sha256(win_bin)
+    assert win_sha is not None
+
+    rome2_bin = make_fake_pe32(ctx.paths.staged_binary_path(BinaryName.ROME2_WINDOWS_32))
+    rome2_sha = compute_file_sha256(rome2_bin)
+    assert rome2_sha is not None
+
+    # Ready analyze + ready extract for attila_linux_64.
+    ctx.paths.ghidra_gpr_path(BinaryName.ATTILA_LINUX_64).parent.mkdir(parents=True, exist_ok=True)
+    ctx.paths.ghidra_gpr_path(BinaryName.ATTILA_LINUX_64).write_text("gpr", encoding="utf-8")
+    ctx.paths.ghidra_rep_dir(BinaryName.ATTILA_LINUX_64).mkdir()
+    ctx.paths.analyze_meta_path(BinaryName.ATTILA_LINUX_64).write_text(
+        json.dumps(
+            {
+                "binary": BinaryName.ATTILA_LINUX_64.value,
+                "binary_sha256": linux_sha,
+                "analyzed_at": "2026-12-09T10:00:00+00:00",
+                "ghidra_version": "12.2_PUBLIC",
+            }
+        ),
+        encoding="utf-8",
+    )
+    linux_staging = ctx.paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
+    init_extract_staging_db(linux_staging, spec=BINARY_SPECS[BinaryName.ATTILA_LINUX_64])
+    finalize_extract_staging_db(
+        linux_staging,
+        ctx.paths.extract_db_path(BinaryName.ATTILA_LINUX_64),
+        meta=ExtractMeta(
+            binary=BinaryName.ATTILA_LINUX_64,
+            arch=BinaryArch.ELF64,
+            pointer_size=8,
+            binary_sha256=linux_sha,
+            image_base=Address(0x400000),
+            extracted_at="2026-12-09T11:00:00+00:00",
+            ghidra_version="12.2_PUBLIC",
+        ),
+    )
+
+    # Stale analyze (sha mismatch) + stale extract (older than analyze) for attila_windows_32.
+    ctx.paths.ghidra_gpr_path(BinaryName.ATTILA_WINDOWS_32).write_text("gpr", encoding="utf-8")
+    ctx.paths.ghidra_rep_dir(BinaryName.ATTILA_WINDOWS_32).mkdir()
+    ctx.paths.analyze_meta_path(BinaryName.ATTILA_WINDOWS_32).write_text(
+        json.dumps(
+            {
+                "binary": BinaryName.ATTILA_WINDOWS_32.value,
+                "binary_sha256": "deadbeef",
+                "analyzed_at": "2026-12-09T12:00:00+00:00",
+                "ghidra_version": "12.2_PUBLIC",
+            }
+        ),
+        encoding="utf-8",
+    )
+    win_staging = ctx.paths.extract_staging_db_path(BinaryName.ATTILA_WINDOWS_32)
+    init_extract_staging_db(win_staging, spec=BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32])
+    finalize_extract_staging_db(
+        win_staging,
+        ctx.paths.extract_db_path(BinaryName.ATTILA_WINDOWS_32),
+        meta=ExtractMeta(
+            binary=BinaryName.ATTILA_WINDOWS_32,
+            arch=BinaryArch.PE32,
+            pointer_size=4,
+            binary_sha256=win_sha,
+            image_base=Address(0x10000000),
+            extracted_at="2026-12-09T11:00:00+00:00",
+            ghidra_version="12.2_PUBLIC",
+        ),
+    )
+
+    # Incomplete analyze (missing .rep/) + incomplete extract (staging DB left as final) for rome2.
+    ctx.paths.ghidra_gpr_path(BinaryName.ROME2_WINDOWS_32).write_text("gpr", encoding="utf-8")
+    rome2_db = ctx.paths.extract_db_path(BinaryName.ROME2_WINDOWS_32)
+    init_extract_staging_db(rome2_db, spec=BINARY_SPECS[BinaryName.ROME2_WINDOWS_32])
+    assert rome2_sha is not None
+
+    ws_status = status(ctx, steam_roots=())
+    analyzed_by_name = {item.binary: item for item in ws_status.analyzed}
+    extracted_by_name = {item.binary: item for item in ws_status.extracted}
+
+    assert analyzed_by_name[BinaryName.ATTILA_LINUX_64].state is ArtifactState.READY
+    assert analyzed_by_name[BinaryName.ATTILA_LINUX_64].ready is True
+    assert analyzed_by_name[BinaryName.ATTILA_WINDOWS_32].state is ArtifactState.STALE
+    assert analyzed_by_name[BinaryName.ATTILA_WINDOWS_32].reason == "binary SHA-256 mismatch"
+    assert analyzed_by_name[BinaryName.ROME2_WINDOWS_32].state is ArtifactState.INCOMPLETE
+    assert analyzed_by_name[BinaryName.TOB_WINDOWS_32].state is ArtifactState.MISSING
+
+    assert extracted_by_name[BinaryName.ATTILA_LINUX_64].state is ArtifactState.READY
+    assert extracted_by_name[BinaryName.ATTILA_LINUX_64].ready is True
+    assert extracted_by_name[BinaryName.ATTILA_WINDOWS_32].state is ArtifactState.STALE
+    assert extracted_by_name[BinaryName.ATTILA_WINDOWS_32].reason == "older than latest analyze"
+    assert extracted_by_name[BinaryName.ROME2_WINDOWS_32].state is ArtifactState.INCOMPLETE
+    assert extracted_by_name[BinaryName.TOB_WINDOWS_32].state is ArtifactState.MISSING
+
+    monkeypatch.chdir(tmp_path)
+    json_out = runner.invoke(app, ["status", "--json"])
+    assert json_out.exit_code == 0
+    payload = cast("dict[str, object]", json.loads(json_out.stdout))
+    analyzed_json = cast("list[dict[str, object]]", payload["analyzed"])
+    extracted_json = cast("list[dict[str, object]]", payload["extracted"])
+    assert [row["state"] for row in analyzed_json] == ["ready", "stale", "incomplete", "missing"]
+    assert [row["state"] for row in extracted_json] == ["ready", "stale", "incomplete", "missing"]
+
+    text_out = runner.invoke(app, ["status"])
+    assert text_out.exit_code == 0
+    assert "Analyzed (1/4 ready)" in text_out.stdout
+    assert "Extracted (1/4 ready)" in text_out.stdout
+    assert "older than latest analyze" in text_out.stdout

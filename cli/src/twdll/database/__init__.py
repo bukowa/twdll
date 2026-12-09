@@ -36,6 +36,7 @@ from twdll.database.staging import (
     load_dwarf_struct_layouts,
     load_dwarf_type_shells,
     load_dwarf_vtable_function_signatures,
+    read_extract_db_meta,
     read_extract_db_provenance,
 )
 
@@ -63,6 +64,7 @@ __all__ = [
     "load_dwarf_type_shells",
     "load_dwarf_vtable_function_signatures",
     "pe_ret_kind",
+    "read_extract_db_meta",
     "read_extract_db_provenance",
     "read_extract_db_summary",
     "readonly_uri",
