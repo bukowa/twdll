@@ -26,7 +26,9 @@ from twdll.domain import (
     PassStats,
     WorkspaceContext,
     is_analyze_meta_valid,
+    is_extract_ghidra_meta_valid,
     read_analyze_timestamp,
+    read_analyze_timestamp_raw,
     resolve_dwarf_exporter,
     to_dict,
 )
@@ -170,6 +172,65 @@ def test_has_dwarf_flag_and_analyze_meta_validation(tmp_path: Path) -> None:
     payload = to_dict(res)
     assert payload["binary"] == "attila_linux_64"
     assert payload["pseudocode_skipped"] == 0
+
+
+def test_extract_ghidra_meta_and_timestamp_raw_validation(tmp_path: Path) -> None:
+    ctx = WorkspaceContext.from_root(tmp_path)
+    meta_path = ctx.paths.extract_ghidra_meta_path(BinaryName.ATTILA_LINUX_64)
+    assert meta_path == ctx.paths.extract_dir / "attila_linux_64.meta.json"
+
+    # Missing file
+    assert read_analyze_timestamp_raw(meta_path) is None
+    assert not is_extract_ghidra_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha1")
+
+    # Corrupt / non-dict JSON
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text("not json", encoding="utf-8")
+    assert read_analyze_timestamp_raw(meta_path) is None
+    assert not is_extract_ghidra_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha1")
+
+    meta_path.write_text("[]", encoding="utf-8")
+    assert read_analyze_timestamp_raw(meta_path) is None
+    assert not is_extract_ghidra_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha1")
+
+    # Valid JSON with whitespace
+    meta_path.write_text(
+        json.dumps(
+            {
+                "binary": "attila_linux_64",
+                "binary_sha256": "sha1",
+                "analyzed_at": "  2026-01-01T00:00:00+00:00  \n",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert read_analyze_timestamp_raw(meta_path) == "2026-01-01T00:00:00+00:00"
+
+    # Valid without expected_analyzed_at (e.g. pulled archive without analyze cache)
+    assert is_extract_ghidra_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha1")
+    assert not is_extract_ghidra_meta_valid(meta_path, BinaryName.ATTILA_LINUX_64, "sha2")
+    assert not is_extract_ghidra_meta_valid(meta_path, BinaryName.ATTILA_WINDOWS_32, "sha1")
+
+    # Valid with matching expected_analyzed_at (whitespace tolerant)
+    assert is_extract_ghidra_meta_valid(
+        meta_path,
+        BinaryName.ATTILA_LINUX_64,
+        "sha1",
+        expected_analyzed_at="2026-01-01T00:00:00+00:00",
+    )
+    assert is_extract_ghidra_meta_valid(
+        meta_path,
+        BinaryName.ATTILA_LINUX_64,
+        "sha1",
+        expected_analyzed_at="  2026-01-01T00:00:00+00:00  ",
+    )
+    # Stale timestamp invalidates
+    assert not is_extract_ghidra_meta_valid(
+        meta_path,
+        BinaryName.ATTILA_LINUX_64,
+        "sha1",
+        expected_analyzed_at="2026-02-02T00:00:00+00:00",
+    )
 
 
 def test_ghidra_registries_cover_all_binaries() -> None:

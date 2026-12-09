@@ -159,6 +159,7 @@ def test_build_pack_script_prints_packed_artifacts() -> None:
         remote_archive=".twdll-pull.tar.zst",
     )
     assert '[Console]::WriteLine("  + $f")' in win_pack
+    assert ".twdll/extract/attila_windows_32.meta.json" in win_pack
     assert "Packing $($files.Count) artifact(s) with zstd:" in win_pack
     assert "Remove-Item" in win_clean
 
@@ -170,6 +171,7 @@ def test_build_pack_script_prints_packed_artifacts() -> None:
         remote_archive=".twdll-pull.tar.zst",
     )
     assert '[Console]::WriteLine("  + $f")' in win_pack_single
+    assert ".twdll/extract/attila_windows_32.meta.json" in win_pack_single
 
     # Linux script includes file iteration output
     linux_pack, linux_clean = remote.build_pack_script(
@@ -180,6 +182,7 @@ def test_build_pack_script_prints_packed_artifacts() -> None:
         remote_archive=".twdll-pull.tar.zst",
     )
     assert 'echo "  + $f"' in linux_pack
+    assert ".twdll/extract/attila_linux_64.meta.json" in linux_pack
     assert "Packing $# artifact(s) with zstd:" in linux_pack
     assert 'rm -f "$HOME/.twdll-pull.tar.zst"' in linux_clean
 
@@ -191,3 +194,4 @@ def test_build_pack_script_prints_packed_artifacts() -> None:
         remote_archive=".twdll-pull.tar.zst",
     )
     assert 'echo "  + $f"' in linux_pack_single
+    assert ".twdll/extract/attila_linux_64.meta.json" in linux_pack_single

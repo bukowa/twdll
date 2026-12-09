@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from collections.abc import Generator
 from contextlib import closing, contextmanager
@@ -61,7 +62,12 @@ def _make_ctx(
     return replace(WorkspaceContext.from_root(tmp_path), host_os=host_os, config=config)
 
 
-def _stage_analyzed_binary(ctx: WorkspaceContext, binary: BinaryName) -> str:
+def _stage_analyzed_binary(
+    ctx: WorkspaceContext,
+    binary: BinaryName,
+    *,
+    analyzed_at: str = "2026-01-01T00:00:00+00:00",
+) -> str:
     staged = ctx.paths.staged_binary_path(binary)
     staged.parent.mkdir(parents=True, exist_ok=True)
     staged.write_bytes(f"binary-{binary.value}".encode())
@@ -75,7 +81,13 @@ def _stage_analyzed_binary(ctx: WorkspaceContext, binary: BinaryName) -> str:
     gpr.write_text("gpr", encoding="utf-8")
     rep.mkdir(parents=True, exist_ok=True)
     meta.write_text(
-        json.dumps({"binary": binary.value, "binary_sha256": sha}),
+        json.dumps(
+            {
+                "binary": binary.value,
+                "binary_sha256": sha,
+                "analyzed_at": analyzed_at,
+            }
+        ),
         encoding="utf-8",
     )
     return sha
@@ -436,6 +448,12 @@ def test_extract_save_ghidra_project_from_config_and_override(
     )
     assert calls["save_to"] == 1
     assert calls["dwarf_passes"] == 2
+    extract_meta = ctx.paths.extract_ghidra_meta_path(BinaryName.ATTILA_LINUX_64)
+    assert extract_meta.exists()
+    saved_meta = json.loads(extract_meta.read_text(encoding="utf-8"))
+    assert saved_meta["binary"] == BinaryName.ATTILA_LINUX_64.value
+    assert saved_meta["binary_sha256"] is not None
+    assert saved_meta["analyzed_at"] == "2026-01-01T00:00:00+00:00"
 
     # Config save_ghidra_projects=True saves on forced extract; False override skips saving.
     ctx_save = replace(ctx, config=replace(ctx.config, save_ghidra_projects=True))
@@ -474,6 +492,13 @@ def test_open_ghidra_builds_on_demand_and_launches(
     assert second.built is False
     assert calls["start"] == 1
     assert calls["launch"] == 2
+
+    # Even if .twdll/analyze/ is completely deleted, enriched project opens without rebuilding.
+    shutil.rmtree(ctx.paths.analyze_dir)
+    third = extract_mod.open_ghidra(ctx, BinaryName.ATTILA_LINUX_64)
+    assert third.built is False
+    assert calls["start"] == 1
+    assert calls["launch"] == 3
 
     monkeypatch.chdir(tmp_path)
     runner = CliRunner()

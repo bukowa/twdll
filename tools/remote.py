@@ -549,6 +549,7 @@ def build_pack_script(
                     opt = ", ".join(
                         _ps_quote(p)
                         for p in [
+                            f".twdll/extract/{name}.meta.json",
                             f".twdll/extract/{name}.report.json",
                             f".twdll/extract/{name}.gpr",
                             f".twdll/extract/{name}.rep",
@@ -608,6 +609,7 @@ exit 0
                     required_groups.append([f".twdll/extract/{name}.sqlite"])
                     optional_paths.extend(
                         [
+                            f".twdll/extract/{name}.meta.json",
                             f".twdll/extract/{name}.report.json",
                             f".twdll/extract/{name}.gpr",
                             f".twdll/extract/{name}.rep",
@@ -668,6 +670,7 @@ exit 0
                     q_opts = " ".join(
                         shlex.quote(p)
                         for p in [
+                            f".twdll/extract/{name}.meta.json",
                             f".twdll/extract/{name}.report.json",
                             f".twdll/extract/{name}.gpr",
                             f".twdll/extract/{name}.rep",
@@ -733,6 +736,7 @@ echo "[twdll-remote] Archive ready: ${{mb}} MB"
                     required_groups.append([f".twdll/extract/{name}.sqlite"])
                     optional_paths.extend(
                         [
+                            f".twdll/extract/{name}.meta.json",
                             f".twdll/extract/{name}.report.json",
                             f".twdll/extract/{name}.gpr",
                             f".twdll/extract/{name}.rep",

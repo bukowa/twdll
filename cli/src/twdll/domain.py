@@ -371,6 +371,9 @@ class WorkspacePaths:
     def extract_ghidra_rep_dir(self, binary: BinaryName) -> Path:
         return self.extract_dir / f"{binary.value}{FileSuffix.GHIDRA_REP.value}"
 
+    def extract_ghidra_meta_path(self, binary: BinaryName) -> Path:
+        return self.extract_dir / f"{binary.value}{FileSuffix.META_JSON.value}"
+
 
 def serialize_value(value: object) -> object:
     """Convert domain objects (`Path`, `StrEnum`, dataclasses, tuples) to JSON-ready primitives."""
@@ -711,8 +714,8 @@ def is_analyze_meta_valid(
     return data.get("binary") == binary.value and data.get("binary_sha256") == expected_sha256
 
 
-def read_analyze_timestamp(meta_path: Path) -> datetime | None:
-    """Parse UTC `analyzed_at` ISO-8601 timestamp from `.meta.json`, or `None` if absent/invalid."""
+def read_analyze_timestamp_raw(meta_path: Path) -> str | None:
+    """Return raw stripped UTC `analyzed_at` string from `.meta.json`, or None if invalid."""
     if not meta_path.is_file():
         return None
     try:
@@ -726,13 +729,51 @@ def read_analyze_timestamp(meta_path: Path) -> datetime | None:
     if not isinstance(raw_ts, str):
         return None
     stripped = raw_ts.strip()
-    if not stripped:
+    return stripped or None
+
+
+def read_analyze_timestamp(meta_path: Path) -> datetime | None:
+    """Parse UTC `analyzed_at` ISO-8601 timestamp from `.meta.json`, or `None` if absent/invalid."""
+    stripped = read_analyze_timestamp_raw(meta_path)
+    if stripped is None:
         return None
     try:
         parsed = datetime.fromisoformat(stripped)
     except ValueError:
         return None
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def is_extract_ghidra_meta_valid(
+    meta_path: Path,
+    binary: BinaryName,
+    expected_sha256: str,
+    expected_analyzed_at: str | None = None,
+) -> bool:
+    """Return True if an extract ghidra `.meta.json` matches binary, sha256, and timestamp."""
+    if not meta_path.is_file():
+        return False
+    try:
+        raw: object = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    try:
+        data = cast("dict[str, object]", raw)
+        if data.get("binary") != binary.value or data.get("binary_sha256") != expected_sha256:
+            return False
+        meta_ts = data.get("analyzed_at")
+        if not isinstance(meta_ts, str):
+            return False
+        stripped_meta_ts = meta_ts.strip()
+        if not stripped_meta_ts:
+            return False
+        return not (
+            expected_analyzed_at is not None and stripped_meta_ts != expected_analyzed_at.strip()
+        )
+    except (KeyError, TypeError, AttributeError):
+        return False
 
 
 @dataclass(frozen=True)

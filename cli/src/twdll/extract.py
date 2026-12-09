@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import math
+import os
 import subprocess
 import tempfile
 import time
@@ -41,8 +41,10 @@ from twdll.domain import (
     active_binaries,
     compute_file_sha256,
     is_analyze_meta_valid,
+    is_extract_ghidra_meta_valid,
     noop_progress,
     read_analyze_timestamp,
+    read_analyze_timestamp_raw,
     resolve_dwarf_exporter,
 )
 
@@ -86,13 +88,51 @@ def _is_analyze_ready(ctx: WorkspaceContext, binary: BinaryName, expected_sha256
     )
 
 
-def _is_enriched_ghidra_ready(ctx: WorkspaceContext, binary: BinaryName) -> bool:
+def _write_extract_ghidra_meta_atomic(
+    meta_path: Path,
+    binary: BinaryName,
+    binary_sha256: str,
+    analyzed_at: str,
+) -> None:
+    payload = {
+        "binary": binary.value,
+        "binary_sha256": binary_sha256,
+        "analyzed_at": analyzed_at,
+    }
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=meta_path.parent,
+        prefix=f"{meta_path.stem}_",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+        tmp_path.replace(meta_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _is_enriched_ghidra_ready(
+    ctx: WorkspaceContext,
+    binary: BinaryName,
+    expected_sha256: str,
+    expected_analyzed_at: str | None,
+) -> bool:
     gpr_path = ctx.paths.extract_ghidra_gpr_path(binary)
     rep_dir = ctx.paths.extract_ghidra_rep_dir(binary)
     if not (gpr_path.is_file() and rep_dir.is_dir()):
         return False
-    analyzed_at = read_analyze_timestamp(ctx.paths.analyze_meta_path(binary))
-    return analyzed_at is None or gpr_path.stat().st_mtime >= math.floor(analyzed_at.timestamp())
+    meta_path = ctx.paths.extract_ghidra_meta_path(binary)
+    return is_extract_ghidra_meta_valid(
+        meta_path,
+        binary,
+        expected_sha256,
+        expected_analyzed_at,
+    )
 
 
 def _resolve_targets(
@@ -272,9 +312,16 @@ def _build_enriched_ghidra_project(
     if not ENRICH_PASSES[binary]:
         return src_gpr
 
+    meta_path = ctx.paths.analyze_meta_path(binary)
+    analyzed_at_raw = read_analyze_timestamp_raw(meta_path)
+    if analyzed_at_raw is None:
+        msg = f"Missing 'analyzed_at' in {meta_path}; re-run 'twdll analyze {binary.value}'"
+        raise RuntimeError(msg)
+
+    extract_meta_path = ctx.paths.extract_ghidra_meta_path(binary)
     existing_db = ctx.paths.extract_db_path(binary)
     staged_path = ctx.paths.staged_binary_path(binary)
-    analyzed_at = read_analyze_timestamp(ctx.paths.analyze_meta_path(binary))
+    analyzed_at = read_analyze_timestamp(meta_path)
     if database.is_extract_db_complete(
         existing_db,
         expected_sha256,
@@ -288,6 +335,12 @@ def _build_enriched_ghidra_project(
             save_to=(dst_gpr, dst_rep),
         ) as program:
             _run_enrich_passes(program, binary, existing_db, prefix, on_progress)
+        _write_extract_ghidra_meta_atomic(
+            extract_meta_path,
+            binary,
+            expected_sha256,
+            analyzed_at_raw,
+        )
         return dst_gpr
 
     with tempfile.TemporaryDirectory(prefix="twdll_dwarf_enrich_") as tmp_str:
@@ -303,6 +356,12 @@ def _build_enriched_ghidra_project(
             save_to=(dst_gpr, dst_rep),
         ) as program:
             _run_enrich_passes(program, binary, tmp_db, prefix, on_progress)
+        _write_extract_ghidra_meta_atomic(
+            extract_meta_path,
+            binary,
+            expected_sha256,
+            analyzed_at_raw,
+        )
     return dst_gpr
 
 
@@ -315,7 +374,13 @@ def _extract_single_binary(
     max_payload_mb: int = 512,
     decompile_timeout: int = 30,
     save_ghidra_project: bool = False,
+    analyzed_at: str | None = None,
 ) -> ExtractTargetResult:
+    if save_ghidra_project and bool(ENRICH_PASSES[binary]) and analyzed_at is None:
+        meta_path = ctx.paths.analyze_meta_path(binary)
+        msg = f"Missing 'analyzed_at' in {meta_path}; re-run 'twdll analyze {binary.value}'"
+        raise RuntimeError(msg)
+
     index, total = progress_pos
     prefix = f"[{index}/{total}] {binary.value}"
     spec = BINARY_SPECS[binary]
@@ -366,6 +431,15 @@ def _extract_single_binary(
             dwarf_injection_report=dwarf_report_json,
         ),
     )
+    if save_ghidra_project and bool(ENRICH_PASSES[binary]):
+        assert analyzed_at is not None
+        _write_extract_ghidra_meta_atomic(
+            ctx.paths.extract_ghidra_meta_path(binary),
+            binary,
+            expected_sha256,
+            analyzed_at,
+        )
+
     duration = round(time.monotonic() - started, 2)
     _emit(on_progress, f"{prefix}: done ({duration:.2f}s)", completed=index, total=total)
     return ExtractTargetResult(
@@ -434,6 +508,10 @@ def extract(
     analyzed_times = {
         binary: read_analyze_timestamp(ctx.paths.analyze_meta_path(binary)) for binary in targets
     }
+    analyzed_raw_times = {
+        binary: read_analyze_timestamp_raw(ctx.paths.analyze_meta_path(binary))
+        for binary in targets
+    }
     skippable = {
         binary: (
             not force
@@ -450,7 +528,9 @@ def extract(
             skippable[binary]
             and should_save_ghidra
             and bool(ENRICH_PASSES[binary])
-            and not _is_enriched_ghidra_ready(ctx, binary)
+            and not _is_enriched_ghidra_ready(
+                ctx, binary, hashes[binary], analyzed_raw_times[binary]
+            )
         )
         for binary in targets
     }
@@ -498,7 +578,10 @@ def extract(
             )
             existing_proj = (
                 ctx.paths.extract_ghidra_gpr_path(binary)
-                if ENRICH_PASSES[binary] and _is_enriched_ghidra_ready(ctx, binary)
+                if ENRICH_PASSES[binary]
+                and _is_enriched_ghidra_ready(
+                    ctx, binary, hashes[binary], analyzed_raw_times[binary]
+                )
                 else None
             )
             results.append(_skipped_result(ctx, binary, ghidra_project_path=existing_proj))
@@ -513,6 +596,7 @@ def extract(
                 max_payload_mb=max_payload_mb,
                 decompile_timeout=decompile_timeout,
                 save_ghidra_project=should_save_ghidra,
+                analyzed_at=analyzed_raw_times[binary],
             )
         )
     return ExtractResult(targets=tuple(results))
@@ -529,11 +613,12 @@ def open_ghidra(
     require_ghidra_toolchain(ctx)
     started = time.monotonic()
 
+    staged = ctx.paths.staged_binary_path(binary)
+    if not staged.is_file():
+        raise FileNotFoundError(f"Staged binary not found for {binary.value}: {staged}")
+    expected_sha256 = _require_sha256(staged)
+
     if not ENRICH_PASSES[binary]:
-        staged = ctx.paths.staged_binary_path(binary)
-        if not staged.is_file():
-            raise FileNotFoundError(f"Staged binary not found for {binary.value}: {staged}")
-        expected_sha256 = _require_sha256(staged)
         if not _is_analyze_ready(ctx, binary, expected_sha256):
             raise FileNotFoundError(
                 f"Analyzed Ghidra project not found or stale for {binary.value}; "
@@ -553,11 +638,8 @@ def open_ghidra(
     gpr_path = ctx.paths.extract_ghidra_gpr_path(binary)
     built = False
 
-    if not _is_enriched_ghidra_ready(ctx, binary):
-        staged = ctx.paths.staged_binary_path(binary)
-        if not staged.is_file():
-            raise FileNotFoundError(f"Staged binary not found for {binary.value}: {staged}")
-        expected_sha256 = _require_sha256(staged)
+    expected_analyzed_at = read_analyze_timestamp_raw(ctx.paths.analyze_meta_path(binary))
+    if not _is_enriched_ghidra_ready(ctx, binary, expected_sha256, expected_analyzed_at):
         if not _is_analyze_ready(ctx, binary, expected_sha256):
             raise FileNotFoundError(
                 f"Analyzed Ghidra project not found or stale for {binary.value}; "
