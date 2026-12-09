@@ -91,6 +91,10 @@ twdll.battle.<span class="function-name">EnableSmeHealthBars</span>(<span class=
 <h2><a href="#Functions">Functions</a></h2>
 <table class="function_list">
 	<tr>
+	<td class="name" nowrap><a href="#EnableBuildingScale">EnableBuildingScale ([enabled=true])</a></td>
+	<td class="summary">Makes battle map buildings take the scale stored with them in the map's building list.</td>
+	</tr>
+	<tr>
 	<td class="name" nowrap><a href="#EnableSmeHealthBars">EnableSmeHealthBars ([enabled=true])</a></td>
 	<td class="summary">Updates health bars on unit cards and 3D banners in real time for 1-man units (SMEs, monsters, single heroes) based on remaining hit points.</td>
 	</tr>
@@ -117,6 +121,53 @@ the share of men still alive.</td>
     <h2 class="section-header "><a name="Functions"></a>Functions</h2>
 
     <dl class="function">
+    <dt>
+    <a name = "EnableBuildingScale"></a>
+    <strong>EnableBuildingScale ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Makes battle map buildings take the scale stored with them in the map's building list.  The game
+reads each building's scale from the map but always draws and places buildings at their model's
+size; with this on, a building is stretched by its x, y and z scale (along its own axes). Its
+collision, the camera's collision and units' paths follow the scaled shape. Buildings at scale 1
+are unchanged. Keep every axis positive: a negative scale mirrors the building, and the game
+draws a mirrored model inside out.</p>
+
+<p>Not covered yet: lite buildings and the far buildings outside the playable area keep their model's
+size.</p>
+
+<p>Changes the battle simulation (collision and paths): in multiplayer every player must use the same
+setting. Must be enabled before the battle loads (battle_scripted.lua load time).
+Restored when the last Lua state using twdll closes.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to apply the map's building scales, false for the game's
+behaviour
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true when the requested state is in place, false if patching failed, nil if
+the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="comment">-- In battle_scripted.lua:
+</span>twdll.battle.<span class="function-name">EnableBuildingScale</span>(<span class="keyword">true</span>)</pre>
+    </ul>
+
+</dd>
     <dt>
     <a name = "EnableSmeHealthBars"></a>
     <strong>EnableSmeHealthBars ([enabled=true])</strong>

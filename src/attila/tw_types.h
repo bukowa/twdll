@@ -599,6 +599,36 @@ struct TW_BattleHealthBar {
     bool             m_is_using_hit_points;  // 0x5C
 };
 
+// EMPIREUTILITY::DOOR_TRANSFORM (not read)
+struct TW_DoorTransform;
+
+// EMPIREUTILITY::BATTLEFIELD_BUILDING_INFO
+struct TW_BattlefieldBuildingInfo {
+    TW_VectorNcc<TW_DoorTransform> m_door_transforms;  // 0x0
+};
+
+// EMPIREUTILITY::BATTLEFIELD_BUILDING — one entry of a battle map's building list
+struct TW_BattlefieldBuilding {
+    char                       pad_00[0x40];
+    float                      m_scale[3];                   // 0x40  read from the map; the game never applies it
+    char                       pad_4C[0x30];
+    TW_BattlefieldBuildingInfo m_battlefield_building_info;  // 0x7C
+
+    // BUILDING points at the entry's info member, not at the entry.
+    static const TW_BattlefieldBuilding* from_info(const TW_BattlefieldBuildingInfo* info) {
+        return reinterpret_cast<const TW_BattlefieldBuilding*>(
+            reinterpret_cast<const char*>(info) - offsetof(TW_BattlefieldBuilding, m_battlefield_building_info));
+    }
+};
+
+// EMPIREBATTLE::BUILDING — selected fields
+struct TW_BattleBuilding {
+    char                              pad_00[0x38];
+    const TW_BattlefieldBuildingInfo* m_battlefield_building_info;  // 0x38  inside its map entry
+    char                              pad_3C[0x38];
+    float                             m_world_matrix[16];           // 0x74  MATRIX_44, row-major, translation in column 3
+};
+
 struct TW_ReinforcementsManager {
     void*         m_battle_env;                    // 0x0
     bool          m_debug_draw;                    // 0x4
@@ -890,6 +920,11 @@ TW_ASSERT_OFFSET(TW_UnitCardUpdateInfo,     percent_men_left,        0x8);
 TW_ASSERT_OFFSET(TW_BattleLandUnitCardStyle, m_unit,                 0xAC);
 TW_ASSERT_OFFSET(TW_BattleHealthBar,        m_unit,                  0x58);
 TW_ASSERT_OFFSET(TW_BattleHealthBar,        m_is_using_hit_points,   0x5C);
+static_assert(sizeof(TW_BattlefieldBuilding) == 0x88, "TW_BattlefieldBuilding size must be 0x88");
+TW_ASSERT_OFFSET(TW_BattlefieldBuilding,    m_scale,                     0x40);
+TW_ASSERT_OFFSET(TW_BattlefieldBuilding,    m_battlefield_building_info, 0x7C);
+TW_ASSERT_OFFSET(TW_BattleBuilding,         m_battlefield_building_info, 0x38);
+TW_ASSERT_OFFSET(TW_BattleBuilding,         m_world_matrix,              0x74);
 TW_ASSERT_OFFSET(TW_FamilyMember,    mother,                  0x18);
 TW_ASSERT_OFFSET(TW_FamilyMember,    father,                  0x1C);
 TW_ASSERT_OFFSET(TW_OneToOneLink<TW_Character>, m_link_node,  0x04);

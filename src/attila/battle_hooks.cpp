@@ -25,6 +25,10 @@ using twdll::TW_BattleUIUnit;
 using twdll::TW_BattleUnit;
 using twdll::TW_BattleEntity;
 
+bool building_scale_available();
+bool install_building_scale();
+void remove_building_scale();
+
 static TW_Battle* g_battle = nullptr;
 static void*      orig_battle_ctor = nullptr;
 static void*      orig_battle_dtor = nullptr;
@@ -387,6 +391,7 @@ void install_battle_hook() {
 void uninstall_battle_hook() {
     uninstall_card_hook();
     remove_tob_killzone();
+    remove_building_scale();
 
     if (battle_ctor_addr) {
         MH_DisableHook(reinterpret_cast<void*>(battle_ctor_addr));
@@ -570,10 +575,54 @@ static int EnableToBCollapseKillZone(lua_State* L) {
     return 1;
 }
 
+/***
+Makes battle map buildings take the scale stored with them in the map's building list. The game
+reads each building's scale from the map but always draws and places buildings at their model's
+size; with this on, a building is stretched by its x, y and z scale (along its own axes). Its
+collision, the camera's collision and units' paths follow the scaled shape. Buildings at scale 1
+are unchanged. Keep every axis positive: a negative scale mirrors the building, and the game
+draws a mirrored model inside out.
+
+Not covered yet: lite buildings and the far buildings outside the playable area keep their model's
+size.
+
+Changes the battle simulation (collision and paths): in multiplayer every player must use the same
+setting. Must be enabled before the battle loads (battle_scripted.lua load time).
+Restored when the last Lua state using twdll closes.
+@function EnableBuildingScale
+@tparam[opt=true] boolean enabled true to apply the map's building scales, false for the game's
+behaviour
+@treturn boolean|nil true when the requested state is in place, false if patching failed, nil if
+the code was not found in this game build
+@usage
+-- In battle_scripted.lua:
+twdll.battle.EnableBuildingScale(true)
+*/
+static int EnableBuildingScale(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!building_scale_available()) {
+        Log("[twdll] EnableBuildingScale: code not found - buildings keep their size");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_building_scale();
+        Log("[twdll] EnableBuildingScale: %s", ok ? "on" : "patch failed - buildings keep their size");
+    } else {
+        remove_building_scale();
+        Log("[twdll] EnableBuildingScale: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
 extern const luaL_Reg battle_functions[] = {
     {"GetBattleInfo",        GetBattleInfo},
     {"EnableSmeHealthBars",  EnableSmeHealthBars},
     {"EnableUnitCardHitPoints", EnableUnitCardHitPoints},
     {"EnableToBCollapseKillZone", EnableToBCollapseKillZone},
+    {"EnableBuildingScale",       EnableBuildingScale},
     {nullptr, nullptr}
 };
