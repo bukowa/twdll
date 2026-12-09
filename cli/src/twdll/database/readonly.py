@@ -46,6 +46,7 @@ _ALLOWED_ACTIONS: Final[frozenset[int]] = frozenset(
         sqlite3.SQLITE_RECURSIVE,
     }
 )
+_UNQUALIFIED_GUARD_FN: Final[str] = "_twdll_require_qualified"
 _BLOCKED_FUNCTIONS: Final[frozenset[str]] = frozenset(
     {
         "zeroblob",
@@ -77,7 +78,9 @@ _ACTION_NAMES: Final[dict[int, str]] = {
 @dataclass
 class _SessionState:
     denied: tuple[int, str | None, str | None, str | None] | None = None
+    unqualified_table: str | None = None
     timed_out: bool = False
+    guarded_table_owners: dict[str, tuple[str, ...]] | None = None
 
 
 def readonly_uri(db_path: Path) -> str:
@@ -296,12 +299,34 @@ def _normalize_cell(value: object) -> SqlScalar:
     return str(value)
 
 
+def _install_multi_db_table_guards(
+    conn: sqlite3.Connection,
+    attachments: Sequence[SqlAttachedDb],
+) -> dict[str, tuple[str, ...]]:
+    """Create `TEMP VIEW` guards shadowing attached tables so unqualified reads fail at prepare."""
+    owners_by_table: dict[str, list[str]] = {}
+    for schema_name, table_name in _list_schema_tables(conn, attachments, single_as_main=False):
+        owners_by_table.setdefault(table_name, []).append(schema_name)
+    if not owners_by_table:
+        return {}
+
+    conn.create_function(_UNQUALIFIED_GUARD_FN, 1, lambda _name: 0, deterministic=True)
+    for table_name in owners_by_table:
+        quoted = table_name.replace('"', '""')
+        escaped = table_name.replace("'", "''")
+        conn.execute(
+            f"CREATE TEMP VIEW \"{quoted}\" AS SELECT 1 WHERE {_UNQUALIFIED_GUARD_FN}('{escaped}')"
+        )
+    return {tbl.lower(): tuple(schemas) for tbl, schemas in owners_by_table.items()}
+
+
 @contextmanager
 def _open_readonly_session(
     attachments: Sequence[SqlAttachedDb],
     *,
     single_as_main: bool,
     timeout_seconds: float,
+    guard_unqualified: bool = False,
 ) -> Iterator[tuple[sqlite3.Connection, _SessionState]]:
     _validate_attachments(attachments, single_as_main=single_as_main)
     if timeout_seconds < 0.1:
@@ -314,20 +339,23 @@ def _open_readonly_session(
 
     state = _SessionState()
     try:
-        # Phase 1: attach target databases, register UDFs, and lock temp/write modes.
+        # Phase 1: lock temp_store first (changing temp_store resets the `temp` schema),
+        # attach target databases, install multi-DB guards, register UDFs, then lock query_only.
+        conn.execute("PRAGMA temp_store = MEMORY")
         if not single_as_main:
             for item in attachments:
                 conn.execute(
                     f'ATTACH DATABASE ? AS "{item.alias}"',
                     (readonly_uri(item.path),),
                 )
+            if guard_unqualified and len(attachments) > 1:
+                state.guarded_table_owners = _install_multi_db_table_guards(conn, attachments)
         conn.create_function("va", 1, va, deterministic=True)
         conn.create_function("pe_ret_kind", 3, pe_ret_kind, deterministic=True)
         conn.create_function("slice_lines", 3, slice_lines, deterministic=True)
         conn.create_function("grep_lines", 2, grep_lines, deterministic=True)
         conn.create_function("grep_lines", 3, grep_lines, deterministic=True)
         conn.execute("PRAGMA query_only = ON")
-        conn.execute("PRAGMA temp_store = MEMORY")
 
         # Phase 2: install closed read-only authorizer and monotonic timeout handler.
         def _authorizer(
@@ -335,12 +363,18 @@ def _open_readonly_session(
             arg1: str | None,
             arg2: str | None,
             db_name: str | None,
-            _trigger_name: str | None,
+            trigger_name: str | None,
         ) -> int:
             if action in _ALLOWED_ACTIONS:
                 return sqlite3.SQLITE_OK
             if action == sqlite3.SQLITE_FUNCTION:
                 fn_name = (arg2 or "").lower()
+                if fn_name == _UNQUALIFIED_GUARD_FN:
+                    if trigger_name is not None and state.unqualified_table is None:
+                        state.unqualified_table = trigger_name
+                    elif state.denied is None:
+                        state.denied = (action, arg1, arg2, db_name)
+                    return sqlite3.SQLITE_DENY
                 if fn_name not in _BLOCKED_FUNCTIONS:
                     return sqlite3.SQLITE_OK
             if action == sqlite3.SQLITE_PRAGMA:
@@ -438,6 +472,29 @@ def _build_schema_error_hint(
     return None
 
 
+def _format_unqualified_table_error(
+    table_name: str,
+    owners_by_table: dict[str, tuple[str, ...]] | None,
+) -> str:
+    owners = (owners_by_table or {}).get(table_name.lower(), ())
+    if len(owners) == 1:
+        owner = owners[0]
+        return (
+            f"Unqualified table '{table_name}' is not allowed in multi-database mode "
+            f"(exists in: {owner}); qualify as {owner}.{table_name} or pass -b {owner}."
+        )
+    if owners:
+        joined = ", ".join(owners)
+        return (
+            f"Unqualified table '{table_name}' is ambiguous across attached databases "
+            f"({joined}); qualify as <binary>.{table_name}, or pass -b <binary> / --each."
+        )
+    return (
+        f"Unqualified table '{table_name}' is not allowed in multi-database mode; "
+        f"qualify as <binary>.{table_name}, or pass -b <binary> / --each."
+    )
+
+
 def _translate_sqlite_error(
     exc: sqlite3.Error,
     *,
@@ -447,6 +504,10 @@ def _translate_sqlite_error(
 ) -> QueryPermissionError | QueryTimeoutError | SqlExecutionError:
     if state.timed_out:
         return QueryTimeoutError(f"Query exceeded timeout of {timeout_seconds:g}s.")
+    if state.unqualified_table is not None:
+        return SqlExecutionError(
+            _format_unqualified_table_error(state.unqualified_table, state.guarded_table_owners)
+        )
     if state.denied is not None:
         return QueryPermissionError(_format_denied_action(state.denied))
     if _is_readonly_wal_error(exc):
@@ -485,6 +546,7 @@ def execute_readonly_sql(
         attachments,
         single_as_main=single_as_main,
         timeout_seconds=timeout_seconds,
+        guard_unqualified=True,
     ) as (conn, state):
         try:
             cursor = conn.execute(query)
@@ -494,7 +556,7 @@ def execute_readonly_sql(
             raw_rows = cursor.fetchmany(limit + 1)
         except sqlite3.Error as exc:
             hint: str | None = None
-            if not state.timed_out and state.denied is None:
+            if not state.timed_out and state.unqualified_table is None and state.denied is None:
                 hint = _build_schema_error_hint(
                     conn,
                     attachments,

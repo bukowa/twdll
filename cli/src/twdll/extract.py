@@ -131,10 +131,20 @@ def _run_dwarf_exporter(
         "extract_detail",
         f"{prefix}: exporting DWARF via {exporter.name}...",
     )
-    subprocess.run(
-        [str(exporter), str(ctx.paths.staged_binary_path(binary)), str(db_path)],
-        check=True,
-    )
+    try:
+        subprocess.run(
+            [str(exporter), str(ctx.paths.staged_binary_path(binary)), str(db_path)],
+            check=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        msg = (
+            f"DWARF export failed for {binary.value} "
+            f"({exporter} exited with code {exc.returncode})."
+        )
+        raise RuntimeError(msg) from exc
+    except OSError as exc:
+        msg = f"Failed to run DWARF exporter {exporter} for {binary.value}: {exc}"
+        raise RuntimeError(msg) from exc
 
 
 def _run_enrich_passes(

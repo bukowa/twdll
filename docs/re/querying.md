@@ -18,7 +18,7 @@ Read-only SQLite query playbook for Warscape Total War Knowledge Bases (`attila_
 .twdll/uv/venv/bin/twdll sql --each --arch pe32 \
   "SELECT dll_name, import_name, va(iat_slot_address) AS iat FROM pe_imports WHERE import_name = 'timeGetTime'"
 
-# Multi-DB join / UNION (tables qualified as <binary>.<table>):
+# Multi-DB join / UNION (unqualified tables are rejected when 2+ DBs are attached; qualify as <binary>.<table>):
 .twdll/uv/venv/bin/twdll sql "SELECT count(*) FROM attila_windows_32.strings a JOIN tob_windows_32.strings t ON a.value = t.value"
 
 # Machine-readable JSON on stdout (diagnostics/footers go to stderr; safe over SSH):

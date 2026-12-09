@@ -674,3 +674,53 @@ def test_dot_commands_and_schema_error_hints(sample_workspace: WorkspaceContext)
     assert [obj.name for obj in filtered.databases[0].objects if obj.kind == "table"] == [
         "dwarf_functions"
     ]
+
+
+def test_multi_db_rejects_unqualified_tables_and_preserves_qualified_and_cte(
+    sample_workspace: WorkspaceContext,
+) -> None:
+    # Shared table (exists in both attached DBs) fails at prepare time even for count(*)/LIMIT 0.
+    for query in (
+        "SELECT count(*) FROM functions",
+        "SELECT address FROM functions",
+        "SELECT 1 FROM functions LIMIT 0",
+        "SELECT bogus_col FROM functions",
+    ):
+        with pytest.raises(SqlExecutionError) as err:
+            run_sql(sample_workspace, query)
+        msg = str(err.value)
+        assert "functions" in msg
+        assert "attila_linux_64, attila_windows_32" in msg
+        assert "<binary>.functions" in msg
+        assert "--each" in msg
+
+    # Single-owner table in multi-DB mode also requires explicit qualification or -b.
+    with pytest.raises(SqlExecutionError) as single_owner_err:
+        run_sql(sample_workspace, "SELECT count(*) FROM dwarf_functions")
+    assert "attila_linux_64.dwarf_functions" in str(single_owner_err.value)
+    assert "-b attila_linux_64" in str(single_owner_err.value)
+
+    # Direct call to the internal guard UDF is blocked by the read-only sandbox.
+    with pytest.raises(QueryPermissionError):
+        run_sql(sample_workspace, "SELECT _twdll_require_qualified('functions')")
+
+    # Qualified table names and CTEs using the same name still succeed in multi-DB mode.
+    qualified = run_sql(
+        sample_workspace,
+        "SELECT l.name, w.name FROM attila_linux_64.functions l, attila_windows_32.functions w",
+    )
+    assert qualified.rows == (("MESSAGE_REPORTER", "FUN_00402000"),)
+
+    cte = run_sql(
+        sample_workspace,
+        "WITH functions AS (SELECT 42 AS address) SELECT count(*), max(address) FROM functions",
+    )
+    assert cte.rows == ((1, 42),)
+
+    # Single-DB attachment (via --arch matching one DB) allows unqualified tables.
+    single_arch = run_sql(
+        sample_workspace,
+        "SELECT name FROM functions",
+        arch=BinaryArch.ELF64,
+    )
+    assert single_arch.rows == (("MESSAGE_REPORTER",),)

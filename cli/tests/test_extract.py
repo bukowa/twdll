@@ -912,3 +912,26 @@ def test_extract_records_provenance_warns_on_rev_change_and_invalidates_on_ghidr
     )
     third = extract_mod.extract(ctx, (BinaryName.ATTILA_WINDOWS_32,))
     assert third.targets[0].skipped is False
+
+
+def test_extract_wraps_dwarf_exporter_failure_as_runtime_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    ctx = _make_ctx(tmp_path)
+    _stage_analyzed_binary(ctx, BinaryName.ATTILA_LINUX_64)
+    _stage_fake_dwarf_exporter(ctx)
+    _install_extract_fakes(monkeypatch, image_base=0x400000, pointer_size=8)
+
+    def _failing_run(cmd: list[str], *, check: bool = True) -> None:
+        _ = check
+        raise subprocess.CalledProcessError(returncode=2, cmd=cmd)
+
+    monkeypatch.setattr(extract_mod.subprocess, "run", _failing_run)
+    with pytest.raises(RuntimeError, match=r"DWARF export failed for attila_linux_64.*code 2"):
+        extract_mod.extract(ctx, (BinaryName.ATTILA_LINUX_64,))
+
+    staging = ctx.paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
+    assert not staging.exists()
