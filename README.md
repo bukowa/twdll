@@ -137,6 +137,10 @@ Developing C++ hooks and Lua bindings for stripped 32-bit Windows Warscape binar
 
 ### Cold-Start Setup (Linux & Windows)
 
+> [!IMPORTANT]
+> **Run `init`, `analyze`, and `extract` yourself in a regular terminal before working with an AI coding agent.**
+> `./twdll init` runs an interactive setup wizard, scans local Steam libraries outside the repository, and downloads the portable toolchain over the network — all of which will hang or fail inside a sandboxed agent shell. Once `init`, `analyze`, and `extract` (or `./tools/remote pull-db all`) finish, the workspace is ready and agents can run `./twdll status --json`, `./twdll sql`, and `./tools/check` offline inside the repo.
+
 Use `./twdll` on Linux/macOS or `twdll.cmd` on Windows. On first run (even with no `.twdll/` directory), the wrapper automatically downloads portable `uv`, installs managed Python 3.13, creates `.twdll/uv/venv/`, and runs the CLI.
 
 ```bash

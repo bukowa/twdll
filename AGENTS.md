@@ -38,8 +38,9 @@ Verification gates: `./tools/check` (format, lint, typecheck, import boundaries,
 ### Cold-Start Bootstrap & Daily Commands
 
 - **Zero-dependency wrappers:** Always invoke `./twdll` (Linux/macOS) or `twdll.cmd` (Windows) — on a fresh checkout without `.twdll/`, the wrapper automatically bootstraps portable `uv`, managed Python 3.13, and `.twdll/uv/venv/`.
-- **Full setup sequence:**
-  1. `./twdll init` — creates `twdll.toml`, auto-discovers Steam binaries (or reads explicit paths from `twdll.toml`), stages them into `.twdll/init/binaries/`, downloads portable Ghidra 12.2 + Temurin JDK 25 + Rust 1.95 (plus MinGW C toolchain on Windows), and builds `tools/twdll-dwarf/` into `.twdll/init/tools/`.
+- **User-run prerequisite (`init`, `analyze`, `extract`):** Always check readiness with `./twdll status --json` first. **Never run `./twdll init` yourself** — it runs an interactive setup wizard, scans local Steam libraries outside the workspace, and downloads the portable toolchain over the network (which hangs or fails inside sandboxed agent shells). If `twdll.toml`, `.twdll/init/tools/`, staged binaries, or `.twdll/extract/*.sqlite` are missing, stop and instruct the user to run `./twdll init` (complete the wizard), `./twdll analyze`, and `./twdll extract` (or `./tools/remote pull-db all`) directly in their own terminal before continuing.
+- **Full setup sequence (run by the user in a regular terminal):**
+  1. `./twdll init` — interactive wizard that creates `twdll.toml`, auto-discovers Steam binaries (or reads explicit paths from `twdll.toml`), stages them into `.twdll/init/binaries/`, downloads portable Ghidra 12.2 + Temurin JDK 25 + Rust 1.95 (plus MinGW C toolchain on Windows), and builds `tools/twdll-dwarf/` into `.twdll/init/tools/`.
   2. `./twdll status [--json]` — checks workspace, toolchain, staged binaries, and exact Steam `download_depot` commands for any missing binaries.
   3. `./twdll analyze [binary...]` and `./twdll extract [binary...]` (or offload via `./tools/remote run ...` when a remote SSH compute host is configured; pull finished SQLite DBs locally with `./tools/remote pull-db all`).
   4. `./twdll sql --schema` / `./twdll sql ...` — read-only SQL queries against `.twdll/extract/*.sqlite` (read [docs/re/querying.md](docs/re/querying.md) first).
