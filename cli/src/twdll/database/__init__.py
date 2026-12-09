@@ -22,6 +22,7 @@ from twdll.database.staging import (
     DWARF_EXTRACT_DDL,
     PE_EXTRACT_DDL,
     ExtractStagingWriter,
+    cleanup_extract_staging_db,
     count_function_dwarf_overlap,
     finalize_extract_staging_db,
     init_extract_staging_db,
@@ -35,6 +36,7 @@ from twdll.database.staging import (
     load_dwarf_struct_layouts,
     load_dwarf_type_shells,
     load_dwarf_vtable_function_signatures,
+    read_extract_db_provenance,
 )
 
 __all__ = [
@@ -43,6 +45,7 @@ __all__ = [
     "DWARF_EXTRACT_DDL",
     "PE_EXTRACT_DDL",
     "ExtractStagingWriter",
+    "cleanup_extract_staging_db",
     "count_function_dwarf_overlap",
     "execute_readonly_sql",
     "finalize_extract_staging_db",
@@ -60,6 +63,7 @@ __all__ = [
     "load_dwarf_type_shells",
     "load_dwarf_vtable_function_signatures",
     "pe_ret_kind",
+    "read_extract_db_provenance",
     "read_extract_db_summary",
     "readonly_uri",
     "slice_lines",

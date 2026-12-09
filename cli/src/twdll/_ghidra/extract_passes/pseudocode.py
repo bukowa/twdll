@@ -65,6 +65,7 @@ class _CachedDecompileBridge:
         self._cspec = decomp.getCompilerSpec()
 
     def decompile(self, gh_func: Any, timeout_seconds: int) -> Any:
+        self._dtmanage.clearTemporaryIds()
         entry = gh_func.getEntryPoint()
         self._callback.setFunction(gh_func, entry, None)
         enc_set = self._setup_enc.invoke(self._decomp, [entry])
@@ -72,15 +73,24 @@ class _CachedDecompileBridge:
         proc = self._proc_fld.get(self._decomp)
         enc_set.mainQuery.clear()
         self._address_xml.encode(enc_set.mainQuery, entry)
-        proc.sendCommandTimeout("decompileAt", timeout_seconds, enc_set)
+        try:
+            proc.sendCommandTimeout("decompileAt", timeout_seconds, enc_set)
+            err_msg = self._callback.getErrorMessage()
+        except Exception as exc:
+            enc_set.mainResponse.clear()
+            err_msg = f"{entry}: {exc}"
+        proc = self._proc_fld.get(self._decomp)
+        dispose_state = (
+            proc.getDisposeState() if proc is not None else self._dispose_state.DISPOSED_ON_CANCEL
+        )
         return self._results_cls(
             gh_func,
             self._lang,
             self._cspec,
             self._dtmanage,
-            self._callback.getErrorMessage(),
+            err_msg,
             enc_set.mainResponse,
-            self._dispose_state.NOT_DISPOSED,
+            dispose_state,
         )
 
 
@@ -142,9 +152,8 @@ def _result_to_row(addr: Address, res: Any, elapsed_ms: int) -> tuple[Pseudocode
         )
         return row, True
     if bool(res.isTimedOut()):
-        row = PseudocodeRow(
-            addr, DecompileStatus.TIMEOUT, None, "decompile timed out", 0, elapsed_ms
-        )
+        msg = str(res.getErrorMessage() or "decompile timed out").strip()
+        row = PseudocodeRow(addr, DecompileStatus.TIMEOUT, None, msg, 0, elapsed_ms)
         return row, True
     if not bool(res.decompileCompleted()):
         msg = str(res.getErrorMessage() or "decompile failed").strip()

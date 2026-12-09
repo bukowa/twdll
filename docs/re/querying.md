@@ -27,7 +27,7 @@ Read-only SQLite query playbook for Warscape Total War Knowledge Bases (`attila_
 
 **Built-in read-only SQL functions:**
 - `va(int)` — formats an integer VA/offset as lowercase `0x...` (`NULL` -> `NULL`). Do not use SQLite's built-in `hex(int)` (it hex-encodes ASCII digits).
-- `pe_ret_kind(callee_pop_bytes, has_ret_zero, has_ret_imm16)` — classifies PE32 machine return stack-cleanup mechanics from `pe_function_exits` (`ret_zero`, `callee_pop:<N>`, `no_ret`, `ambiguous`, or `unknown`). Never guesses calling convention names (`RET 0` covers both `__cdecl` and 0-stack-arg `__thiscall`/`__stdcall`/`__fastcall`).
+- `pe_ret_kind(callee_pop_bytes, has_ret_zero, has_ret_imm16)` — classifies PE32 machine return stack-cleanup mechanics from `pe_function_exits` (`ret_zero`, `callee_pop:<N>`, `no_ret`, `ambiguous`, or `unknown`). Never guesses calling convention names (plain `RET` (`C3`) covers both `__cdecl` and 0-stack-arg `__thiscall`/`__stdcall`/`__fastcall`).
 - `slice_lines(text, start_line, end_line)` — 1-based inclusive numbered line slice for bounded pseudocode reads.
 - `grep_lines(text, needle[, context])` — case-insensitive substring grep over `c_code` returning 1-based numbered lines with context (default `2`, capped at 80 output lines).
 

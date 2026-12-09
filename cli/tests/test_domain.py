@@ -302,3 +302,76 @@ def test_read_analyze_timestamp_valid_and_invalid_cases(tmp_path: Path) -> None:
 
     meta.write_text(json.dumps({"analyzed_at": "2026-12-07T08:00:00"}), encoding="utf-8")
     assert read_analyze_timestamp(meta) == datetime(2026, 12, 7, 8, 0, 0, tzinfo=UTC)
+
+
+def test_provenance_helpers_and_ghidra_version_matching(tmp_path: Path) -> None:
+    from twdll.domain import (
+        format_provenance_warning,
+        read_ghidra_version,
+        read_meta_provenance,
+        read_twdll_rev,
+        write_json_atomic,
+    )
+
+    ghidra_dir = tmp_path / "ghidra_12.2_PUBLIC"
+    ghidra_dir.mkdir()
+    assert read_ghidra_version(ghidra_dir) == "ghidra_12.2_PUBLIC"
+
+    props = ghidra_dir / "Ghidra" / "application.properties"
+    props.parent.mkdir(parents=True)
+    props.write_text(
+        "# comment\napplication.version=12.2\napplication.release.name=PUBLIC\n",
+        encoding="utf-8",
+    )
+    assert read_ghidra_version(ghidra_dir) == "12.2_PUBLIC"
+
+    props.write_text("application.version=12.3\n", encoding="utf-8")
+    assert read_ghidra_version(ghidra_dir) == "12.3"
+
+    # Outside a git repo, read_twdll_rev returns None without error.
+    assert read_twdll_rev(tmp_path) is None
+
+    # Provenance warnings cover missing, changed, dirty, and matching states.
+    assert format_provenance_warning(None, "abcdef1234567890") is not None
+    assert (
+        format_provenance_warning(None, "abcdef1234567890", recorded_ghidra_version="12.2_PUBLIC")
+        is not None
+    )
+    changed = format_provenance_warning("111111111111aaaa", "222222222222bbbb-dirty")
+    assert changed is not None
+    assert "111111111111 -> 222222222222-dirty" in changed
+    assert format_provenance_warning("abcdef1234567890", "abcdef1234567890") is None
+
+    # Atomic JSON write + ghidra_version mismatch invalidates meta checks.
+    meta_path = tmp_path / "attila_linux_64.meta.json"
+    write_json_atomic(
+        meta_path,
+        {
+            "binary": "attila_linux_64",
+            "binary_sha256": "sha1",
+            "analyzed_at": "2026-12-09T00:00:00+00:00",
+            "ghidra_version": "12.2_PUBLIC",
+            "twdll_rev": "abcdef123456",
+        },
+    )
+    assert read_meta_provenance(meta_path) == ("12.2_PUBLIC", "abcdef123456")
+    assert is_analyze_meta_valid(
+        meta_path, BinaryName.ATTILA_LINUX_64, "sha1", expected_ghidra_version="12.2_PUBLIC"
+    )
+    assert not is_analyze_meta_valid(
+        meta_path, BinaryName.ATTILA_LINUX_64, "sha1", expected_ghidra_version="12.3_PUBLIC"
+    )
+    assert is_extract_ghidra_meta_valid(
+        meta_path,
+        BinaryName.ATTILA_LINUX_64,
+        "sha1",
+        expected_analyzed_at="2026-12-09T00:00:00+00:00",
+        expected_ghidra_version="12.2_PUBLIC",
+    )
+    assert not is_extract_ghidra_meta_valid(
+        meta_path,
+        BinaryName.ATTILA_LINUX_64,
+        "sha1",
+        expected_analyzed_at="2026-12-09T00:00:00+00:00",
+        expected_ghidra_version="12.3_PUBLIC",
+    )

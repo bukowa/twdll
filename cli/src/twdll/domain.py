@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import struct
+import subprocess
 import sys
+import tempfile
 import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -669,6 +672,8 @@ class ExtractMeta:
     image_base: Address
     extracted_at: str
     dwarf_injection_report: str | None = None
+    ghidra_version: str | None = None
+    twdll_rev: str | None = None
 
 
 @dataclass(frozen=True)
@@ -696,40 +701,249 @@ class OpenGhidraResult:
         return to_dict(self)
 
 
+def emit_step(
+    on_progress: ProgressCallback,
+    task_key: str,
+    label: str,
+    *,
+    completed: int = 0,
+    total: int | None = None,
+) -> None:
+    """Emit a single `ProgressKind.STEP` event."""
+    on_progress(
+        ProgressEvent(
+            kind=ProgressKind.STEP,
+            task_key=task_key,
+            label=label,
+            completed=completed,
+            total=total,
+        )
+    )
+
+
+def require_file_sha256(path: Path) -> str:
+    """Return lowercase SHA-256 hex digest of `path` or raise `FileNotFoundError`."""
+    digest = compute_file_sha256(path)
+    if digest is None:
+        raise FileNotFoundError(f"Unable to hash staged binary: {path}")
+    return digest
+
+
+def resolve_staged_targets(
+    ctx: WorkspaceContext,
+    binaries: tuple[BinaryName, ...],
+) -> tuple[BinaryName, ...]:
+    """Resolve explicit or active staged target binaries (PE32 before ELF64 by default)."""
+    if binaries:
+        unique: list[BinaryName] = []
+        for binary in binaries:
+            if binary not in unique:
+                staged = ctx.paths.staged_binary_path(binary)
+                if not staged.is_file():
+                    raise FileNotFoundError(f"Staged binary not found for {binary.value}: {staged}")
+                unique.append(binary)
+        return tuple(unique)
+
+    configured = active_binaries(ctx.config)
+    staged_targets = tuple(
+        sorted(
+            (binary for binary in configured if ctx.paths.staged_binary_path(binary).is_file()),
+            key=lambda binary: 0 if BINARY_SPECS[binary].arch == BinaryArch.PE32 else 1,
+        )
+    )
+    if not staged_targets:
+        raise FileNotFoundError(
+            f"No staged binaries found in {ctx.paths.binaries_dir}; run 'twdll init' first."
+        )
+    return staged_targets
+
+
+def write_json_atomic(path: Path, payload: dict[str, object]) -> None:
+    """Write `payload` as UTF-8 JSON to `path` via temp file + atomic replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f"{path.stem}_",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+        tmp_path.replace(path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def read_ghidra_version(ghidra_dir: Path) -> str:
+    """Return Ghidra version from `Ghidra/application.properties` or fall back to dir name."""
+    props_path = ghidra_dir / "Ghidra" / "application.properties"
+    if props_path.is_file():
+        try:
+            text = props_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        version = ""
+        release = ""
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip()
+            if key == "application.version":
+                version = val
+            elif key == "application.release.name":
+                release = val
+        if version:
+            return f"{version}_{release}" if release else version
+    return ghidra_dir.name
+
+
+def read_twdll_rev(repo_root: Path) -> str | None:
+    """Return git HEAD SHA (with `-dirty` on tracked working-tree edits) or `None`."""
+    if not (repo_root / ".git").exists():
+        return None
+    try:
+        head = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if head.returncode != 0:
+        return None
+    sha = head.stdout.strip()
+    if not sha:
+        return None
+    try:
+        status = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return sha
+    if status.returncode == 0 and status.stdout.strip():
+        return f"{sha}-dirty"
+    return sha
+
+
+def _short_rev(rev: str) -> str:
+    if rev.endswith("-dirty"):
+        return f"{rev[:-6][:12]}-dirty"
+    return rev[:12]
+
+
+def format_provenance_warning(
+    recorded_rev: str | None,
+    current_rev: str | None,
+    *,
+    recorded_ghidra_version: str | None = None,
+) -> str | None:
+    """Return a skip-time provenance warning string if revision/provenance differs, else `None`."""
+    if recorded_rev is None and recorded_ghidra_version is None:
+        return "no provenance recorded; pass --force to rebuild"
+    if recorded_rev is None:
+        return "missing twdll_rev provenance; pass --force to rebuild"
+    if current_rev is not None and recorded_rev != current_rev:
+        return (
+            f"twdll_rev changed ({_short_rev(recorded_rev)} -> {_short_rev(current_rev)}); "
+            "pass --force to rebuild"
+        )
+    return None
+
+
+def _read_json_dict(meta_path: Path) -> dict[str, object] | None:
+    if not meta_path.is_file():
+        return None
+    try:
+        raw: object = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return cast("dict[str, object]", raw)
+
+
+def _optional_nonempty_str(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def read_meta_provenance(meta_path: Path) -> tuple[str | None, str | None]:
+    """Return `(ghidra_version, twdll_rev)` recorded in a `.meta.json` file."""
+    data = _read_json_dict(meta_path)
+    if data is None:
+        return None, None
+    return (
+        _optional_nonempty_str(data.get("ghidra_version")),
+        _optional_nonempty_str(data.get("twdll_rev")),
+    )
+
+
+def _ghidra_version_matches(recorded: str | None, expected: str | None) -> bool:
+    if expected is None or recorded is None:
+        return True
+    return recorded == expected
+
+
 def is_analyze_meta_valid(
     meta_path: Path,
     binary: BinaryName,
     expected_sha256: str,
+    *,
+    expected_ghidra_version: str | None = None,
 ) -> bool:
-    """Return True if an analyze `.meta.json` exists and matches binary and sha256."""
-    if not meta_path.is_file():
+    """Return True if an analyze `.meta.json` matches binary, sha256, and Ghidra version."""
+    data = _read_json_dict(meta_path)
+    if data is None:
         return False
-    try:
-        raw: object = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    if data.get("binary") != binary.value or data.get("binary_sha256") != expected_sha256:
         return False
-    if not isinstance(raw, dict):
-        return False
-    data = cast("dict[str, object]", raw)
-    return data.get("binary") == binary.value and data.get("binary_sha256") == expected_sha256
+    recorded_ghidra = _optional_nonempty_str(data.get("ghidra_version"))
+    return _ghidra_version_matches(recorded_ghidra, expected_ghidra_version)
+
+
+def is_analyze_project_ready(
+    ctx: WorkspaceContext,
+    binary: BinaryName,
+    expected_sha256: str,
+    *,
+    expected_ghidra_version: str | None = None,
+) -> bool:
+    """Return True if `.twdll/analyze/<binary>` `.gpr`, `.rep/`, and `.meta.json` are valid."""
+    gpr_path = ctx.paths.ghidra_gpr_path(binary)
+    rep_dir = ctx.paths.ghidra_rep_dir(binary)
+    meta_path = ctx.paths.analyze_meta_path(binary)
+    return (
+        gpr_path.is_file()
+        and rep_dir.is_dir()
+        and is_analyze_meta_valid(
+            meta_path,
+            binary,
+            expected_sha256,
+            expected_ghidra_version=expected_ghidra_version,
+        )
+    )
 
 
 def read_analyze_timestamp_raw(meta_path: Path) -> str | None:
     """Return raw stripped UTC `analyzed_at` string from `.meta.json`, or None if invalid."""
-    if not meta_path.is_file():
+    data = _read_json_dict(meta_path)
+    if data is None:
         return None
-    try:
-        raw: object = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    data = cast("dict[str, object]", raw)
-    raw_ts = data.get("analyzed_at")
-    if not isinstance(raw_ts, str):
-        return None
-    stripped = raw_ts.strip()
-    return stripped or None
+    return _optional_nonempty_str(data.get("analyzed_at"))
 
 
 def read_analyze_timestamp(meta_path: Path) -> datetime | None:
@@ -749,31 +963,22 @@ def is_extract_ghidra_meta_valid(
     binary: BinaryName,
     expected_sha256: str,
     expected_analyzed_at: str | None = None,
+    *,
+    expected_ghidra_version: str | None = None,
 ) -> bool:
-    """Return True if an extract ghidra `.meta.json` matches binary, sha256, and timestamp."""
-    if not meta_path.is_file():
+    """Return True if an extract `.meta.json` matches binary, sha256, timestamp, and Ghidra."""
+    data = _read_json_dict(meta_path)
+    if data is None:
         return False
-    try:
-        raw: object = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    if data.get("binary") != binary.value or data.get("binary_sha256") != expected_sha256:
         return False
-    if not isinstance(raw, dict):
+    stripped_meta_ts = _optional_nonempty_str(data.get("analyzed_at"))
+    if stripped_meta_ts is None:
         return False
-    try:
-        data = cast("dict[str, object]", raw)
-        if data.get("binary") != binary.value or data.get("binary_sha256") != expected_sha256:
-            return False
-        meta_ts = data.get("analyzed_at")
-        if not isinstance(meta_ts, str):
-            return False
-        stripped_meta_ts = meta_ts.strip()
-        if not stripped_meta_ts:
-            return False
-        return not (
-            expected_analyzed_at is not None and stripped_meta_ts != expected_analyzed_at.strip()
-        )
-    except (KeyError, TypeError, AttributeError):
+    if expected_analyzed_at is not None and stripped_meta_ts != expected_analyzed_at.strip():
         return False
+    recorded_ghidra = _optional_nonempty_str(data.get("ghidra_version"))
+    return _ghidra_version_matches(recorded_ghidra, expected_ghidra_version)
 
 
 @dataclass(frozen=True)

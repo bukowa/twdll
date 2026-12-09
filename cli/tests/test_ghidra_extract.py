@@ -757,3 +757,161 @@ def test_collect_effective_members_resolves_tail_padding_secondary_vptr_without_
     assert by_off[592] == ("m_enabled", "bool")
     # Tail-padding base must not be walked again (would duplicate m_enabled at 592).
     assert sum(1 for c in cands if c.off == 592) == 1
+
+
+def test_cached_decompile_bridge_uses_dispose_state_and_clears_temp_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _DisposeState:
+        NOT_DISPOSED = "NOT_DISPOSED"
+        DISPOSED_ON_TIMEOUT = "DISPOSED_ON_TIMEOUT"
+        DISPOSED_ON_CANCEL = "DISPOSED_ON_CANCEL"
+
+    class _Buf:
+        def __init__(self) -> None:
+            self.cleared = 0
+
+        def clear(self) -> None:
+            self.cleared += 1
+
+    class _EncSet:
+        def __init__(self) -> None:
+            self.mainQuery = _Buf()
+            self.mainResponse = _Buf()
+
+    class _Proc:
+        def __init__(self, *, fail_timeout: bool) -> None:
+            self._fail_timeout = fail_timeout
+            self._state = _DisposeState.NOT_DISPOSED
+
+        def sendCommandTimeout(self, _cmd: str, _timeout: int, _enc: _EncSet) -> None:
+            if self._fail_timeout:
+                self._state = _DisposeState.DISPOSED_ON_TIMEOUT
+                raise RuntimeError("process: timeout")
+
+        def getDisposeState(self) -> str:
+            return self._state
+
+    class _Dtm:
+        def __init__(self) -> None:
+            self.cleared = 0
+
+        def clearTemporaryIds(self) -> None:
+            self.cleared += 1
+
+    class _Callback:
+        def setFunction(self, _fn: object, _entry: object, _dbg: object) -> None:
+            return None
+
+        def getErrorMessage(self) -> str:
+            return ""
+
+    class _Method:
+        def __init__(self, fn: Any) -> None:
+            self._fn = fn
+
+        def setAccessible(self, _flag: bool) -> None:
+            return None
+
+        def invoke(self, _obj: object, args: list[object]) -> object:
+            return self._fn(*args)
+
+    class _Field:
+        def __init__(self, getter: Any) -> None:
+            self._getter = getter
+
+        def setAccessible(self, _flag: bool) -> None:
+            return None
+
+        def get(self, _obj: object) -> object:
+            return self._getter()
+
+    enc_set = _EncSet()
+    proc_box: list[_Proc] = [_Proc(fail_timeout=False)]
+    callback = _Callback()
+    dtm = _Dtm()
+
+    class _Cls:
+        def getDeclaredMethod(self, name: str, _params: list[object]) -> _Method:
+            if name == "setupEncodeDecode":
+                return _Method(lambda _entry: enc_set)
+            if name == "verifyProcess":
+                return _Method(lambda: None)
+            raise AssertionError(name)
+
+        def getDeclaredField(self, name: str) -> _Field:
+            if name == "decompCallback":
+                return _Field(lambda: callback)
+            if name == "decompProcess":
+                return _Field(lambda: proc_box[0])
+            raise AssertionError(name)
+
+    class _Decomp:
+        def getClass(self) -> _Cls:
+            return _Cls()
+
+        def getDataTypeManager(self) -> _Dtm:
+            return dtm
+
+        def getLanguage(self) -> str:
+            return "lang"
+
+        def getCompilerSpec(self) -> str:
+            return "cspec"
+
+    class _AddressXml:
+        @staticmethod
+        def encode(_query: object, _entry: object) -> None:
+            return None
+
+    class _FakeResults:
+        def __init__(
+            self,
+            fn: object,
+            lang: object,
+            cspec: object,
+            dtmanage: object,
+            err_msg: str,
+            resp: object,
+            dispose_state: str,
+        ) -> None:
+            self.fn = fn
+            self.lang = lang
+            self.cspec = cspec
+            self.dtmanage = dtmanage
+            self.err_msg = err_msg
+            self.resp = resp
+            self.dispose_state = dispose_state
+
+        def isTimedOut(self) -> bool:
+            return self.dispose_state == _DisposeState.DISPOSED_ON_TIMEOUT
+
+        def getErrorMessage(self) -> str:
+            return self.err_msg
+
+    class _Fn:
+        def getEntryPoint(self) -> str:
+            return "0x401000"
+
+    jclasses: dict[str, object] = {
+        "ghidra.program.model.address.Address": object,
+        "ghidra.program.model.pcode.AddressXML": _AddressXml,
+        "ghidra.app.decompiler.DecompileResults": _FakeResults,
+        "ghidra.app.decompiler.DecompileProcess$DisposeState": _DisposeState,
+    }
+    monkeypatch.setattr(pseudocode_mod.runtime, "jclass", lambda name: jclasses[name])
+
+    bridge = pseudocode_mod._CachedDecompileBridge(_Decomp())
+    ok_res = bridge.decompile(_Fn(), 30)
+    assert dtm.cleared == 1
+    assert ok_res.dispose_state == _DisposeState.NOT_DISPOSED
+    assert ok_res.isTimedOut() is False
+
+    # On timeout, bridge clears mainResponse and propagates DISPOSED_ON_TIMEOUT natively.
+    proc_box[0] = _Proc(fail_timeout=True)
+    to_res = bridge.decompile(_Fn(), 30)
+    assert dtm.cleared == 2
+    assert enc_set.mainResponse.cleared == 1
+    assert to_res.dispose_state == _DisposeState.DISPOSED_ON_TIMEOUT
+    assert to_res.isTimedOut() is True
+    assert "timeout" in to_res.getErrorMessage()

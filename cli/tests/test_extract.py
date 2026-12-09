@@ -826,3 +826,89 @@ def test_open_ghidra_pe32_skips_copy_and_linux_rebuilds_stale_enriched(
     rebuilt_linux = extract_mod.open_ghidra(ctx, BinaryName.ATTILA_LINUX_64)
     assert rebuilt_linux.built is True
     assert calls["save_to"] == 2
+
+
+def test_extract_gate_failure_preserves_enriched_project_and_cleans_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    _stage_analyzed_binary(ctx, BinaryName.ATTILA_LINUX_64)
+    _stage_fake_dwarf_exporter(ctx)
+    _install_extract_fakes(monkeypatch, image_base=0x400000, pointer_size=8)
+
+    # First run succeeds and persists enriched project + SQLite DB + .meta.json.
+    first = extract_mod.extract(
+        ctx,
+        (BinaryName.ATTILA_LINUX_64,),
+        save_ghidra_project=True,
+    )
+    assert first.targets[0].skipped is False
+    dst_gpr = ctx.paths.extract_ghidra_gpr_path(BinaryName.ATTILA_LINUX_64)
+    dst_rep = ctx.paths.extract_ghidra_rep_dir(BinaryName.ATTILA_LINUX_64)
+    dst_meta = ctx.paths.extract_ghidra_meta_path(BinaryName.ATTILA_LINUX_64)
+    marker = dst_rep / "sentinel.txt"
+    dst_gpr.write_text("prior-enriched-gpr", encoding="utf-8")
+    marker.write_text("keep-me", encoding="utf-8")
+    prior_meta = dst_meta.read_text(encoding="utf-8")
+
+    # Forced re-run fails the ok == 0 gate: live enriched project & meta remain untouched,
+    # and staging SQLite files are cleaned up.
+    _install_extract_fakes(
+        monkeypatch,
+        image_base=0x400000,
+        pointer_size=8,
+        pseudocode_status=DecompileStatus.ERROR,
+    )
+    with pytest.raises(RuntimeError, match="0/1 functions decompiled"):
+        extract_mod.extract(
+            ctx,
+            (BinaryName.ATTILA_LINUX_64,),
+            force=True,
+            save_ghidra_project=True,
+        )
+
+    assert dst_gpr.read_text(encoding="utf-8") == "prior-enriched-gpr"
+    assert marker.read_text(encoding="utf-8") == "keep-me"
+    assert dst_meta.read_text(encoding="utf-8") == prior_meta
+    staging = ctx.paths.extract_staging_db_path(BinaryName.ATTILA_LINUX_64)
+    assert not staging.exists()
+    assert not Path(f"{staging}-wal").exists()
+    assert not Path(f"{staging}-shm").exists()
+
+
+def test_extract_records_provenance_warns_on_rev_change_and_invalidates_on_ghidra_upgrade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    _stage_analyzed_binary(ctx, BinaryName.ATTILA_WINDOWS_32)
+    assert ctx.config.toolchain.ghidra_dir is not None
+    props = ctx.config.toolchain.ghidra_dir / "Ghidra" / "application.properties"
+    props.parent.mkdir(parents=True)
+    props.write_text(
+        "application.version=12.2\napplication.release.name=PUBLIC\n", encoding="utf-8"
+    )
+    _install_extract_fakes(monkeypatch)
+    monkeypatch.setattr(extract_mod, "read_twdll_rev", lambda _root: "111111111111aaaa")
+
+    first = extract_mod.extract(ctx, (BinaryName.ATTILA_WINDOWS_32,))
+    assert first.targets[0].skipped is False
+
+    # Changing twdll_rev skips with an explicit warning.
+    monkeypatch.setattr(extract_mod, "read_twdll_rev", lambda _root: "222222222222bbbb")
+    messages: list[str] = []
+    second = extract_mod.extract(
+        ctx,
+        (BinaryName.ATTILA_WINDOWS_32,),
+        on_progress=lambda e: messages.append(e.label),
+    )
+    assert second.targets[0].skipped is True
+    assert any("twdll_rev changed" in msg and "--force" in msg for msg in messages)
+
+    # Upgrading Ghidra invalidates the extract skip (even when analyze meta matches new version).
+    props.write_text(
+        "application.version=12.3\napplication.release.name=PUBLIC\n", encoding="utf-8"
+    )
+    third = extract_mod.extract(ctx, (BinaryName.ATTILA_WINDOWS_32,))
+    assert third.targets[0].skipped is False

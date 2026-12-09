@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import os
-import tempfile
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -23,109 +20,43 @@ from twdll._ghidra import (
     start_ghidra,
 )
 from twdll.domain import (
-    BINARY_SPECS,
     AnalyzeResult,
     AnalyzeTargetResult,
-    BinaryArch,
     BinaryName,
     ProgressCallback,
-    ProgressEvent,
-    ProgressKind,
     WorkspaceContext,
-    active_binaries,
-    compute_file_sha256,
-    is_analyze_meta_valid,
+    emit_step,
+    format_provenance_warning,
+    is_analyze_project_ready,
     noop_progress,
+    read_ghidra_version,
+    read_meta_provenance,
+    read_twdll_rev,
+    require_file_sha256,
+    resolve_staged_targets,
+    write_json_atomic,
 )
 
 __all__ = ["analyze"]
 
 
-def _emit(
-    on_progress: ProgressCallback,
-    label: str,
+def _write_analyze_meta(
+    meta_path: Path,
+    binary: BinaryName,
+    binary_sha256: str,
     *,
-    completed: int = 0,
-    total: int | None = None,
+    ghidra_version: str,
+    twdll_rev: str | None,
 ) -> None:
-    on_progress(
-        ProgressEvent(
-            kind=ProgressKind.STEP,
-            task_key="analyze",
-            label=label,
-            completed=completed,
-            total=total,
-        )
-    )
-
-
-def _require_sha256(path: Path) -> str:
-    digest = compute_file_sha256(path)
-    if digest is None:
-        raise FileNotFoundError(f"Unable to hash staged binary: {path}")
-    return digest
-
-
-def _resolve_targets(
-    ctx: WorkspaceContext,
-    binaries: tuple[BinaryName, ...],
-) -> tuple[BinaryName, ...]:
-    if binaries:
-        unique: list[BinaryName] = []
-        for binary in binaries:
-            if binary not in unique:
-                staged = ctx.paths.staged_binary_path(binary)
-                if not staged.is_file():
-                    raise FileNotFoundError(f"Staged binary not found for {binary.value}: {staged}")
-                unique.append(binary)
-        return tuple(unique)
-
-    configured = active_binaries(ctx.config)
-    staged_targets = tuple(
-        sorted(
-            (binary for binary in configured if ctx.paths.staged_binary_path(binary).is_file()),
-            key=lambda binary: 0 if BINARY_SPECS[binary].arch == BinaryArch.PE32 else 1,
-        )
-    )
-    if not staged_targets:
-        raise FileNotFoundError(
-            f"No staged binaries found in {ctx.paths.binaries_dir}; run 'twdll init' first."
-        )
-    return staged_targets
-
-
-def _write_meta_atomic(meta_path: Path, binary: BinaryName, binary_sha256: str) -> None:
-    payload = {
+    payload: dict[str, object] = {
         "binary": binary.value,
         "binary_sha256": binary_sha256,
         "analyzed_at": datetime.now(UTC).isoformat(),
+        "ghidra_version": ghidra_version,
     }
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=meta_path.parent,
-        prefix=f"{meta_path.stem}_",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
-            handle.write("\n")
-        tmp_path.replace(meta_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
-def _can_skip_target(ctx: WorkspaceContext, binary: BinaryName, expected_sha256: str) -> bool:
-    gpr_path = ctx.paths.ghidra_gpr_path(binary)
-    rep_dir = ctx.paths.ghidra_rep_dir(binary)
-    meta_path = ctx.paths.analyze_meta_path(binary)
-    return (
-        gpr_path.is_file()
-        and rep_dir.is_dir()
-        and is_analyze_meta_valid(meta_path, binary, expected_sha256)
-    )
+    if twdll_rev is not None:
+        payload["twdll_rev"] = twdll_rev
+    write_json_atomic(meta_path, payload)
 
 
 _ANALYZE_STAGES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -161,8 +92,9 @@ def _make_stage_tracker(
             if any(kw in lower for kw in keywords):
                 current_stage = idx
                 step_num = idx + 1
-                _emit(
+                emit_step(
                     on_progress,
+                    "analyze",
                     f"{prefix}: stage {step_num}/{_STEPS_PER_BINARY} - {stage_label}",
                     completed=base_step + idx,
                     total=total_steps,
@@ -178,6 +110,9 @@ def _analyze_single_binary(
     expected_sha256: str,
     progress_pos: tuple[int, int],
     on_progress: ProgressCallback,
+    *,
+    ghidra_version: str,
+    twdll_rev: str | None,
 ) -> AnalyzeTargetResult:
     index, total = progress_pos
     prefix = f"[{index}/{total}] {binary.value}"
@@ -197,8 +132,9 @@ def _analyze_single_binary(
     )
 
     first_stage = _ANALYZE_STAGES[0][0]
-    _emit(
+    emit_step(
         on_progress,
+        "analyze",
         f"{prefix}: stage 1/{_STEPS_PER_BINARY} - {first_stage}",
         completed=base_step,
         total=total_steps,
@@ -214,10 +150,17 @@ def _analyze_single_binary(
         )
         analyze_and_save_project(tmp_dir, staged_path, binary.value, monitor, options)
         replace_ghidra_project(tmp_dir / gpr_path.name, tmp_dir / rep_dir.name, gpr_path, rep_dir)
-    _write_meta_atomic(meta_path, binary, expected_sha256)
+    _write_analyze_meta(
+        meta_path,
+        binary,
+        expected_sha256,
+        ghidra_version=ghidra_version,
+        twdll_rev=twdll_rev,
+    )
     duration = round(time.monotonic() - started, 2)
-    _emit(
+    emit_step(
         on_progress,
+        "analyze",
         f"{prefix}: done ({duration:.2f}s)",
         completed=index * _STEPS_PER_BINARY,
         total=total_steps,
@@ -250,30 +193,57 @@ def analyze(
     on_progress: ProgressCallback = noop_progress,
 ) -> AnalyzeResult:
     """Run headless Ghidra analysis on selected or active staged binaries."""
-    require_ghidra_toolchain(ctx)
-    targets = _resolve_targets(ctx, binaries)
-    hashes = {binary: _require_sha256(ctx.paths.staged_binary_path(binary)) for binary in targets}
+    ghidra_dir, _ = require_ghidra_toolchain(ctx)
+    ghidra_version = read_ghidra_version(ghidra_dir)
+    twdll_rev = read_twdll_rev(ctx.root)
+    targets = resolve_staged_targets(ctx, binaries)
+    hashes = {
+        binary: require_file_sha256(ctx.paths.staged_binary_path(binary)) for binary in targets
+    }
     skippable = {
-        binary: (not force and _can_skip_target(ctx, binary, hashes[binary])) for binary in targets
+        binary: (
+            not force
+            and is_analyze_project_ready(
+                ctx,
+                binary,
+                hashes[binary],
+                expected_ghidra_version=ghidra_version,
+            )
+        )
+        for binary in targets
     }
 
     if not all(skippable.values()):
-        ghidra_dir = start_ghidra(ctx)
-        _emit(on_progress, f"Starting Ghidra ({ghidra_dir})...")
+        started_dir = start_ghidra(ctx)
+        emit_step(on_progress, "analyze", f"Starting Ghidra ({started_dir})...")
 
     total = len(targets)
     results: list[AnalyzeTargetResult] = []
     for idx, binary in enumerate(targets, start=1):
         if skippable[binary]:
-            _emit(
+            rec_ghidra, rec_rev = read_meta_provenance(ctx.paths.analyze_meta_path(binary))
+            warning = format_provenance_warning(
+                rec_rev, twdll_rev, recorded_ghidra_version=rec_ghidra
+            )
+            detail = f"already analyzed; {warning}" if warning else "already analyzed"
+            emit_step(
                 on_progress,
-                f"[{idx}/{total}] {binary.value}: skipped (already analyzed)",
+                "analyze",
+                f"[{idx}/{total}] {binary.value}: skipped ({detail})",
                 completed=idx,
                 total=total,
             )
             results.append(_skipped_result(ctx, binary))
             continue
         results.append(
-            _analyze_single_binary(ctx, binary, hashes[binary], (idx, total), on_progress)
+            _analyze_single_binary(
+                ctx,
+                binary,
+                hashes[binary],
+                (idx, total),
+                on_progress,
+                ghidra_version=ghidra_version,
+                twdll_rev=twdll_rev,
+            )
         )
     return AnalyzeResult(targets=tuple(results))

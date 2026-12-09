@@ -393,6 +393,11 @@ def _unlink_staging_files(staging_path: Path) -> None:
         candidate.unlink(missing_ok=True)
 
 
+def cleanup_extract_staging_db(staging_path: Path) -> None:
+    """Remove `.sqlite.staging` and its `-wal`/`-shm` sidecars if present."""
+    _unlink_staging_files(staging_path)
+
+
 def init_extract_staging_db(staging_path: Path, *, spec: BinarySpec) -> None:
     """Create a fresh `.sqlite.staging` database initialized for `spec`."""
     _unlink_staging_files(staging_path)
@@ -691,6 +696,10 @@ def finalize_extract_staging_db(
     ]
     if meta.dwarf_injection_report is not None:
         meta_rows.append(("dwarf_injection_report", meta.dwarf_injection_report))
+    if meta.ghidra_version is not None:
+        meta_rows.append(("ghidra_version", meta.ghidra_version))
+    if meta.twdll_rev is not None:
+        meta_rows.append(("twdll_rev", meta.twdll_rev))
 
     with closing(sqlite3.connect(staging_path)) as conn:
         _verify_foreign_keys(conn, staging_path)
@@ -719,6 +728,7 @@ def is_extract_db_complete(
     expected_sha256: str,
     *,
     min_extracted_at: datetime | None = None,
+    expected_ghidra_version: str | None = None,
 ) -> bool:
     """Return True if `db_path` exists and `meta` marks completion for `expected_sha256`."""
     if not db_path.is_file():
@@ -728,13 +738,17 @@ def is_extract_db_complete(
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             rows = conn.execute(
                 "SELECT key, value FROM meta "
-                "WHERE key IN ('completed', 'binary_sha256', 'extracted_at')"
+                "WHERE key IN ('completed', 'binary_sha256', 'extracted_at', 'ghidra_version')"
             ).fetchall()
     except (sqlite3.Error, OSError):
         return False
     meta = {str(key): str(val) for key, val in rows}
     if meta.get("completed") != "true" or meta.get("binary_sha256") != expected_sha256:
         return False
+    if expected_ghidra_version is not None:
+        recorded_ghidra = meta.get("ghidra_version", "").strip()
+        if recorded_ghidra and recorded_ghidra != expected_ghidra_version:
+            return False
     if min_extracted_at is None:
         return True
     raw_ts = meta.get("extracted_at", "").strip()
@@ -755,6 +769,22 @@ def is_extract_db_complete(
         else min_extracted_at.astimezone(UTC)
     )
     return extracted_utc >= min_utc
+
+
+def read_extract_db_provenance(db_path: Path) -> tuple[str | None, str | None]:
+    """Return `(ghidra_version, twdll_rev)` recorded in `meta`, or `(None, None)`."""
+    if not db_path.is_file():
+        return None, None
+    uri = readonly_uri(db_path)
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM meta WHERE key IN ('ghidra_version', 'twdll_rev')"
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return None, None
+    meta = {str(key): str(val).strip() for key, val in rows}
+    return meta.get("ghidra_version") or None, meta.get("twdll_rev") or None
 
 
 def list_sqlite_tables(db_path: Path) -> tuple[str, ...]:

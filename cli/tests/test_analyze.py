@@ -901,3 +901,49 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
     assert _is_clearable_blocking_data(_DataUnit("undefined *", text_base)) is False
     assert _is_clearable_blocking_data(_DataUnit("undefined1", text_base)) is True
     assert _is_clearable_blocking_data(_DataUnit("string", text_base)) is True
+
+
+def test_analyze_records_provenance_warns_on_rev_change_and_invalidates_on_ghidra_upgrade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import twdll.analyze as analyze_mod
+
+    ctx = _make_ctx(tmp_path)
+    _stage_binary(ctx, BinaryName.ATTILA_LINUX_64)
+    start_mock, _calls, _programs, _loader = _install_fake_pyghidra(monkeypatch)
+    assert ctx.config.toolchain.ghidra_dir is not None
+    props = ctx.config.toolchain.ghidra_dir / "Ghidra" / "application.properties"
+    props.parent.mkdir(parents=True)
+    props.write_text(
+        "application.version=12.2\napplication.release.name=PUBLIC\n", encoding="utf-8"
+    )
+
+    monkeypatch.setattr(analyze_mod, "read_twdll_rev", lambda _root: "aaaaaaaaaaaa1111")
+    first = analyze(ctx)
+    assert first.targets[0].skipped is False
+    meta_payload = json.loads(
+        ctx.paths.analyze_meta_path(BinaryName.ATTILA_LINUX_64).read_text(encoding="utf-8")
+    )
+    assert meta_payload["ghidra_version"] == "12.2_PUBLIC"
+    assert meta_payload["twdll_rev"] == "aaaaaaaaaaaa1111"
+
+    # Changing twdll_rev still skips, but surfaces a provenance warning.
+    monkeypatch.setattr(analyze_mod, "read_twdll_rev", lambda _root: "bbbbbbbbbbbb2222")
+    messages: list[str] = []
+    second = analyze(ctx, on_progress=lambda e: messages.append(e.label))
+    assert second.targets[0].skipped is True
+    assert start_mock.call_count == 1
+    assert any("twdll_rev changed" in msg and "--force" in msg for msg in messages)
+
+    # Upgrading Ghidra invalidates the skip and re-runs analysis.
+    props.write_text(
+        "application.version=12.3\napplication.release.name=PUBLIC\n", encoding="utf-8"
+    )
+    third = analyze(ctx)
+    assert third.targets[0].skipped is False
+    meta_after = json.loads(
+        ctx.paths.analyze_meta_path(BinaryName.ATTILA_LINUX_64).read_text(encoding="utf-8")
+    )
+    assert meta_after["ghidra_version"] == "12.3_PUBLIC"
+    assert meta_after["twdll_rev"] == "bbbbbbbbbbbb2222"

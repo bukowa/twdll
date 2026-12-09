@@ -788,3 +788,40 @@ def test_pe32_tables_writer_roundtrip_and_fk_enforcement(tmp_path: Path) -> None
         assert conn.execute("SELECT COUNT(*) FROM pe_imports").fetchone()[0] == 2
         assert conn.execute("SELECT COUNT(*) FROM pe_function_exits").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM pe_reloc_code_ptrs").fetchone()[0] == 1
+
+
+def test_extract_db_provenance_and_staging_cleanup(tmp_path: Path) -> None:
+    from twdll.database import cleanup_extract_staging_db, read_extract_db_provenance
+
+    paths = WorkspaceContext.from_root(tmp_path).paths
+    staging = paths.extract_staging_db_path(BinaryName.ATTILA_WINDOWS_32)
+    final = paths.extract_db_path(BinaryName.ATTILA_WINDOWS_32)
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32])
+
+    # Cleanup removes .staging alongside -wal and -shm sidecars.
+    wal = Path(f"{staging}-wal")
+    shm = Path(f"{staging}-shm")
+    wal.write_bytes(b"wal")
+    shm.write_bytes(b"shm")
+    cleanup_extract_staging_db(staging)
+    assert not staging.exists()
+    assert not wal.exists()
+    assert not shm.exists()
+
+    # Provenance fields persist into meta and invalidate skip on Ghidra version change.
+    init_extract_staging_db(staging, spec=BINARY_SPECS[BinaryName.ATTILA_WINDOWS_32])
+    meta = ExtractMeta(
+        binary=BinaryName.ATTILA_WINDOWS_32,
+        arch=BinaryArch.PE32,
+        pointer_size=4,
+        binary_sha256="abc123",
+        image_base=Address(0x10000000),
+        extracted_at="2026-12-09T00:00:00+00:00",
+        ghidra_version="12.2_PUBLIC",
+        twdll_rev="0123456789abcdef",
+    )
+    finalize_extract_staging_db(staging, final, meta=meta)
+
+    assert read_extract_db_provenance(final) == ("12.2_PUBLIC", "0123456789abcdef")
+    assert is_extract_db_complete(final, "abc123", expected_ghidra_version="12.2_PUBLIC") is True
+    assert is_extract_db_complete(final, "abc123", expected_ghidra_version="12.3_PUBLIC") is False
