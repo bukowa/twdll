@@ -351,7 +351,7 @@ class _GhidraProgressMonitor:
         pass
 
     def setMessage(self, message: object) -> None:
-        text = str(message).strip() if message is not None else ""
+        text = " ".join(str(message).split()) if message is not None else ""
         if text and text != self._message:
             self._message = text
             if self._on_message is not None:
