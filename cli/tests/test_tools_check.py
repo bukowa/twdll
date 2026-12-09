@@ -48,7 +48,7 @@ _CheckExtractFn = Callable[[WorkspaceContext, Path, BinarySpec | None], bool]
 _RunCheckExtractFn = Callable[[Path, Sequence[str]], int]
 _RunCheckBinariesFn = Callable[[Path, Sequence[str]], int]
 _RunCheckAnalyzeFn = Callable[[Path, Sequence[str]], int]
-_RunCheckDocsFn = Callable[[Path, Sequence[str]], int]
+_RunCheckAgentsFn = Callable[[Path, Sequence[str]], int]
 
 
 def _load_tool_module(module_name: str) -> ModuleType:
@@ -440,69 +440,102 @@ def test_check_analyze_interval_helpers_preserve_byte_conservation() -> None:
     )
 
 
-def _seed_valid_docs_layout(tmp_path: Path) -> None:
-    (tmp_path / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
-    (tmp_path / "PLAN.md").write_text(
-        "# Plan\n\n- [ ] **[A1]** Open task\n\nSee [derive](docs/plans/derive.md).\n",
-        encoding="utf-8",
-    )
-    plans_dir = tmp_path / "docs" / "plans"
-    plans_dir.mkdir(parents=True, exist_ok=True)
-    (plans_dir / "derive.md").write_text(
-        "# Derive\n\n- **Status:** Shelved\n- [ ] Open item\n",
-        encoding="utf-8",
-    )
-    for binary in BinaryName:
-        analysis_path = tmp_path / "docs" / "re" / binary.value / "analysis.md"
-        analysis_path.parent.mkdir(parents=True, exist_ok=True)
-        analysis_path.write_text(f"# {binary.value}\n", encoding="utf-8")
-    rules_dir = tmp_path / ".agents" / "rules"
-    rules_dir.mkdir(parents=True, exist_ok=True)
-    (rules_dir / "remote.md").write_text(
-        "```powershell\ntry { [void](Add-Type -MemberDefinition $s) } catch {}\n```\n",
-        encoding="utf-8",
-    )
-
-
-def test_check_docs_passes_valid_repo_layout(
+def test_check_agents_sync_and_verification(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    check_docs = _load_tool_module("check_docs")
-    run_fn = cast("_RunCheckDocsFn", check_docs.run_check_docs)
-    _seed_valid_docs_layout(tmp_path)
+    check_agents = _load_tool_module("check_agents")
+    run_fn = cast("_RunCheckAgentsFn", check_agents.run_check_agents)
+
+    skill_path = tmp_path / ".agents" / "skills" / "twdll-sql" / "SKILL.md"
+    skill_path.parent.mkdir(parents=True, exist_ok=True)
+    skill_path.write_text(
+        "---\n"
+        "name: twdll-sql\n"
+        "description: Query local SQLite Knowledge Bases.\n"
+        "---\n\n"
+        "<!-- BEGIN:twdll-sql-presets -->\nstale\n<!-- END:twdll-sql-presets -->\n\n"
+        "<!-- BEGIN:twdll-sql-schema -->\nstale\n<!-- END:twdll-sql-schema -->\n",
+        encoding="utf-8",
+    )
+    orphan = tmp_path / ".claude" / "skills" / "old-skill" / "SKILL.md"
+    orphan.parent.mkdir(parents=True, exist_ok=True)
+    orphan.write_text("# orphan\n", encoding="utf-8")
+
+    rc_before = run_fn(tmp_path, ())
+    out_before = capsys.readouterr().out
+    assert rc_before == 1
+    assert "[PASS] skill_frontmatter" in out_before
+    assert "[FAIL] twdll_sql_skill_presets" in out_before
+    assert "[FAIL] twdll_sql_skill_schema" in out_before
+    assert "[FAIL] skills_mirror_sync" in out_before
+
+    rc_sync = run_fn(tmp_path, ("--sync",))
+    out_sync = capsys.readouterr().out
+    assert rc_sync == 0
+    assert "[SYNC] updated generated blocks" in out_sync
+    assert "[SYNC] mirrored .claude/skills/twdll-sql/SKILL.md" in out_sync
+    assert "[SYNC] removed orphan .claude/skills/old-skill/SKILL.md" in out_sync
+    assert "[PASS] twdll_sql_skill_presets" in out_sync
+    assert "[PASS] twdll_sql_skill_schema" in out_sync
+    assert "[PASS] skills_mirror_sync" in out_sync
+    assert not orphan.exists()
+
+    mirror_path = tmp_path / ".claude" / "skills" / "twdll-sql" / "SKILL.md"
+    assert mirror_path.read_bytes() == skill_path.read_bytes()
+    content = skill_path.read_text(encoding="utf-8")
+    assert "@layout" in content
+    assert "dwarf_vtable_entries" in content
+    assert "pe_reloc_code_ptrs" in content
+
+
+def test_check_agents_rejects_broken_sql_preset(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_agents = _load_tool_module("check_agents")
+    run_fn = cast("_RunCheckAgentsFn", check_agents.run_check_agents)
+
+    queries_dir = tmp_path / "cli" / "src" / "twdll" / "queries"
+    queries_dir.mkdir(parents=True, exist_ok=True)
+    (queries_dir / "bad_col.sql").write_text(
+        "-- summary: Broken column\n"
+        "-- requires: functions\n"
+        "-- param needle: Substring\n"
+        "-- example: @bad_col foo\n\n"
+        "SELECT nonexistent_col FROM functions WHERE name = :needle;\n",
+        encoding="utf-8",
+    )
+    (queries_dir / "undeclared.sql").write_text(
+        "-- summary: Undeclared param\n"
+        "-- requires: functions\n"
+        "-- example: @undeclared\n\n"
+        "SELECT name FROM functions WHERE address = :missing_param;\n",
+        encoding="utf-8",
+    )
 
     rc = run_fn(tmp_path, ())
     out = capsys.readouterr().out
-
-    assert rc == 0
-    assert "[PASS] no_completed_plan_items" in out
-    assert "[PASS] link_and_plan_integrity" in out
-    assert "[PASS] re_binary_coverage" in out
-
-
-def test_check_docs_rejects_completed_checkbox_orphan_plan_and_broken_link(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    check_docs = _load_tool_module("check_docs")
-    run_fn = cast("_RunCheckDocsFn", check_docs.run_check_docs)
-    _seed_valid_docs_layout(tmp_path)
-
-    (tmp_path / "PLAN.md").write_text(
-        "# Plan\n\n- [x] **[A0]** Done item\n\nSee [derive](docs/plans/derive.md) "
-        "and [missing](nope.md).\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "docs" / "plans" / "orphan.md").write_text("# Orphan\n", encoding="utf-8")
-
-    rc = run_fn(tmp_path, ())
-    out = capsys.readouterr().out
-
     assert rc == 1
-    assert "[FAIL] no_completed_plan_items" in out
-    assert "[FAIL] link_and_plan_integrity" in out
-    assert "orphan.md" in out
-    assert "nope.md" in out
-    assert "[PASS] re_binary_coverage" in out
+    assert "[FAIL] sql_presets_valid" in out
+    assert "nonexistent_col" in out
+    assert "missing_param" in out
+
+
+def test_check_agents_rejects_invalid_frontmatter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_agents = _load_tool_module("check_agents")
+    run_fn = cast("_RunCheckAgentsFn", check_agents.run_check_agents)
+
+    skill_path = tmp_path / ".agents" / "skills" / "my-skill" / "SKILL.md"
+    skill_path.parent.mkdir(parents=True, exist_ok=True)
+    skill_path.write_text("---\nname: wrong-name\n---\n", encoding="utf-8")
+
+    rc = run_fn(tmp_path, ())
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "[FAIL] skill_frontmatter" in out
+    assert "does not match directory 'my-skill'" in out
+    assert "missing non-empty 'description'" in out
 
 
 def _build_synthetic_pe32(path: Path) -> dict[str, int]:

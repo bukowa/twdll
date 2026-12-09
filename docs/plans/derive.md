@@ -1,7 +1,7 @@
 # Structural Fingerprinting & Cross-Binary Symbol Porting (`twdll derive`)
 
-- **Status:** Shelved (post-extract architecture & research seed — start only after [PLAN.md](../../PLAN.md) Queues A, B, and C `twdll sql` are complete)
-- **References:** [PLAN.md](../../PLAN.md), [docs/re/binaries.md](../re/binaries.md)
+- **Status:** Shelved (post-extract architecture & research seed)
+- **References:** [docs/re/binaries.md](../re/binaries.md)
 - **Future Scope:** Dedicated `twdll derive` framework (`DeriveContext` + 1-file `derive_passes/` + `tools/check_derive.py`) and optional physical fingerprint tables in `extract`.
 
 ---

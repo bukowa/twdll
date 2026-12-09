@@ -1,4 +1,4 @@
-"""Developer check runner for twdll (`all`, `py`, `rust`, `binaries`, `analyze`, `extract`)."""
+"""Developer check runner for twdll (`all`, `py`, `rust`, `agents`, `binaries`, `analyze`, `extract`)."""
 
 from __future__ import annotations
 
@@ -48,9 +48,9 @@ def run_python() -> None:
     )
     _run([py, "-m", "pytest", "tests"], cwd=CLI_DIR)
 
-    import check_docs
+    import check_agents
 
-    if check_docs.run_check_docs(REPO_ROOT, ()) != 0:
+    if check_agents.run_check_agents(REPO_ROOT, ()) != 0:
         raise SystemExit(1)
 
 
@@ -90,10 +90,10 @@ def main(argv: list[str]) -> int:
         run_python()
         run_rust()
         return 0
-    if target == "docs":
-        import check_docs
+    if target == "agents":
+        import check_agents
 
-        return check_docs.run_check_docs(REPO_ROOT, rest)
+        return check_agents.run_check_agents(REPO_ROOT, rest)
     if target == "binaries":
         import check_binaries
 
@@ -108,7 +108,7 @@ def main(argv: list[str]) -> int:
         return check_extract.run_check_extract(REPO_ROOT, rest)
 
     print(
-        f"Usage: {argv[0]} [all|py|rust|docs|binaries [--report] [binary...]|"
+        f"Usage: {argv[0]} [all|py|rust|agents [--sync]|binaries [--report] [binary...]|"
         "analyze [--report] [binary...]|extract [--report] [binary_or_db...]]",
         file=sys.stderr,
     )

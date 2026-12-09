@@ -118,7 +118,7 @@ tools/
 └── remote / remote.py    # Optional SSH compute offload & DB sync (Linux <-> Windows)
 docs/
 ├── attila/               # Generated LDoc API docs (Attila)
-├── re/                   # Verified per-binary RE facts, SHA256 baselines & SQL playbook
+├── re/                   # Verified per-binary RE facts and SHA256 baselines
 └── plans/                # Post-extract roadmap (derive, plugin SDK)
 ```
 
@@ -131,7 +131,7 @@ Developing C++ hooks and Lua bindings for stripped 32-bit Windows Warscape binar
 ### Why It Exists (How It Empowers Agents)
 
 - **Zero-guesswork engine ground truth:** `twdll` extracts the full DWARF v4 debug info (classes, inheritance, struct field offsets, enums, vtables, inline call sites) from the unstripped 64-bit Linux build (`attila_linux_64`) alongside full Ghidra 12.2 disassembly, xrefs, strings, IAT imports, `.reloc` code pointers, `RET imm16` stack-cleanup facts, and decompiled C pseudocode from the stripped 32-bit Windows DLLs (`attila_windows_32`, `rome2_windows_32`, `tob_windows_32`).
-- **Strictly read-only SQL interface (`twdll sql`):** Agents inspect schemas (`--schema`, `--ddl`), search strings/xrefs/pseudocode (`grep_lines()`, `slice_lines()`), format virtual addresses (`va()`), inspect PE32 stack cleanup (`pe_ret_kind()`), fan out one query across all binaries (`--each`, `--arch pe32`), or join Linux DWARF symbols directly against Windows binaries — all in milliseconds with SQLite authorizer lockdown and query timeouts.
+- **Strictly read-only SQL interface (`twdll sql`):** Agents run built-in `@<preset>` queries (`--presets`), inspect schemas (`--schema`, `--ddl`), search strings/xrefs/pseudocode (`grep_lines()`, `slice_lines()`), format virtual addresses (`va()`), inspect PE32 stack cleanup (`pe_ret_kind()`), fan out one query across binaries (`--each`), or join Linux DWARF symbols directly against Windows binaries — all in milliseconds with SQLite authorizer lockdown and query timeouts.
 - **Zero-token deterministic verification (`./tools/check`):** Binary headers, `.reloc` parity, Ghidra structural integrity, DWARF round-trip accuracy, and SQLite foreign keys are checked programmatically in seconds instead of relying on manual review.
 - **100% portable, isolated toolchain (`.twdll/`):** Everything lives inside gitignored `.twdll/` — no system Python, Java, Ghidra, Rust, or `PATH` pollution required.
 
@@ -189,7 +189,7 @@ Heavy `analyze` and `extract` runs (several hours across all 4 binaries) can be 
 ./tools/remote pull-db all                  # Downloads finished .sqlite DBs for fast local `twdll sql`
 ```
 
-See [`.agents/rules/remote.md`](.agents/rules/remote.md) for all remote commands (`wake`, `sync`, `push`, `shell`).
+See [`.agents/skills/twdll-remote/SKILL.md`](.agents/skills/twdll-remote/SKILL.md) (or `./tools/remote --help`) for all remote commands (`wake`, `sync`, `push`, `shell`).
 
 #### Querying Knowledge Bases (`./twdll sql`)
 
@@ -204,14 +204,18 @@ See [`.agents/rules/remote.md`](.agents/rules/remote.md) for all remote commands
 # Query one binary (opened as 'main', no table prefix needed)
 ./twdll sql -b attila_linux_64 "SELECT va(address), name FROM functions WHERE name LIKE '%MESSAGE_REPORTER%' LIMIT 10"
 
-# Fan out one query across all binaries (or --arch pe32 / --arch elf64)
+# Run built-in @preset queries (drop-in cli/src/twdll/queries/*.sql)
+./twdll sql --presets
+./twdll sql @layout UIDLL::UIComponent
+
+# Fan out one query across all (or selected -b) binaries
 ./twdll sql --each "SELECT count(*) AS functions FROM functions"
 
 # Cross-binary join (qualify tables as <binary>.<table> when 2+ DBs are attached)
 ./twdll sql "SELECT count(*) FROM attila_windows_32.strings a JOIN tob_windows_32.strings t ON a.value = t.value"
 ```
 
-Full query recipes, built-in UDFs (`va`, `pe_ret_kind`, `slice_lines`, `grep_lines`), and schema gotchas live in [`docs/re/querying.md`](docs/re/querying.md). Repository verification (`./tools/check`) checks Python formatting, Ruff lint, Mypy/Pyright, `import-linter`, docs links, and Python/Rust unit tests.
+Full `@<preset>` commands, built-in UDFs (`va`, `pe_ret_kind`, `slice_lines`, `grep_lines`), schema gotchas, and table layouts live in [`.agents/skills/twdll-sql/SKILL.md`](.agents/skills/twdll-sql/SKILL.md). Repository verification (`./tools/check`) checks Python formatting, Ruff lint, `basedpyright`, `import-linter`, agent skills & `.sql` presets, and Python/Rust unit tests.
 
 ## Contributing
 
@@ -226,7 +230,7 @@ contribution work is reverse-engineering the game to map out what to hook.
 > through raw disassembly manually:
 >
 > 1. Run `./twdll init`, `./twdll analyze`, and `./twdll extract` (or pull pre-built DBs from your compute host via `./tools/remote pull-db all`).
-> 2. Query `attila_linux_64` via `./twdll sql` (see [`docs/re/querying.md`](docs/re/querying.md)) to inspect exact C++ class layouts, inheritance offsets, vtables, and decompiled logic.
+> 2. Query `attila_linux_64` via `./twdll sql` (see [`twdll-sql` reference](.agents/skills/twdll-sql/SKILL.md)) to inspect exact C++ class layouts, inheritance offsets, vtables, and decompiled logic.
 > 3. Cross-reference strings, imports, `.reloc` pointers, and `RET imm16` signatures against `attila_windows_32` to verify 32-bit offsets and byte signatures.
 
 ### Adding a Lua API
