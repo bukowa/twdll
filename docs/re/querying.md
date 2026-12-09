@@ -27,6 +27,7 @@ Read-only SQLite query playbook for Warscape Total War Knowledge Bases (`attila_
 
 **Built-in read-only SQL functions:**
 - `va(int)` — formats an integer VA/offset as lowercase `0x...` (`NULL` -> `NULL`). Do not use SQLite's built-in `hex(int)` (it hex-encodes ASCII digits).
+- `pe_cc(callee_pop_bytes, has_ret_zero, has_ret_imm16[, fallback])` — infers PE32 calling convention (`__cdecl`, `__thiscall/__stdcall`, `ambiguous`, or `fallback`/`unknown`) from `pe_function_exits`.
 - `slice_lines(text, start_line, end_line)` — 1-based inclusive numbered line slice for bounded pseudocode reads.
 - `grep_lines(text, needle[, context])` — case-insensitive substring grep over `c_code` returning 1-based numbered lines with context (default `2`, capped at 80 output lines).
 
@@ -54,20 +55,44 @@ JOIN functions f ON f.address = p.function_address
 WHERE p.status = 'ok' AND p.c_code LIKE '%0x5010%' AND p.c_code LIKE '%custom_malloc%';
 ```
 
-### PE32 string -> xref -> enclosing caller + calling convention (`pe_function_exits`)
+### PE32 string -> xref -> enclosing caller + calling convention (`pe_cc`)
 ```sql
 SELECT va(s.address) AS str_va, va(f.address) AS caller_va, f.name, f.byte_size,
-       CASE
-         WHEN e.callee_pop_bytes = 0 AND e.has_ret_zero = 1 THEN '__cdecl'
-         WHEN e.callee_pop_bytes > 0 AND e.has_ret_imm16 = 1 THEN '__thiscall/__stdcall'
-         ELSE f.calling_convention
-       END AS cc,
+       pe_cc(e.callee_pop_bytes, e.has_ret_zero, e.has_ret_imm16, f.calling_convention) AS cc,
        e.callee_pop_bytes
 FROM strings s
 JOIN xrefs x ON x.to_address = s.address
 JOIN functions f ON f.address = x.from_function_address
 LEFT JOIN pe_function_exits e ON e.function_address = f.address
 WHERE s.value LIKE '%scripting.lua%';
+```
+
+### Inbound callers / xrefs to a target function or global VA
+```sql
+SELECT va(x.from_address) AS site_va, va(f.address) AS caller_va, f.name, f.byte_size, x.ref_type
+FROM xrefs x
+JOIN functions f ON f.address = x.from_function_address
+WHERE x.to_address = 0x10d70380
+ORDER BY x.from_address;
+```
+
+### ELF64 DWARF direct struct/class members (`dwarf_members`)
+```sql
+SELECT m.ordinal, va(m.byte_offset) AS off, m.byte_size, m.name, mt.qualified_name AS member_type
+FROM dwarf_types t
+JOIN dwarf_members m ON m.parent_type_id = t.type_id
+LEFT JOIN dwarf_types mt ON mt.type_id = m.member_type_id
+WHERE t.qualified_name = 'CA::String' AND t.is_declaration = 0
+ORDER BY m.ordinal;
+```
+
+### ELF64 DWARF virtual methods / vtable slots (`dwarf_vtable_entries`)
+```sql
+SELECT v.slot_index, va(v.target_address) AS fn_va, v.is_pure_virtual, v.method_name
+FROM dwarf_types t
+JOIN dwarf_vtable_entries v ON v.class_type_id = t.type_id
+WHERE t.qualified_name = 'EMPIREUTILITY::EVENT' AND t.is_declaration = 0
+ORDER BY v.slot_index;
 ```
 
 ### ELF64 DWARF full class layout with inherited fields (`dwarf_inheritance` + `dwarf_members`)

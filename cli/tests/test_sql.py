@@ -16,6 +16,7 @@ from twdll.database import (
     finalize_extract_staging_db,
     grep_lines,
     init_extract_staging_db,
+    pe_cc,
     slice_lines,
     va,
 )
@@ -475,6 +476,27 @@ def test_va_and_grep_lines_python_and_sql_udfs(sample_workspace: WorkspaceContex
     assert va(0) == "0x0"
     assert va(0x10F4B140) == "0x10f4b140"
     assert va(-16) == "-0x10"
+
+    assert pe_cc(0, 1, 0) == "__cdecl"
+    assert pe_cc(8, 0, 1) == "__thiscall/__stdcall"
+    assert pe_cc(None, 1, 1) == "ambiguous"
+    assert pe_cc(None, 0, 0) == "unknown"
+    assert pe_cc(None, 0, 0, "__fastcall") == "__fastcall"
+    assert pe_cc(None, None, None, "__cdecl") == "__cdecl"
+    assert pe_cc(None, None, None, None) == "unknown"
+
+    pe_cc_res = run_sql(
+        sample_workspace,
+        (
+            "SELECT pe_cc(0, 1, 0) AS cdecl_cc, "
+            "pe_cc(4, 0, 1) AS this_cc, "
+            "pe_cc(NULL, 0, 0, f.calling_convention) AS fb_cc, "
+            "pe_cc(NULL, 1, 1) AS amb_cc "
+            "FROM functions f"
+        ),
+        binary=BinaryName.ATTILA_WINDOWS_32,
+    )
+    assert pe_cc_res.rows == (("__cdecl", "__thiscall/__stdcall", "__cdecl", "ambiguous"),)
 
     assert grep_lines(None, "foo") is None
     assert grep_lines("abc", None) is None

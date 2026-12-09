@@ -1012,6 +1012,7 @@ def sql_command(
     (qualify tables as `<binary>.<table>`, e.g. `attila_linux_64.functions`;
     use `--each` to run one single-DB query across multiple binaries).
     Read-only SQL functions: `va(int)` (lowercase `0x...` hex),
+    `pe_cc(pop_bytes, ret_zero, ret_imm16[, fallback])` (PE32 calling convention),
     `slice_lines(text, start, end)` (1-based inclusive), and
     `grep_lines(text, needle[, context])` (case-insensitive context grep).
     """
