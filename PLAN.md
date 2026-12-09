@@ -4,9 +4,9 @@
 
 ## 1. Project Stages
 
-- **Stage 1–2 (Frozen Baseline):** Existing C++/Lua extender (`src/`, `CMakeLists.txt`, root `tests/`, LDoc under `docs/{attila,rome2,lua}/`, `docs/CMakeLists.txt`, `docs/engine_tweakers_inventory.md`). Frozen until Stage 2.5 extraction is complete.
-- **Stage 2.5 (Active Local RE Pipeline):** Cross-platform Ghidra-only Python 3.12+ CLI (`cli/`), Rust ELF64 DWARF exporter (`tools/twdll-dwarf/`), and deterministic verification gates (`./tools/check`).
-- **Stage 3 (Shelved Until Post-Extract):** Universal early loader (`winmm.dll`), pure-C 3-game Plugin SDK, and Campaign AI telemetry hooks.
+- **Stage 1–2 (Active C++/Lua Extender):** Existing 32-bit Attila C++/Lua extender (`src/`, `CMakeLists.txt`, root `tests/`, LDoc under `docs/attila/`, `docs/CMakeLists.txt`, `CHANGELOG.md`). Rome 2 (`src/rome2/`, `tests/rome2/`, `docs/rome2/`) remains frozen.
+- **Stage 2.5 (Shipped Local RE Pipeline):** Cross-platform Ghidra-only Python 3.12+ CLI (`cli/`), Rust ELF64 DWARF exporter (`tools/twdll-dwarf/`), read-only SQLite Knowledge Base query engine (`twdll sql`), and deterministic verification gates (`./tools/check`).
+- **Stage 3 (Shelved Post-Extract Plans):** Universal early loader (`winmm.dll`), pure-C 3-game Plugin SDK, and structural cross-binary symbol porting (`twdll derive`).
 
 ## 2. Active Stage 2.5 Queue
 
