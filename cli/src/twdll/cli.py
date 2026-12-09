@@ -944,20 +944,32 @@ def sql_command(
     cli_ctx: typer.Context,
     query: Annotated[
         str | None,
-        typer.Argument(help="Single read-only SQL query to execute."),
+        typer.Argument(
+            metavar="QUERY_OR_TABLE",
+            help=(
+                "Single read-only SQL query, or an optional TABLE name when used with "
+                "--schema or --ddl."
+            ),
+        ),
     ] = None,
     schema: Annotated[
         bool,
         typer.Option(
             "--schema",
-            help="Show compact table/column/index summaries across attached extract databases.",
+            help=(
+                "Show compact table/column/index summaries across attached extract databases "
+                "(optionally filtered to a single TABLE)."
+            ),
         ),
     ] = False,
     ddl: Annotated[
         bool,
         typer.Option(
             "--ddl",
-            help="With --schema, print full CREATE TABLE/INDEX DDL instead of compact summaries.",
+            help=(
+                "Print full CREATE TABLE/INDEX DDL across attached extract databases "
+                "(implies --schema; optionally filtered to a single TABLE)."
+            ),
         ),
     ] = False,
     binary: Annotated[
@@ -1003,23 +1015,23 @@ def sql_command(
     `slice_lines(text, start, end)` (1-based inclusive), and
     `grep_lines(text, needle[, context])` (case-insensitive context grep).
     """
-    if schema and query is not None:
-        typer.echo("Error: Pass either QUERY or --schema, not both.", err=True)
+    inspect_schema = schema or ddl
+    if not inspect_schema and query is None:
+        typer.echo("Error: Pass a SQL QUERY, --schema [TABLE], or --ddl [TABLE].", err=True)
         raise typer.Exit(code=1)
-    if not schema and query is None:
-        typer.echo("Error: Pass a SQL QUERY or --schema.", err=True)
-        raise typer.Exit(code=1)
-    if ddl and not schema:
-        typer.echo("Error: --ddl can only be used with --schema.", err=True)
-        raise typer.Exit(code=1)
-    if each and schema:
-        typer.echo("Error: --each cannot be combined with --schema.", err=True)
+    if each and inspect_schema:
+        typer.echo("Error: --each cannot be combined with --schema or --ddl.", err=True)
         raise typer.Exit(code=1)
 
     ctx = _get_context(cli_ctx)
     try:
-        if schema:
-            schema_result = run_schema(ctx=ctx, binary=binary, timeout_seconds=timeout)
+        if inspect_schema:
+            schema_result = run_schema(
+                ctx=ctx,
+                binary=binary,
+                table=query,
+                timeout_seconds=timeout,
+            )
             if json_output:
                 typer.echo(json.dumps(schema_result.to_dict(), indent=2))
                 return

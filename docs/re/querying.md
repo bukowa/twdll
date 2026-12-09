@@ -5,8 +5,10 @@ Read-only SQLite query playbook for Warscape Total War Knowledge Bases (`attila_
 ## 1. CLI Quick Reference
 
 ```bash
-# Compact schema summary (~2 KB; grouped by arch). Add --ddl for full CREATE TABLE/INDEX SQL.
+# Compact schema summary (~2 KB; grouped by arch), or inspect one table directly:
 .twdll/uv/venv/bin/twdll sql --schema
+.twdll/uv/venv/bin/twdll sql --schema dwarf_functions
+.twdll/uv/venv/bin/twdll sql --ddl pe_reloc_code_ptrs
 
 # Single binary (opened as 'main'; tables need no prefix):
 .twdll/uv/venv/bin/twdll sql -b attila_linux_64 "SELECT va(address), name FROM functions LIMIT 5"
@@ -37,6 +39,10 @@ Read-only SQLite query playbook for Warscape Total War Knowledge Bases (`attila_
 - **`xrefs.from_function_address` is pre-populated and indexed (`idx_xrefs_from_function`):** join `ON x.from_function_address = f.address` instead of slow `from_address BETWEEN address AND end_address` range joins. Note it is nullable for non-function/data xrefs.
 - **SQLite `LIKE` wildcards:** `_` matches any single character. For literal underscores, use `LIKE '%LUA\_%' ESCAPE '\'` or `instr(col, 'LUA_') > 0`.
 - **Nullable / filtered columns:** `pseudocode.c_code` is `NULL` unless `status = 'ok'`; filter `dwarf_functions.is_declaration = 0` for definitions and `symbols.is_primary = 1` to avoid duplicate aliases.
+- **Commonly confused column names (do not guess — or check `--schema <table>`):**
+  - `functions.byte_size` (not `size`), `xrefs.ref_type` (not `xref_type`), `pe_reloc_code_ptrs.slot_address` (not `address`).
+  - `dwarf_functions.qualified_name` / `linkage_name` (not `name`), `dwarf_types.kind` (not `tag`), `dwarf_inheritance.derived_type_id` + `base_type_id` (not `parent_type_id`).
+  - SQLite CLI dot-commands (`.schema`, `.tables`) are not SQL; use `--schema [TABLE]` or `--ddl [TABLE]`.
 
 ## 3. Verified SQL Recipes
 
@@ -64,12 +70,23 @@ LEFT JOIN pe_function_exits e ON e.function_address = f.address
 WHERE s.value LIKE '%scripting.lua%';
 ```
 
-### ELF64 DWARF struct/class layout (`dwarf_types` + `dwarf_members`)
+### ELF64 DWARF full class layout with inherited fields (`dwarf_inheritance` + `dwarf_members`)
 ```sql
-SELECT m.ordinal, va(m.byte_offset) AS off, m.byte_size, m.name, mt.qualified_name AS member_type
-FROM dwarf_types p
-JOIN dwarf_members m ON m.parent_type_id = p.type_id
-JOIN dwarf_types mt ON mt.type_id = m.member_type_id
-WHERE p.qualified_name = 'CA::String' AND p.is_declaration = 0
-ORDER BY m.ordinal;
+WITH RECURSIVE hierarchy(type_id, owner_name, base_offset, depth) AS (
+  SELECT type_id, qualified_name, 0, 0
+  FROM dwarf_types
+  WHERE qualified_name = 'UIDLL::UIComponent' AND is_declaration = 0
+  UNION ALL
+  SELECT i.base_type_id, bt.qualified_name, h.base_offset + i.byte_offset, h.depth + 1
+  FROM hierarchy h
+  JOIN dwarf_inheritance i ON i.derived_type_id = h.type_id
+  JOIN dwarf_types bt ON bt.type_id = i.base_type_id
+  WHERE h.depth < 8
+)
+SELECT va(h.base_offset + m.byte_offset) AS off, m.byte_size, h.owner_name, m.name,
+       mt.qualified_name AS member_type
+FROM hierarchy h
+JOIN dwarf_members m ON m.parent_type_id = h.type_id
+LEFT JOIN dwarf_types mt ON mt.type_id = m.member_type_id
+ORDER BY h.base_offset + m.byte_offset, m.ordinal;
 ```

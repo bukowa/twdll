@@ -365,16 +365,16 @@ def test_cli_sql_json_schema_and_error_contracts(
     runner = CliRunner()
     monkeypatch.chdir(sample_workspace.root)
 
-    # Mutual exclusivity checks.
+    # Mutual exclusivity / missing-arg checks.
     both = runner.invoke(app, ["sql", "SELECT 1", "--schema"])
     assert both.exit_code == 1
     assert both.stdout == ""
-    assert "not both" in both.stderr
+    assert "Invalid table name" in both.stderr
 
     neither = runner.invoke(app, ["sql"])
     assert neither.exit_code == 1
     assert neither.stdout == ""
-    assert "Pass a SQL QUERY or --schema" in neither.stderr
+    assert "Pass a SQL QUERY, --schema [TABLE], or --ddl [TABLE]" in neither.stderr
 
     # Valid --json query.
     ok_json = runner.invoke(
@@ -431,13 +431,35 @@ def test_cli_sql_json_schema_and_error_contracts(
     assert "CREATE TABLE dwarf_types" in schema_ddl.stdout
     assert "CREATE TABLE pe_imports" in schema_ddl.stdout
 
-    ddl_without_schema = runner.invoke(app, ["sql", "--ddl", "SELECT 1"])
-    assert ddl_without_schema.exit_code == 1
-    assert "--ddl can only be used with --schema" in ddl_without_schema.stderr
+    standalone_ddl = runner.invoke(app, ["sql", "--ddl", "pe_imports"])
+    assert standalone_ddl.exit_code == 0
+    assert "CREATE TABLE pe_imports" in standalone_ddl.stdout
+    assert "CREATE TABLE dwarf_types" not in standalone_ddl.stdout
+    assert "attila_windows_32" in standalone_ddl.stdout
+    assert "=== attila_linux_64" not in standalone_ddl.stdout
+
+    filtered_schema = runner.invoke(app, ["sql", "--schema", "dwarf_types"])
+    assert filtered_schema.exit_code == 0
+    assert "dwarf_types (" in filtered_schema.stdout
+    assert "functions (" not in filtered_schema.stdout
+    assert "=== attila_windows_32" not in filtered_schema.stdout
+
+    ddl_with_query = runner.invoke(app, ["sql", "--ddl", "SELECT 1"])
+    assert ddl_with_query.exit_code == 1
+    assert "Invalid table name" in ddl_with_query.stderr
+
+    missing_table_schema = runner.invoke(app, ["sql", "--schema", "no_such_tbl"])
+    assert missing_table_schema.exit_code == 1
+    assert "Table 'no_such_tbl' not found" in missing_table_schema.stderr
+    assert "Available tables:" in missing_table_schema.stderr
 
     each_with_schema = runner.invoke(app, ["sql", "--each", "--schema"])
     assert each_with_schema.exit_code == 1
-    assert "--each cannot be combined with --schema" in each_with_schema.stderr
+    assert "--each cannot be combined with --schema or --ddl" in each_with_schema.stderr
+
+    each_with_ddl = runner.invoke(app, ["sql", "--each", "--ddl"])
+    assert each_with_ddl.exit_code == 1
+    assert "--each cannot be combined with --schema or --ddl" in each_with_ddl.stderr
 
     schema_json = runner.invoke(app, ["sql", "-b", "attila_windows_32", "--schema", "--json"])
     assert schema_json.exit_code == 0
@@ -534,4 +556,51 @@ def test_each_mode_repeatable_binary_and_error_prefix(
     assert payload["rows"] == [
         ["attila_windows_32", "0x402000", "FUN_00402000"],
         ["attila_linux_64", "0x401000", "MESSAGE_REPORTER"],
+    ]
+
+
+def test_dot_commands_and_schema_error_hints(sample_workspace: WorkspaceContext) -> None:
+    with pytest.raises(SqlExecutionError, match=r"dot-commands.*--schema \[TABLE\]"):
+        run_sql(sample_workspace, ".schema functions", binary=BinaryName.ATTILA_LINUX_64)
+
+    with pytest.raises(SqlExecutionError, match=r"dot-commands.*--ddl \[TABLE\]"):
+        run_sql(sample_workspace, "  .tables", each=True)
+
+    # Column typo in single-DB query includes actual columns of referenced table.
+    with pytest.raises(SqlExecutionError) as col_err:
+        run_sql(
+            sample_workspace,
+            "SELECT name FROM dwarf_functions",
+            binary=BinaryName.ATTILA_LINUX_64,
+        )
+    assert "no such column: name" in str(col_err.value)
+    assert "Hint: dwarf_functions(" in str(col_err.value)
+    assert "qualified_name" in str(col_err.value)
+
+    # Table typo in single-DB query includes available tables.
+    with pytest.raises(SqlExecutionError) as tbl_err:
+        run_sql(
+            sample_workspace,
+            "SELECT * FROM dwarf_struct_members",
+            binary=BinaryName.ATTILA_LINUX_64,
+        )
+    assert "no such table: dwarf_struct_members" in str(tbl_err.value)
+    assert "Available tables:" in str(tbl_err.value)
+    assert "dwarf_members" in str(tbl_err.value)
+
+    # Unknown table in multi-DB query hints about attached schemas and -b / --each.
+    with pytest.raises(SqlExecutionError) as multi_err:
+        run_sql(sample_workspace, "SELECT * FROM nope_table")
+    assert "Attached schemas: attila_linux_64, attila_windows_32" in str(multi_err.value)
+    assert "--each" in str(multi_err.value)
+
+    # Filtered run_schema works via Python API as well.
+    filtered = run_schema(
+        sample_workspace,
+        binary=BinaryName.ATTILA_LINUX_64,
+        table="dwarf_functions",
+    )
+    assert len(filtered.databases) == 1
+    assert [obj.name for obj in filtered.databases[0].objects if obj.kind == "table"] == [
+        "dwarf_functions"
     ]

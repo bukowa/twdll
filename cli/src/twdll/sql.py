@@ -193,6 +193,7 @@ def run_schema(
     ctx: WorkspaceContext,
     *,
     binary: BinaryName | Sequence[BinaryName] | None = None,
+    table: str | None = None,
     timeout_seconds: float = 10.0,
 ) -> SqlSchemaResult:
     """Inspect tables and indexes across one, selected, or all completed extract DBs."""
@@ -209,6 +210,7 @@ def run_schema(
     return inspect_readonly_schema(
         attached,
         single_as_main=single_as_main,
+        table=table,
         timeout_seconds=timeout_seconds,
         skipped=skipped,
     )

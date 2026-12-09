@@ -35,7 +35,9 @@ _PROGRESS_HANDLER_STEPS: Final[int] = 10_000
 _BLOB_PREVIEW_BYTES: Final[int] = 64
 _GREP_MAX_CONTEXT: Final[int] = 20
 _GREP_MAX_LINES: Final[int] = 80
+_MAX_COLUMN_HINT_TABLES: Final[int] = 4
 _SAFE_ALIAS_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SQL_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 _ALLOWED_ACTIONS: Final[frozenset[int]] = frozenset(
     {
@@ -339,11 +341,82 @@ def _open_readonly_session(
         conn.close()
 
 
+def _list_schema_tables(
+    conn: sqlite3.Connection,
+    attachments: Sequence[SqlAttachedDb],
+    *,
+    single_as_main: bool,
+) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for item in attachments:
+        schema_name = "main" if single_as_main else item.alias
+        rows = conn.execute(
+            f'SELECT name FROM "{schema_name}".sqlite_master '
+            "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+            "ORDER BY name"
+        ).fetchall()
+        for (raw_name,) in rows:
+            found.append((schema_name, str(raw_name)))
+    return found
+
+
+def _build_schema_error_hint(
+    conn: sqlite3.Connection,
+    attachments: Sequence[SqlAttachedDb],
+    *,
+    single_as_main: bool,
+    query: str,
+    exc: sqlite3.Error,
+) -> str | None:
+    msg_lower = str(exc).lower()
+    if "no such table" not in msg_lower and "no such column" not in msg_lower:
+        return None
+    try:
+        schema_tables = _list_schema_tables(conn, attachments, single_as_main=single_as_main)
+        if not schema_tables:
+            return None
+
+        if "no such table" in msg_lower:
+            unique_tables = sorted({tbl for _, tbl in schema_tables})
+            if single_as_main:
+                return f"Available tables: {', '.join(unique_tables)}"
+            aliases = ", ".join(item.alias for item in attachments)
+            return (
+                f"Attached schemas: {aliases} (qualify tables as <binary>.<table> or pass "
+                f"-b <binary> / --each). Available tables: {', '.join(unique_tables)}"
+            )
+
+        query_idents = {tok.lower() for tok in _SQL_IDENT_RE.findall(query)}
+        seen_signatures: set[tuple[str, tuple[str, ...]]] = set()
+        hints: list[str] = []
+        for schema_name, table_name in schema_tables:
+            if table_name.lower() not in query_idents:
+                continue
+            quoted_name = table_name.replace('"', '""')
+            col_rows = conn.execute(
+                f'PRAGMA "{schema_name}".table_info("{quoted_name}")'
+            ).fetchall()
+            cols = tuple(str(row[1]) for row in col_rows)
+            sig = (table_name, cols)
+            if sig in seen_signatures:
+                continue
+            seen_signatures.add(sig)
+            hints.append(f"{table_name}({', '.join(cols)})")
+            if len(hints) >= _MAX_COLUMN_HINT_TABLES:
+                break
+        if hints:
+            return f"Hint: {'; '.join(hints)}"
+    except sqlite3.Error:
+        return None
+    return None
+
+
 def _translate_sqlite_error(
     exc: sqlite3.Error,
     *,
     state: _SessionState,
     timeout_seconds: float,
+    hint: str | None = None,
 ) -> QueryPermissionError | QueryTimeoutError | SqlExecutionError:
     if state.timed_out:
         return QueryTimeoutError(f"Query exceeded timeout of {timeout_seconds:g}s.")
@@ -354,6 +427,8 @@ def _translate_sqlite_error(
             f"Read-only database error ({exc}). "
             "Close any active writer and checkpoint the WAL or re-run 'twdll extract'."
         )
+    if hint:
+        return SqlExecutionError(f"SQL execution failed: {exc}\n{hint}")
     return SqlExecutionError(f"SQL execution failed: {exc}")
 
 
@@ -367,8 +442,14 @@ def execute_readonly_sql(
     skipped: Sequence[SqlSkippedDb] = (),
 ) -> SqlQueryResult:
     """Execute a single read-only SQL statement with authorizer, timeout, and row cap."""
-    if not query.strip():
+    stripped = query.strip()
+    if not stripped:
         raise ValueError("SQL query must not be empty.")
+    if stripped.startswith("."):
+        raise SqlExecutionError(
+            "SQLite CLI dot-commands (e.g. '.schema', '.tables') are not supported; "
+            "use 'twdll sql --schema [TABLE]' or '--ddl [TABLE]' instead."
+        )
     if limit < 1:
         raise ValueError("limit must be at least 1.")
 
@@ -385,10 +466,20 @@ def execute_readonly_sql(
             columns = tuple(str(col[0]) for col in cursor.description)
             raw_rows = cursor.fetchmany(limit + 1)
         except sqlite3.Error as exc:
+            hint: str | None = None
+            if not state.timed_out and state.denied is None:
+                hint = _build_schema_error_hint(
+                    conn,
+                    attachments,
+                    single_as_main=single_as_main,
+                    query=query,
+                    exc=exc,
+                )
             raise _translate_sqlite_error(
                 exc,
                 state=state,
                 timeout_seconds=timeout_seconds,
+                hint=hint,
             ) from exc
 
     truncated = len(raw_rows) > limit
@@ -410,11 +501,23 @@ def inspect_readonly_schema(
     attachments: Sequence[SqlAttachedDb],
     *,
     single_as_main: bool,
+    table: str | None = None,
     timeout_seconds: float = 10.0,
     skipped: Sequence[SqlSkippedDb] = (),
 ) -> SqlSchemaResult:
     """Read table and index DDL directly from `sqlite_master` across attached databases."""
+    table_filter: str | None = None
+    if table is not None:
+        cleaned_table = table.strip()
+        if not cleaned_table or not _SAFE_ALIAS_RE.match(cleaned_table):
+            raise ValueError(
+                f"Invalid table name {table!r}. Pass a single table name with "
+                "--schema/--ddl, not a SQL query."
+            )
+        table_filter = cleaned_table
+
     databases: list[SqlDatabaseSchema] = []
+    all_table_names: set[str] = set()
     with _open_readonly_session(
         attachments,
         single_as_main=single_as_main,
@@ -433,10 +536,18 @@ def inspect_readonly_schema(
                 objects: list[SqlSchemaObject] = []
                 for obj_type, raw_name, raw_tbl_name, sql in rows:
                     name = str(raw_name)
-                    quoted_name = name.replace('"', '""')
+                    tbl_name = str(raw_tbl_name) if raw_tbl_name is not None else None
                     kind: Literal["table", "index"] = (
                         "table" if str(obj_type) == "table" else "index"
                     )
+                    if kind == "table":
+                        all_table_names.add(name)
+                    if table_filter is not None:
+                        if kind == "table" and name != table_filter:
+                            continue
+                        if kind == "index" and tbl_name != table_filter:
+                            continue
+                    quoted_name = name.replace('"', '""')
                     if kind == "table":
                         col_rows = conn.execute(
                             f'PRAGMA "{schema_name}".table_info("{quoted_name}")'
@@ -452,10 +563,12 @@ def inspect_readonly_schema(
                             kind=kind,
                             name=name,
                             sql=str(sql).strip(),
-                            table_name=str(raw_tbl_name) if raw_tbl_name is not None else None,
+                            table_name=tbl_name,
                             columns=cols,
                         )
                     )
+                if table_filter is not None and not objects:
+                    continue
                 databases.append(
                     SqlDatabaseSchema(
                         alias=schema_name,
@@ -470,6 +583,12 @@ def inspect_readonly_schema(
                 state=state,
                 timeout_seconds=timeout_seconds,
             ) from exc
+
+    if table_filter is not None and not databases:
+        available = ", ".join(sorted(all_table_names))
+        raise SqlExecutionError(
+            f"Table '{table_filter}' not found in attached databases. Available tables: {available}"
+        )
 
     mode: Literal["single", "multi"] = "single" if single_as_main else "multi"
     return SqlSchemaResult(
