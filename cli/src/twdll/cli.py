@@ -43,7 +43,6 @@ from twdll.domain import (
     STEAM_CONSOLE_URL,
     AnalyzeStatus,
     ArtifactState,
-    BinaryArch,
     BinaryName,
     BinarySpec,
     BinaryStatus,
@@ -74,7 +73,7 @@ from twdll.init import (
     open_depot_console,
     status,
 )
-from twdll.sql import run_schema, run_sql
+from twdll.sql import SqlPreset, load_sql_presets, run_schema, run_sql, run_sql_preset
 
 _console = Console()
 
@@ -935,7 +934,7 @@ def _format_sql_cell(value: SqlScalar) -> str:
 
 def _render_sql_schema_text(result: SqlSchemaResult, *, ddl: bool = False) -> None:
     attached_summary = ", ".join(
-        f"{item.alias} ({item.binary.value}, {item.arch.value}, sha256={item.binary_sha256[:12]})"
+        f"{item.alias} ({item.binary.value}, sha256={item.binary_sha256[:12]})"
         for item in result.attached_binaries
     )
     typer.echo(f"Attached: {attached_summary}")
@@ -945,22 +944,21 @@ def _render_sql_schema_text(result: SqlSchemaResult, *, ddl: bool = False) -> No
         )
         typer.echo(f"Skipped: {skipped_summary}")
 
-    grouped: list[tuple[list[str], str, tuple[SqlSchemaObject, ...]]] = []
-    index_by_key: dict[tuple[str, tuple[SqlSchemaObject, ...]], int] = {}
+    grouped: list[tuple[list[str], tuple[SqlSchemaObject, ...]]] = []
+    index_by_key: dict[tuple[SqlSchemaObject, ...], int] = {}
     for db in result.databases:
         label = (
             f"{db.alias} ({db.binary.value})" if db.alias != db.binary.value else db.binary.value
         )
-        key = (db.arch.value, db.objects)
-        existing = index_by_key.get(key)
+        existing = index_by_key.get(db.objects)
         if existing is not None:
             grouped[existing][0].append(label)
         else:
-            index_by_key[key] = len(grouped)
-            grouped.append(([label], db.arch.value, db.objects))
+            index_by_key[db.objects] = len(grouped)
+            grouped.append(([label], db.objects))
 
-    for labels, arch_name, objects in grouped:
-        typer.echo(f"\n=== {', '.join(labels)} ({arch_name}) ===")
+    for labels, objects in grouped:
+        typer.echo(f"\n=== {', '.join(labels)} ===")
         if ddl:
             for obj in objects:
                 typer.echo(f"{obj.sql};")
@@ -974,6 +972,29 @@ def _render_sql_schema_text(result: SqlSchemaResult, *, ddl: bool = False) -> No
             for obj in indexes:
                 tbl = obj.table_name or "?"
                 typer.echo(f"    {obj.name}: {tbl}({', '.join(obj.columns)})")
+
+
+def _render_sql_presets_text(presets: Sequence[SqlPreset]) -> None:
+    if not presets:
+        typer.echo("No SQL presets found.")
+        return
+    for preset in presets:
+        param_sig = " ".join(
+            f"<{p.name}>" if p.required else f"[{p.name}={p.default}]" for p in preset.params
+        )
+        target_note = (
+            f"default: {', '.join(b.value for b in preset.binaries)}"
+            if preset.binaries
+            else (
+                f"requires: {', '.join(preset.required_tables)}"
+                if preset.required_tables
+                else "any binary"
+            )
+        )
+        header = f"@{preset.name} {param_sig}".strip()
+        typer.echo(f"{header}  ({target_note})")
+        typer.echo(f"  {preset.summary}")
+        typer.echo(f"  Example: ./twdll sql {preset.example}")
 
 
 def _estimate_table_width(result: SqlQueryResult) -> int:
@@ -1029,16 +1050,23 @@ def _render_sql_query_text(result: SqlQueryResult, *, limit: int, each: bool = F
 @app.command("sql")
 def sql_command(
     cli_ctx: typer.Context,
-    query: Annotated[
-        str | None,
+    args: Annotated[
+        list[str] | None,
         typer.Argument(
-            metavar="QUERY_OR_TABLE",
+            metavar="QUERY_OR_PRESET [ARGS...]",
             help=(
-                "Single read-only SQL query, or an optional TABLE name when used with "
-                "--schema or --ddl."
+                "Read-only SQL query, '@<preset> [ARGS...]' drop-in preset invocation, "
+                "or an optional TABLE name when used with --schema or --ddl."
             ),
         ),
     ] = None,
+    presets: Annotated[
+        bool,
+        typer.Option(
+            "--presets",
+            help="List all drop-in '@<preset>' SQL queries from cli/src/twdll/queries/.",
+        ),
+    ] = False,
     schema: Annotated[
         bool,
         typer.Option(
@@ -1070,16 +1098,6 @@ def sql_command(
             ),
         ),
     ] = None,
-    arch: Annotated[
-        BinaryArch | None,
-        typer.Option(
-            "--arch",
-            help=(
-                "Filter target databases by architecture ('pe32' or 'elf64'). "
-                "Cannot be combined with -b/--binary."
-            ),
-        ),
-    ] = None,
     each: Annotated[
         bool,
         typer.Option(
@@ -1103,36 +1121,65 @@ def sql_command(
         typer.Option("--json", help="Emit machine-readable JSON output."),
     ] = False,
 ) -> None:
-    """Run a read-only SQL query or inspect schemas across `.twdll/extract/*.sqlite`.
+    """Run a read-only SQL query, `@<preset>`, or inspect schemas across `.twdll/extract/*.sqlite`.
 
-    Without `-b/--binary`, all completed databases (or those matching `--arch`) are
-    attached by binary name (qualify tables as `<binary>.<table>`, e.g.
-    `attila_linux_64.functions`; use `--each` to run one single-DB query across
-    multiple binaries).
+    Without `-b/--binary`, all completed databases are attached by binary name
+    (qualify tables as `<binary>.<table>`, e.g. `attila_linux_64.functions`; use
+    `--each` to run one single-DB query across multiple binaries).
+    Pass `@<preset> [ARGS...]` to run a parameterized preset from `cli/src/twdll/queries/`
+    (list them with `--presets`).
     Read-only SQL functions: `va(int)` (lowercase `0x...` hex),
     `pe_ret_kind(pop_bytes, ret_zero, ret_imm16)` (PE32 machine RET stack cleanup),
     `slice_lines(text, start, end)` (1-based inclusive), and
     `grep_lines(text, needle[, context])` (case-insensitive context grep).
     """
+    raw_args = list(args or ())
     inspect_schema = schema or ddl
-    if not inspect_schema and query is None:
-        typer.echo("Error: Pass a SQL QUERY, --schema [TABLE], or --ddl [TABLE].", err=True)
+
+    if presets:
+        if inspect_schema or raw_args or each:
+            typer.echo(
+                "Error: --presets cannot be combined with QUERY, --schema, --ddl, or --each.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        try:
+            loaded = load_sql_presets()
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        if json_output:
+            typer.echo(json.dumps([p.to_dict() for p in loaded], indent=2))
+            return
+        _render_sql_presets_text(loaded)
+        return
+
+    if not inspect_schema and not raw_args:
+        typer.echo(
+            "Error: Pass a SQL QUERY, '@<preset> [ARGS...]', --presets, "
+            "--schema [TABLE], or --ddl [TABLE].",
+            err=True,
+        )
         raise typer.Exit(code=1)
     if each and inspect_schema:
         typer.echo("Error: --each cannot be combined with --schema or --ddl.", err=True)
         raise typer.Exit(code=1)
-    if binary and arch is not None:
-        typer.echo("Error: --arch cannot be combined with -b/--binary.", err=True)
-        raise typer.Exit(code=1)
 
     ctx = _get_context(cli_ctx)
+    effective_each = each
     try:
         if inspect_schema:
+            if len(raw_args) > 1:
+                typer.echo(
+                    "Error: Pass at most one TABLE name with --schema or --ddl.",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            table_filter = raw_args[0] if raw_args else None
             schema_result = run_schema(
                 ctx=ctx,
                 binary=binary,
-                arch=arch,
-                table=query,
+                table=table_filter,
                 timeout_seconds=timeout,
             )
             if json_output:
@@ -1141,16 +1188,34 @@ def sql_command(
             _render_sql_schema_text(schema_result, ddl=ddl)
             return
 
-        assert query is not None
-        query_result = run_sql(
-            ctx=ctx,
-            query=query,
-            binary=binary,
-            arch=arch,
-            each=each,
-            limit=limit,
-            timeout_seconds=timeout,
-        )
+        first = raw_args[0]
+        if first.startswith("@"):
+            query_result = run_sql_preset(
+                ctx=ctx,
+                preset_name=first,
+                raw_args=raw_args[1:],
+                binary=binary,
+                each=each,
+                limit=limit,
+                timeout_seconds=timeout,
+            )
+            effective_each = each or len(query_result.attached_binaries) > 1
+        else:
+            if len(raw_args) > 1:
+                typer.echo(
+                    "Error: Unexpected extra arguments after SQL query. "
+                    "Quote your SQL query or prefix a preset name with '@'.",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            query_result = run_sql(
+                ctx=ctx,
+                query=first,
+                binary=binary,
+                each=each,
+                limit=limit,
+                timeout_seconds=timeout,
+            )
     except (FileNotFoundError, ValueError, QueryError) as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -1158,7 +1223,7 @@ def sql_command(
     if json_output:
         typer.echo(json.dumps(query_result.to_dict(), indent=2))
         return
-    _render_sql_query_text(query_result, limit=limit, each=each)
+    _render_sql_query_text(query_result, limit=limit, each=effective_each)
 
 
 @app.command("clean")

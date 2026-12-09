@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -525,6 +525,7 @@ def execute_readonly_sql(
     query: str,
     *,
     single_as_main: bool,
+    params: Mapping[str, SqlScalar] | None = None,
     limit: int = 100,
     timeout_seconds: float = 10.0,
     skipped: Sequence[SqlSkippedDb] = (),
@@ -549,7 +550,7 @@ def execute_readonly_sql(
         guard_unqualified=True,
     ) as (conn, state):
         try:
-            cursor = conn.execute(query)
+            cursor = conn.execute(query, params) if params is not None else conn.execute(query)
             if cursor.description is None:
                 raise SqlExecutionError("Query produced no result set (empty or comment-only SQL).")
             columns = tuple(str(col[0]) for col in cursor.description)

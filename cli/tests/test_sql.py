@@ -36,7 +36,13 @@ from twdll.domain import (
     StringRow,
     WorkspaceContext,
 )
-from twdll.sql import run_schema, run_sql
+from twdll.sql import (
+    load_sql_presets,
+    parse_sql_preset_file,
+    run_schema,
+    run_sql,
+    run_sql_preset,
+)
 
 
 def _build_extract_db(
@@ -375,7 +381,10 @@ def test_cli_sql_json_schema_and_error_contracts(
     neither = runner.invoke(app, ["sql"])
     assert neither.exit_code == 1
     assert neither.stdout == ""
-    assert "Pass a SQL QUERY, --schema [TABLE], or --ddl [TABLE]" in neither.stderr
+    assert (
+        "Pass a SQL QUERY, '@<preset> [ARGS...]', --presets, --schema [TABLE], or --ddl [TABLE]"
+        in neither.stderr
+    )
 
     # Valid --json query.
     ok_json = runner.invoke(
@@ -588,45 +597,33 @@ def test_each_mode_repeatable_binary_and_error_prefix(
         ["attila_linux_64", "0x401000", "MESSAGE_REPORTER"],
     ]
 
-    # --arch filters --each and --schema cleanly to matching architecture.
-    pe32_each = run_sql(
+    # Explicit -b selection scopes --each and --schema cleanly without arch flags.
+    win_each = run_sql(
         sample_workspace,
         "SELECT count(*) FROM pe_imports",
-        arch=BinaryArch.PE32,
+        binary=BinaryName.ATTILA_WINDOWS_32,
         each=True,
     )
-    assert pe32_each.rows == (("attila_windows_32", 0),)
-    assert [db.binary for db in pe32_each.attached_binaries] == [BinaryName.ATTILA_WINDOWS_32]
-    assert {db.binary for db in pe32_each.skipped_binaries} == {
-        BinaryName.ROME2_WINDOWS_32,
-        BinaryName.TOB_WINDOWS_32,
-    }
+    assert win_each.rows == (("attila_windows_32", 0),)
+    assert [db.binary for db in win_each.attached_binaries] == [BinaryName.ATTILA_WINDOWS_32]
 
-    elf64_schema = run_schema(sample_workspace, arch=BinaryArch.ELF64)
-    assert [db.binary for db in elf64_schema.databases] == [BinaryName.ATTILA_LINUX_64]
+    linux_schema = run_schema(sample_workspace, binary=BinaryName.ATTILA_LINUX_64)
+    assert [db.binary for db in linux_schema.databases] == [BinaryName.ATTILA_LINUX_64]
 
-    with pytest.raises(ValueError, match=r"--arch cannot be combined with -b/--binary"):
-        run_sql(
-            sample_workspace,
-            "SELECT 1",
-            binary=BinaryName.ATTILA_WINDOWS_32,
-            arch=BinaryArch.PE32,
-        )
-
-    cli_arch_each = runner.invoke(
+    cli_win_each = runner.invoke(
         app,
-        ["sql", "--each", "--arch", "pe32", "SELECT count(*) AS n FROM pe_imports", "--json"],
+        [
+            "sql",
+            "--each",
+            "-b",
+            "attila_windows_32",
+            "SELECT count(*) AS n FROM pe_imports",
+            "--json",
+        ],
     )
-    assert cli_arch_each.exit_code == 0
-    arch_payload = json.loads(cli_arch_each.stdout)
-    assert arch_payload["rows"] == [["attila_windows_32", 0]]
-
-    cli_arch_conflict = runner.invoke(
-        app,
-        ["sql", "--arch", "pe32", "-b", "attila_windows_32", "SELECT 1"],
-    )
-    assert cli_arch_conflict.exit_code == 1
-    assert "--arch cannot be combined with -b/--binary" in cli_arch_conflict.stderr
+    assert cli_win_each.exit_code == 0
+    win_payload = json.loads(cli_win_each.stdout)
+    assert win_payload["rows"] == [["attila_windows_32", 0]]
 
 
 def test_dot_commands_and_schema_error_hints(sample_workspace: WorkspaceContext) -> None:
@@ -717,10 +714,99 @@ def test_multi_db_rejects_unqualified_tables_and_preserves_qualified_and_cte(
     )
     assert cte.rows == ((1, 42),)
 
-    # Single-DB attachment (via --arch matching one DB) allows unqualified tables.
-    single_arch = run_sql(
+    # Single-DB explicit attachment allows unqualified tables.
+    single_bin = run_sql(
         sample_workspace,
         "SELECT name FROM functions",
-        arch=BinaryArch.ELF64,
+        binary=BinaryName.ATTILA_LINUX_64,
     )
-    assert single_arch.rows == (("MESSAGE_REPORTER",),)
+    assert single_bin.rows == (("MESSAGE_REPORTER",),)
+
+
+def test_sql_presets_discovery_binding_and_cli(
+    sample_workspace: WorkspaceContext,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    presets = load_sql_presets()
+    preset_names = {p.name for p in presets}
+    assert {"layout", "members", "vtable", "refs", "str_refs", "code", "code_grep", "sym"} <= (
+        preset_names
+    )
+
+    # Positional hex int + default bounds on @code.
+    code_res = run_sql_preset(
+        sample_workspace,
+        "@code",
+        ("0x401000",),
+        binary=BinaryName.ATTILA_LINUX_64,
+    )
+    assert code_res.columns == ("va", "name", "status", "line_count", "code")
+    assert len(code_res.rows) == 1
+    assert code_res.rows[0][0] == "0x401000"
+    assert code_res.rows[0][1] == "MESSAGE_REPORTER"
+
+    # Keyword name=value binding + explicit bounds.
+    code_kw = run_sql_preset(
+        sample_workspace,
+        "code",
+        ("va=0x401000", "start=2", "end=2"),
+        binary=BinaryName.ATTILA_LINUX_64,
+    )
+    assert code_kw.rows[0][4] == "2: line_2();\n[lines 2..2 of 10]"
+
+    # @sym across all completed DBs automatically runs in --each mode when 2+ DBs match.
+    sym_all = run_sql_preset(sample_workspace, "@sym", ("FUN_",))
+    assert sym_all.columns[0] == "binary"
+    assert sym_all.rows[0][0] == "attila_windows_32"
+    assert sym_all.rows[0][1] == "0x402000"
+
+    # @str_refs requires pe_function_exits -> skips attila_linux_64 automatically when -b omitted.
+    str_res = run_sql_preset(sample_workspace, "@str_refs", ("lua",))
+    assert [db.binary for db in str_res.attached_binaries] == [BinaryName.ATTILA_WINDOWS_32]
+    assert any(
+        sk.binary == BinaryName.ATTILA_LINUX_64 and sk.reason == "missing required tables"
+        for sk in str_res.skipped_binaries
+    )
+
+    # Explicitly targeting a binary lacking a required table raises a clear error.
+    with pytest.raises(SqlExecutionError, match=r"pe_function_exits"):
+        run_sql_preset(
+            sample_workspace,
+            "@str_refs",
+            ("lua",),
+            binary=BinaryName.ATTILA_LINUX_64,
+        )
+
+    # Missing required param or unknown preset raises ValueError.
+    with pytest.raises(ValueError, match=r"missing required parameter"):
+        run_sql_preset(sample_workspace, "@refs", (), binary=BinaryName.ATTILA_LINUX_64)
+    with pytest.raises(ValueError, match=r"Unknown SQL preset"):
+        run_sql_preset(sample_workspace, "@does_not_exist", ())
+
+    # '-- arch:' header is explicitly forbidden in drop-in presets.
+    bad_arch_preset = tmp_path / "bad_arch.sql"
+    bad_arch_preset.write_text(
+        "-- summary: Forbidden\n-- arch: elf64\n-- example: @bad_arch\nSELECT 1;\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"'-- arch' is forbidden"):
+        parse_sql_preset_file(bad_arch_preset)
+
+    # CLI integration: --presets and @<preset> invocation.
+    monkeypatch.chdir(sample_workspace.paths.root)
+    runner = CliRunner()
+
+    list_res = runner.invoke(app, ["sql", "--presets", "--json"])
+    assert list_res.exit_code == 0
+    listed = json.loads(list_res.stdout)
+    assert any(item["name"] == "layout" for item in listed)
+
+    cli_preset = runner.invoke(
+        app,
+        ["sql", "-b", "attila_linux_64", "@sym", "message", "--json"],
+    )
+    assert cli_preset.exit_code == 0
+    payload = json.loads(cli_preset.stdout)
+    assert payload["rows"][0][0] == "0x401000"
+    assert payload["rows"][0][2] == "MESSAGE_REPORTER"

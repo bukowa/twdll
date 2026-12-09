@@ -1074,7 +1074,7 @@ class SqlAttachedDb:
 class SqlSkippedDb:
     binary: BinaryName
     path: Path
-    reason: Literal["missing", "incomplete"]
+    reason: Literal["missing", "incomplete", "missing required tables"]
 
 
 @dataclass(frozen=True)
