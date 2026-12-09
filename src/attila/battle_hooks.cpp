@@ -583,8 +583,8 @@ collision, the camera's collision and units' paths follow the scaled shape. Buil
 are unchanged. Keep every axis positive: a negative scale mirrors the building, and the game
 draws a mirrored model inside out.
 
-Not covered yet: lite buildings and the far buildings outside the playable area keep their model's
-size.
+Lite buildings (the simpler ones the game makes outside the playable area) are scaled too. Far
+buildings, from the tile's outfield list, have no scale and keep their model's size.
 
 Changes the battle simulation (collision and paths): in multiplayer every player must use the same
 setting. Must be enabled before the battle loads (battle_scripted.lua load time).

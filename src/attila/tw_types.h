@@ -629,6 +629,13 @@ struct TW_BattleBuilding {
     float                             m_world_matrix[16];           // 0x74  MATRIX_44, row-major, translation in column 3
 };
 
+// EMPIREBATTLE::BUILDING_LITE: the simple building the game makes for a map building outside the
+// playable area (or marked lite).
+struct TW_BattleBuildingLite {
+    char  pad_00[0x2C];
+    float m_world_matrix[16];  // 0x2C  MATRIX_44, row-major, translation in column 3
+};
+
 struct TW_ReinforcementsManager {
     void*         m_battle_env;                    // 0x0
     bool          m_debug_draw;                    // 0x4
@@ -925,6 +932,7 @@ TW_ASSERT_OFFSET(TW_BattlefieldBuilding,    m_scale,                     0x40);
 TW_ASSERT_OFFSET(TW_BattlefieldBuilding,    m_battlefield_building_info, 0x7C);
 TW_ASSERT_OFFSET(TW_BattleBuilding,         m_battlefield_building_info, 0x38);
 TW_ASSERT_OFFSET(TW_BattleBuilding,         m_world_matrix,              0x74);
+TW_ASSERT_OFFSET(TW_BattleBuildingLite,     m_world_matrix,              0x2C);
 TW_ASSERT_OFFSET(TW_FamilyMember,    mother,                  0x18);
 TW_ASSERT_OFFSET(TW_FamilyMember,    father,                  0x1C);
 TW_ASSERT_OFFSET(TW_OneToOneLink<TW_Character>, m_link_node,  0x04);

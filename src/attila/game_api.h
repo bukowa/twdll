@@ -152,6 +152,7 @@ extern uintptr_t g_killzone_outline_index_addr;
 extern uintptr_t g_killzone_wall_radius_addr;
 // EMPIREBATTLE::BUILDING setup, after the world matrix is set (building_scale.cpp)
 extern uintptr_t g_building_world_matrix_set_addr;
+extern uintptr_t g_building_lite_world_matrix_set_addr;
 extern uintptr_t g_campaign_key_content_tail_addr;
 extern uintptr_t g_gift_region_availability_addr;
 extern uintptr_t g_gift_region_list_filter_addr;
