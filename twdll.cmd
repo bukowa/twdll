@@ -12,12 +12,18 @@ if not exist "%UV_BIN%" (
     if not exist "%UV_BIN_DIR%" mkdir "%UV_BIN_DIR%"
     set "UV_URL=https://github.com/astral-sh/uv/releases/download/%UV_VERSION%/uv-x86_64-pc-windows-msvc.zip"
     set "TMP_ZIP=%UV_ROOT%\uv.zip"
-    powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-        "$ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -Uri '!UV_URL!' -OutFile '!TMP_ZIP!'; Expand-Archive -Path '!TMP_ZIP!' -DestinationPath '!UV_BIN_DIR!' -Force; Remove-Item '!TMP_ZIP!' -Force"
+    echo Bootstrapping portable uv %UV_VERSION%...
+    curl.exe -fL --progress-bar -o "!TMP_ZIP!" "!UV_URL!"
     if errorlevel 1 (
-        echo Failed to bootstrap portable uv. >&2
+        echo Failed to download portable uv. >&2
         exit /b 1
     )
+    tar -xf "!TMP_ZIP!" -C "%UV_BIN_DIR%"
+    if errorlevel 1 (
+        echo Failed to extract portable uv. >&2
+        exit /b 1
+    )
+    del /q "!TMP_ZIP!" >nul 2>&1
 )
 
 set "UV_CACHE_DIR=%UV_ROOT%\cache"
