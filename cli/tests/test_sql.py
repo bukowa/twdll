@@ -810,3 +810,59 @@ def test_sql_presets_discovery_binding_and_cli(
     payload = json.loads(cli_preset.stdout)
     assert payload["rows"][0][0] == "0x401000"
     assert payload["rows"][0][2] == "MESSAGE_REPORTER"
+
+
+def test_sql_history_logging_raw_preset_schema_and_unwritable(
+    sample_workspace: WorkspaceContext,
+) -> None:
+    history_path = sample_workspace.paths.data_dir / "sql_history.jsonl"
+    history_path.unlink(missing_ok=True)
+    assert not history_path.exists()
+
+    # Schema inspection does not write query history.
+    run_schema(sample_workspace, binary=BinaryName.ATTILA_LINUX_64)
+    assert not history_path.exists()
+
+    # Raw query and preset execution append structured JSONL entries.
+    run_sql(
+        sample_workspace,
+        "SELECT name FROM functions LIMIT 1",
+        binary=BinaryName.ATTILA_LINUX_64,
+    )
+    run_sql_preset(
+        sample_workspace,
+        "@sym",
+        ("message",),
+        binary=BinaryName.ATTILA_LINUX_64,
+    )
+
+    lines = [
+        json.loads(line)
+        for line in history_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(lines) == 2
+    assert lines[0]["kind"] == "raw"
+    assert lines[0]["preset"] is None
+    assert lines[0]["binaries"] == ["attila_linux_64"]
+    assert lines[0]["sql"] == "SELECT name FROM functions LIMIT 1"
+    assert lines[0]["rows"] == 1
+
+    assert lines[1]["kind"] == "preset"
+    assert lines[1]["preset"] == "sym"
+    assert lines[1]["sql"] is None
+    assert lines[1]["binaries"] == ["attila_linux_64"]
+    assert lines[1]["rows"] == 1
+
+    # Unwritable history path (directory colliding with file name) never fails queries.
+    history_path.unlink()
+    history_path.mkdir()
+    try:
+        res = run_sql(
+            sample_workspace,
+            "SELECT 1",
+            binary=BinaryName.ATTILA_LINUX_64,
+        )
+        assert res.rows == ((1,),)
+    finally:
+        history_path.rmdir()

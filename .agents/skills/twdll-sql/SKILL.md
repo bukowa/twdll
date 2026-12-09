@@ -28,8 +28,6 @@ Prefer `@<preset>` over writing raw SQL whenever a preset fits. Parameters accep
 | `@vtable` | `<class>` | `attila_linux_64` | DWARF virtual methods and vtable slot layout | `./twdll sql @vtable EMPIREUTILITY::EVENT` |
 <!-- END:twdll-sql-presets -->
 
-**Proposing new presets:** If you repeat a non-trivial SQL query pattern 2+ times during RE work, propose adding a single drop-in file `cli/src/twdll/queries/<name>.sql` with `-- summary:`, optional `-- binary:` / `-- requires:`, `-- param ...`, and `-- example:` headers (never `-- arch:`), then run `./tools/check agents --sync` to validate it against live DDL and regenerate this table.
-
 ## 2. CLI Syntax & Options (Ad-Hoc SQL Escape Hatch)
 
 ```bash

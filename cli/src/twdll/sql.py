@@ -10,10 +10,12 @@ Always target explicit binaries (`-b/--binary`) or actual database tables.
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal
 
@@ -37,6 +39,7 @@ from twdll.domain import (
 )
 
 QUERIES_DIR: Final[Path] = Path(__file__).resolve().parent / "queries"
+SQL_HISTORY_FILENAME: Final[str] = "sql_history.jsonl"
 
 _HEADER_RE = re.compile(r"^--\s*([a-z]+)(?=\s|:)(.*)$")
 _PARAM_SPEC_RE = re.compile(
@@ -435,6 +438,35 @@ def _run_sql_each(
     )
 
 
+def _record_sql_history(
+    ctx: WorkspaceContext,
+    result: SqlQueryResult,
+    *,
+    kind: Literal["raw", "preset"],
+    sql: str | None = None,
+    preset: str | None = None,
+    each: bool = False,
+) -> None:
+    """Best-effort local JSONL query log for preset discovery (never fails queries)."""
+    entry = {
+        "ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "kind": kind,
+        "preset": preset,
+        "binaries": [db.binary.value for db in result.attached_binaries],
+        "each": each,
+        "rows": len(result.rows),
+        "ms": result.elapsed_ms,
+        "sql": sql,
+    }
+    try:
+        history_path = ctx.paths.data_dir / SQL_HISTORY_FILENAME
+        history_path.parent.mkdir(parents=True, exist_ok=True)
+        with history_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def run_sql(
     ctx: WorkspaceContext,
     query: str,
@@ -461,7 +493,7 @@ def run_sql(
         alias_as_main=each or single_as_main,
     )
     if each:
-        return _run_sql_each(
+        result = _run_sql_each(
             attached,
             skipped,
             query,
@@ -469,15 +501,18 @@ def run_sql(
             limit=limit,
             timeout_seconds=timeout_seconds,
         )
-    return execute_readonly_sql(
-        attached,
-        query,
-        single_as_main=single_as_main,
-        params=params,
-        limit=limit,
-        timeout_seconds=timeout_seconds,
-        skipped=skipped,
-    )
+    else:
+        result = execute_readonly_sql(
+            attached,
+            query,
+            single_as_main=single_as_main,
+            params=params,
+            limit=limit,
+            timeout_seconds=timeout_seconds,
+            skipped=skipped,
+        )
+    _record_sql_history(ctx, result, kind="raw", sql=query, each=each)
+    return result
 
 
 def run_sql_preset(
@@ -542,8 +577,9 @@ def run_sql_preset(
             attached = tuple(matching)
             skipped = tuple(extra_skipped)
 
-    if each or len(attached) > 1:
-        return _run_sql_each(
+    effective_each = each or len(attached) > 1
+    if effective_each:
+        result = _run_sql_each(
             attached,
             skipped,
             preset.sql,
@@ -551,15 +587,18 @@ def run_sql_preset(
             limit=limit,
             timeout_seconds=timeout_seconds,
         )
-    return execute_readonly_sql(
-        attached,
-        preset.sql,
-        single_as_main=True,
-        params=bound_params,
-        limit=limit,
-        timeout_seconds=timeout_seconds,
-        skipped=skipped,
-    )
+    else:
+        result = execute_readonly_sql(
+            attached,
+            preset.sql,
+            single_as_main=True,
+            params=bound_params,
+            limit=limit,
+            timeout_seconds=timeout_seconds,
+            skipped=skipped,
+        )
+    _record_sql_history(ctx, result, kind="preset", preset=preset.name, each=effective_each)
+    return result
 
 
 def run_schema(
