@@ -545,6 +545,14 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 10b: twdll.battle EnableBuildingScale (inert outside a battle)
+        -- ======================================================
+        test("Test 10b: EnableBuildingScale", function(t)
+            t:assert_eq(twdll.battle.EnableBuildingScale(true), true, "EnableBuildingScale(true) patched")
+            t:assert_eq(twdll.battle.EnableBuildingScale(false), true, "EnableBuildingScale(false) restored")
+        end)
+
+        -- ======================================================
         -- TEST 11: REGION_SCRIPT_INTERFACE methods
         -- ======================================================
         test("Test 11: REGION_SCRIPT_INTERFACE methods", function(t)

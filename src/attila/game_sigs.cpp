@@ -75,6 +75,10 @@
 // Same function: the man-on-a-fort-wall test "distance > 10 m -> stumble, else 90 % death".
 // comiss xmm0, [10.0f] at +0x12; its m32 address at +0x15. ToB compares with 7.0.
 #define KILLZONE_WALL_RADIUS_SIG "83 7F 18 00 0F 85 ? ? ? ? 84 DB 0F 84 ? ? ? ? 0F 2F 05 ? ? ? ? 0F 86 ? ? ? ? 8B 44 24 18 85 C0 75"
+// EMPIREBATTLE::BUILDING setup: the last store of the world matrix (movups [ebx+0xa4], xmm0),
+// then the piece loop's "cmp [eax+0x80], esi" (piece count of the building description) at +0x7.
+// EBX = the BUILDING. The matrix is complete here and no piece has been made from it yet.
+#define BUILDING_WORLD_MATRIX_SET_SIG "0F 11 83 A4 00 00 00 39 B0 80 00 00 00 76 ? 0F 1F 40 00 8B 43 34 8B CB 6A 00 8B 80 84 00 00 00 FF 34 B0 E8 ? ? ? ? 8B 43 34 46 3B B0 80 00 00 00 72"
 // CAI recruitment location search: turns the chosen province into the region the army must
 // stand in (push [esp+0x44] / push [esi] / call first-owned-region / add esp,8 / mov ecx,eax /
 // call region-of / ...). The army is at [esp+0x88] in this frame (read again at +0x2A).
@@ -107,6 +111,7 @@ uintptr_t          g_battle_health_bar_on_update_pulse_addr = 0;
 uintptr_t          g_unit_calc_engine_hit_points_addr = 0;
 uintptr_t          g_killzone_outline_index_addr = 0;
 uintptr_t          g_killzone_wall_radius_addr = 0;
+uintptr_t          g_building_world_matrix_set_addr = 0;
 uintptr_t          g_campaign_key_content_tail_addr = 0;
 uintptr_t          g_gift_region_availability_addr = 0;
 uintptr_t          g_gift_region_list_filter_addr = 0;
@@ -230,5 +235,6 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"SETTLEMENT::handle_garrison_army_and_navy_pre_change_hands", (void**)&g_settlement_pre_change_hands_addr, SETTLEMENT_PRE_CHANGE_HANDS_SIG},
     {"CHARACTER::kill_instant",                            (void**)&g_character_kill_instant_addr, CHARACTER_KILL_INSTANT_SIG},
     {"CAI recruitment location: province to region",      (void**)&g_ai_recruit_region_pick_addr, AI_RECRUIT_REGION_PICK_SIG},
+    {"EMPIREBATTLE::BUILDING setup (world matrix set)",    (void**)&g_building_world_matrix_set_addr, BUILDING_WORLD_MATRIX_SET_SIG},
     {nullptr, nullptr, nullptr}
 };
