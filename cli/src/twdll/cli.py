@@ -41,6 +41,7 @@ from twdll.domain import (
     REFERENCE_BINARIES,
     SELECTABLE_TARGETS,
     STEAM_CONSOLE_URL,
+    BinaryArch,
     BinaryName,
     BinarySpec,
     BinaryStatus,
@@ -983,6 +984,16 @@ def sql_command(
             ),
         ),
     ] = None,
+    arch: Annotated[
+        BinaryArch | None,
+        typer.Option(
+            "--arch",
+            help=(
+                "Filter target databases by architecture ('pe32' or 'elf64'). "
+                "Cannot be combined with -b/--binary."
+            ),
+        ),
+    ] = None,
     each: Annotated[
         bool,
         typer.Option(
@@ -1008,11 +1019,12 @@ def sql_command(
 ) -> None:
     """Run a read-only SQL query or inspect schemas across `.twdll/extract/*.sqlite`.
 
-    Without `-b/--binary`, all completed databases are attached by binary name
-    (qualify tables as `<binary>.<table>`, e.g. `attila_linux_64.functions`;
-    use `--each` to run one single-DB query across multiple binaries).
+    Without `-b/--binary`, all completed databases (or those matching `--arch`) are
+    attached by binary name (qualify tables as `<binary>.<table>`, e.g.
+    `attila_linux_64.functions`; use `--each` to run one single-DB query across
+    multiple binaries).
     Read-only SQL functions: `va(int)` (lowercase `0x...` hex),
-    `pe_cc(pop_bytes, ret_zero, ret_imm16[, fallback])` (PE32 calling convention),
+    `pe_ret_kind(pop_bytes, ret_zero, ret_imm16)` (PE32 machine RET stack cleanup),
     `slice_lines(text, start, end)` (1-based inclusive), and
     `grep_lines(text, needle[, context])` (case-insensitive context grep).
     """
@@ -1023,6 +1035,9 @@ def sql_command(
     if each and inspect_schema:
         typer.echo("Error: --each cannot be combined with --schema or --ddl.", err=True)
         raise typer.Exit(code=1)
+    if binary and arch is not None:
+        typer.echo("Error: --arch cannot be combined with -b/--binary.", err=True)
+        raise typer.Exit(code=1)
 
     ctx = _get_context(cli_ctx)
     try:
@@ -1030,6 +1045,7 @@ def sql_command(
             schema_result = run_schema(
                 ctx=ctx,
                 binary=binary,
+                arch=arch,
                 table=query,
                 timeout_seconds=timeout,
             )
@@ -1044,6 +1060,7 @@ def sql_command(
             ctx=ctx,
             query=query,
             binary=binary,
+            arch=arch,
             each=each,
             limit=limit,
             timeout_seconds=timeout,

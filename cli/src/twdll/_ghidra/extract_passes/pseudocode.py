@@ -392,15 +392,7 @@ def run_pseudocode(
 ) -> PassStats:
     """Extract decompiled pseudocode for all staged `functions` rows into `writer`."""
     stats = runtime.StatsCollector(ExtractPassName.PSEUDOCODE)
-    env_limit = os.environ.get("TWDLL_DECOMPILE_LIMIT")
-    func_addrs = writer.load_function_addresses(order_by_size_desc=not env_limit)
-    if env_limit:
-        try:
-            lim = int(env_limit)
-            if lim > 0:
-                func_addrs = func_addrs[:lim]
-        except ValueError:
-            pass
+    func_addrs = writer.load_function_addresses(order_by_size_desc=True)
     workers = runtime.recommended_worker_count(
         ctx.host_os,
         os.cpu_count(),

@@ -13,9 +13,9 @@ Read-only SQLite query playbook for Warscape Total War Knowledge Bases (`attila_
 # Single binary (opened as 'main'; tables need no prefix):
 .twdll/uv/venv/bin/twdll sql -b attila_linux_64 "SELECT va(address), name FROM functions LIMIT 5"
 
-# Same single-DB query across all (or selected) binaries with prepended 'binary' column:
+# Same single-DB query across all (or arch-filtered / selected) binaries with prepended 'binary' column:
 .twdll/uv/venv/bin/twdll sql --each "SELECT count(*) AS funcs FROM functions"
-.twdll/uv/venv/bin/twdll sql --each -b attila_windows_32 -b rome2_windows_32 -b tob_windows_32 \
+.twdll/uv/venv/bin/twdll sql --each --arch pe32 \
   "SELECT dll_name, import_name, va(iat_slot_address) AS iat FROM pe_imports WHERE import_name = 'timeGetTime'"
 
 # Multi-DB join / UNION (tables qualified as <binary>.<table>):
@@ -27,7 +27,7 @@ Read-only SQLite query playbook for Warscape Total War Knowledge Bases (`attila_
 
 **Built-in read-only SQL functions:**
 - `va(int)` — formats an integer VA/offset as lowercase `0x...` (`NULL` -> `NULL`). Do not use SQLite's built-in `hex(int)` (it hex-encodes ASCII digits).
-- `pe_cc(callee_pop_bytes, has_ret_zero, has_ret_imm16[, fallback])` — infers PE32 calling convention (`__cdecl`, `__thiscall/__stdcall`, `ambiguous`, or `fallback`/`unknown`) from `pe_function_exits`.
+- `pe_ret_kind(callee_pop_bytes, has_ret_zero, has_ret_imm16)` — classifies PE32 machine return stack-cleanup mechanics from `pe_function_exits` (`ret_zero`, `callee_pop:<N>`, `no_ret`, `ambiguous`, or `unknown`). Never guesses calling convention names (`RET 0` covers both `__cdecl` and 0-stack-arg `__thiscall`/`__stdcall`/`__fastcall`).
 - `slice_lines(text, start_line, end_line)` — 1-based inclusive numbered line slice for bounded pseudocode reads.
 - `grep_lines(text, needle[, context])` — case-insensitive substring grep over `c_code` returning 1-based numbered lines with context (default `2`, capped at 80 output lines).
 
@@ -55,11 +55,11 @@ JOIN functions f ON f.address = p.function_address
 WHERE p.status = 'ok' AND p.c_code LIKE '%0x5010%' AND p.c_code LIKE '%custom_malloc%';
 ```
 
-### PE32 string -> xref -> enclosing caller + calling convention (`pe_cc`)
+### PE32 string -> xref -> enclosing caller + machine return stack cleanup (`pe_ret_kind`)
 ```sql
 SELECT va(s.address) AS str_va, va(f.address) AS caller_va, f.name, f.byte_size,
-       pe_cc(e.callee_pop_bytes, e.has_ret_zero, e.has_ret_imm16, f.calling_convention) AS cc,
-       e.callee_pop_bytes
+       pe_ret_kind(e.callee_pop_bytes, e.has_ret_zero, e.has_ret_imm16) AS ret_kind,
+       f.calling_convention AS ghidra_cc
 FROM strings s
 JOIN xrefs x ON x.to_address = s.address
 JOIN functions f ON f.address = x.from_function_address

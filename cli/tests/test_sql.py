@@ -16,7 +16,7 @@ from twdll.database import (
     finalize_extract_staging_db,
     grep_lines,
     init_extract_staging_db,
-    pe_cc,
+    pe_ret_kind,
     slice_lines,
     va,
 )
@@ -477,26 +477,34 @@ def test_va_and_grep_lines_python_and_sql_udfs(sample_workspace: WorkspaceContex
     assert va(0x10F4B140) == "0x10f4b140"
     assert va(-16) == "-0x10"
 
-    assert pe_cc(0, 1, 0) == "__cdecl"
-    assert pe_cc(8, 0, 1) == "__thiscall/__stdcall"
-    assert pe_cc(None, 1, 1) == "ambiguous"
-    assert pe_cc(None, 0, 0) == "unknown"
-    assert pe_cc(None, 0, 0, "__fastcall") == "__fastcall"
-    assert pe_cc(None, None, None, "__cdecl") == "__cdecl"
-    assert pe_cc(None, None, None, None) == "unknown"
+    assert pe_ret_kind(0, 1, 0) == "ret_zero"
+    assert pe_ret_kind(8, 0, 1) == "callee_pop:8"
+    assert pe_ret_kind(None, 0, 0) == "no_ret"
+    assert pe_ret_kind(None, 1, 1) == "ambiguous"
+    assert pe_ret_kind(4, 1, 1) == "ambiguous"
+    assert pe_ret_kind(None, 0, 1) == "ambiguous"
+    assert pe_ret_kind(0, 0, 1) == "ambiguous"
+    assert pe_ret_kind(4, 1, 0) == "ambiguous"
+    assert pe_ret_kind(4, 0, 0) == "ambiguous"
+    assert pe_ret_kind(None, None, None) == "unknown"
+    assert pe_ret_kind(0, 2, 0) == "unknown"
 
-    pe_cc_res = run_sql(
+    pe_ret_res = run_sql(
         sample_workspace,
         (
-            "SELECT pe_cc(0, 1, 0) AS cdecl_cc, "
-            "pe_cc(4, 0, 1) AS this_cc, "
-            "pe_cc(NULL, 0, 0, f.calling_convention) AS fb_cc, "
-            "pe_cc(NULL, 1, 1) AS amb_cc "
+            "SELECT pe_ret_kind(0, 1, 0) AS r_zero, "
+            "pe_ret_kind(4, 0, 1) AS r_pop, "
+            "pe_ret_kind(NULL, 0, 0) AS r_none, "
+            "pe_ret_kind(NULL, 1, 1) AS r_amb, "
+            "pe_ret_kind(NULL, 0, 1) AS r_amb_imm, "
+            "pe_ret_kind(NULL, NULL, NULL) AS r_unk "
             "FROM functions f"
         ),
         binary=BinaryName.ATTILA_WINDOWS_32,
     )
-    assert pe_cc_res.rows == (("__cdecl", "__thiscall/__stdcall", "__cdecl", "ambiguous"),)
+    assert pe_ret_res.rows == (
+        ("ret_zero", "callee_pop:4", "no_ret", "ambiguous", "ambiguous", "unknown"),
+    )
 
     assert grep_lines(None, "foo") is None
     assert grep_lines("abc", None) is None
@@ -579,6 +587,46 @@ def test_each_mode_repeatable_binary_and_error_prefix(
         ["attila_windows_32", "0x402000", "FUN_00402000"],
         ["attila_linux_64", "0x401000", "MESSAGE_REPORTER"],
     ]
+
+    # --arch filters --each and --schema cleanly to matching architecture.
+    pe32_each = run_sql(
+        sample_workspace,
+        "SELECT count(*) FROM pe_imports",
+        arch=BinaryArch.PE32,
+        each=True,
+    )
+    assert pe32_each.rows == (("attila_windows_32", 0),)
+    assert [db.binary for db in pe32_each.attached_binaries] == [BinaryName.ATTILA_WINDOWS_32]
+    assert {db.binary for db in pe32_each.skipped_binaries} == {
+        BinaryName.ROME2_WINDOWS_32,
+        BinaryName.TOB_WINDOWS_32,
+    }
+
+    elf64_schema = run_schema(sample_workspace, arch=BinaryArch.ELF64)
+    assert [db.binary for db in elf64_schema.databases] == [BinaryName.ATTILA_LINUX_64]
+
+    with pytest.raises(ValueError, match=r"--arch cannot be combined with -b/--binary"):
+        run_sql(
+            sample_workspace,
+            "SELECT 1",
+            binary=BinaryName.ATTILA_WINDOWS_32,
+            arch=BinaryArch.PE32,
+        )
+
+    cli_arch_each = runner.invoke(
+        app,
+        ["sql", "--each", "--arch", "pe32", "SELECT count(*) AS n FROM pe_imports", "--json"],
+    )
+    assert cli_arch_each.exit_code == 0
+    arch_payload = json.loads(cli_arch_each.stdout)
+    assert arch_payload["rows"] == [["attila_windows_32", 0]]
+
+    cli_arch_conflict = runner.invoke(
+        app,
+        ["sql", "--arch", "pe32", "-b", "attila_windows_32", "SELECT 1"],
+    )
+    assert cli_arch_conflict.exit_code == 1
+    assert "--arch cannot be combined with -b/--binary" in cli_arch_conflict.stderr
 
 
 def test_dot_commands_and_schema_error_hints(sample_workspace: WorkspaceContext) -> None:

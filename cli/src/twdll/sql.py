@@ -16,6 +16,8 @@ from twdll.database import (
     read_extract_db_summary,
 )
 from twdll.domain import (
+    BINARY_SPECS,
+    BinaryArch,
     BinaryName,
     QueryTimeoutError,
     SqlAttachedDb,
@@ -42,8 +44,11 @@ def _discover_extract_dbs(
     ctx: WorkspaceContext,
     binaries: tuple[BinaryName, ...],
     *,
+    arch: BinaryArch | None = None,
     alias_as_main: bool,
 ) -> tuple[tuple[SqlAttachedDb, ...], tuple[SqlSkippedDb, ...]]:
+    if binaries and arch is not None:
+        raise ValueError("--arch cannot be combined with -b/--binary.")
     if binaries:
         attached_explicit: list[SqlAttachedDb] = []
         for item in binaries:
@@ -63,9 +68,14 @@ def _discover_extract_dbs(
             attached_explicit.append(summary)
         return tuple(attached_explicit), ()
 
+    candidates = (
+        tuple(item for item in BinaryName if BINARY_SPECS[item].arch == arch)
+        if arch is not None
+        else tuple(BinaryName)
+    )
     attached: list[SqlAttachedDb] = []
     skipped: list[SqlSkippedDb] = []
-    for item in BinaryName:
+    for item in candidates:
         db_path = ctx.paths.extract_db_path(item)
         if not db_path.is_file():
             skipped.append(SqlSkippedDb(binary=item, path=db_path, reason="missing"))
@@ -78,8 +88,9 @@ def _discover_extract_dbs(
         attached.append(summary)
 
     if not attached:
+        arch_label = f"{arch.value} " if arch is not None else ""
         raise FileNotFoundError(
-            f"No completed extract databases found in {ctx.paths.extract_dir}. "
+            f"No completed {arch_label}extract databases found in {ctx.paths.extract_dir}. "
             "Run 'twdll status' or 'twdll extract' first."
         )
     return tuple(attached), tuple(skipped)
@@ -152,6 +163,7 @@ def run_sql(
     query: str,
     *,
     binary: BinaryName | Sequence[BinaryName] | None = None,
+    arch: BinaryArch | None = None,
     each: bool = False,
     limit: int = 100,
     timeout_seconds: float = 10.0,
@@ -169,6 +181,7 @@ def run_sql(
     attached, skipped = _discover_extract_dbs(
         ctx,
         requested,
+        arch=arch,
         alias_as_main=each or single_as_main,
     )
     if each:
@@ -193,6 +206,7 @@ def run_schema(
     ctx: WorkspaceContext,
     *,
     binary: BinaryName | Sequence[BinaryName] | None = None,
+    arch: BinaryArch | None = None,
     table: str | None = None,
     timeout_seconds: float = 10.0,
 ) -> SqlSchemaResult:
@@ -205,6 +219,7 @@ def run_schema(
     attached, skipped = _discover_extract_dbs(
         ctx,
         requested,
+        arch=arch,
         alias_as_main=single_as_main,
     )
     return inspect_readonly_schema(

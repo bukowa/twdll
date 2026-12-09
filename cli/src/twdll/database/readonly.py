@@ -102,25 +102,30 @@ def _coerce_int(value: object) -> int | None:
     return None
 
 
-def pe_cc(
+def pe_ret_kind(
     callee_pop_bytes: object,
     has_ret_zero: object,
     has_ret_imm16: object,
-    fallback: object = None,
 ) -> str:
-    """Infer PE32 calling convention from `pe_function_exits` columns."""
+    """Classify PE32 machine return stack-cleanup mechanics from `pe_function_exits`."""
     pop = _coerce_int(callee_pop_bytes)
     ret_zero = _coerce_int(has_ret_zero)
     ret_imm16 = _coerce_int(has_ret_imm16)
+    if ret_zero not in (0, 1) or ret_imm16 not in (0, 1):
+        return "unknown"
     if ret_zero == 1 and ret_imm16 == 1:
         return "ambiguous"
-    if pop == 0 and ret_zero == 1 and ret_imm16 == 0:
-        return "__cdecl"
-    if pop is not None and pop > 0 and ret_imm16 == 1 and ret_zero == 0:
-        return "__thiscall/__stdcall"
-    if fallback is not None and str(fallback):
-        return str(fallback)
-    return "unknown"
+    if ret_imm16 == 1:
+        if pop is not None and pop > 0:
+            return f"callee_pop:{pop}"
+        return "ambiguous"
+    if ret_zero == 1:
+        if pop == 0:
+            return "ret_zero"
+        return "ambiguous"
+    if pop is not None:
+        return "ambiguous"
+    return "no_ret"
 
 
 def va(value: object) -> str | None:
@@ -317,8 +322,7 @@ def _open_readonly_session(
                     (readonly_uri(item.path),),
                 )
         conn.create_function("va", 1, va, deterministic=True)
-        conn.create_function("pe_cc", 3, pe_cc, deterministic=True)
-        conn.create_function("pe_cc", 4, pe_cc, deterministic=True)
+        conn.create_function("pe_ret_kind", 3, pe_ret_kind, deterministic=True)
         conn.create_function("slice_lines", 3, slice_lines, deterministic=True)
         conn.create_function("grep_lines", 2, grep_lines, deterministic=True)
         conn.create_function("grep_lines", 3, grep_lines, deterministic=True)
