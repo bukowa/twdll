@@ -506,6 +506,27 @@ def test_apply_analyzer_profile_validates_options_and_rolls_back(
     options.contains.side_effect = lambda name: name == "DWARF"
     program.getOptions.return_value = options
 
+    init_calls: list[object] = []
+
+    class _FakeAutoAnalysisManager:
+        @staticmethod
+        def getAnalysisManager(prog: object) -> None:
+            init_calls.append(prog)
+            options.getOptionNames.return_value = [
+                "Decompiler Parameter ID.Prototype Evaluation",
+                "DWARF",
+            ]
+            valid_options = {
+                "Decompiler Parameter ID.Prototype Evaluation",
+                "DWARF",
+            }
+            options.contains.side_effect = valid_options.__contains__
+
+    monkeypatch.setattr(
+        "twdll._ghidra.runtime.jclass",
+        lambda _name: _FakeAutoAnalysisManager,
+    )
+
     bad_profile = AnalyzerProfile(
         description="Test strict options",
         analyzer_options=(("DWARF", False), ("NoSuchAnalyzer", False)),
@@ -513,22 +534,16 @@ def test_apply_analyzer_profile_validates_options_and_rolls_back(
     with pytest.raises(ValueError, match="NoSuchAnalyzer"):
         apply_analyzer_profile(program, bad_profile)
 
+    assert init_calls == [program]
     options.setBoolean.assert_not_called()
     program.endTransaction.assert_called_once_with(11, False)
 
-    # Empty initial option list triggers AutoAnalysisManager initialization before validation.
-    init_calls: list[object] = []
-
-    class _FakeAutoAnalysisManager:
-        @staticmethod
-        def getAnalysisManager(prog: object) -> None:
-            init_calls.append(prog)
-            options.getOptionNames.return_value = ["DWARF"]
-
-    options.getOptionNames.return_value = []
-    monkeypatch.setattr(
-        "twdll._ghidra.runtime.jclass",
-        lambda _name: _FakeAutoAnalysisManager,
+    # Pre-populated loader options (e.g. ElfLoader) still leave analyzer options unregistered,
+    # so AutoAnalysisManager initialization must run whenever any target option is missing.
+    init_calls.clear()
+    options.getOptionNames.return_value = ["Decompiler Parameter ID.Prototype Evaluation"]
+    options.contains.side_effect = lambda name: (
+        name == "Decompiler Parameter ID.Prototype Evaluation"
     )
     good_profile = AnalyzerProfile(
         description="Valid option",

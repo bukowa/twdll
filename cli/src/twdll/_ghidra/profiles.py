@@ -55,15 +55,22 @@ def apply_analyzer_profile(program: Any, profile: AnalyzerProfile) -> None:
     committed = False
     try:
         options = program.getOptions("Analyzers")
-        if hasattr(options, "getOptionNames") and not options.getOptionNames():
-            manager_cls = runtime.jclass("ghidra.app.plugin.core.analysis.AutoAnalysisManager")
-            manager_cls.getAnalysisManager(program)
-            options = program.getOptions("Analyzers")
         missing = [
             opt_name
             for opt_name, _ in profile.analyzer_options
             if not bool(options.contains(opt_name))
         ]
+        if missing:
+            manager_cls = runtime.jclass("ghidra.app.plugin.core.analysis.AutoAnalysisManager")
+            manager = manager_cls.getAnalysisManager(program)
+            if manager is not None:
+                manager.initializeOptions()
+            options = program.getOptions("Analyzers")
+            missing = [
+                opt_name
+                for opt_name, _ in profile.analyzer_options
+                if not bool(options.contains(opt_name))
+            ]
         if missing:
             joined = ", ".join(missing)
             msg = f"Unknown Ghidra analyzer option(s) for {profile.description!r}: {joined}"
