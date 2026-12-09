@@ -33,6 +33,7 @@ from rich.progress import (
 )
 from rich.prompt import Confirm, Prompt
 from rich.table import Column, Table
+from rich.text import Text
 
 from twdll.analyze import analyze
 from twdll.domain import (
@@ -48,6 +49,11 @@ from twdll.domain import (
     ProgressCallback,
     ProgressEvent,
     ProgressKind,
+    QueryError,
+    SqlQueryResult,
+    SqlScalar,
+    SqlSchemaObject,
+    SqlSchemaResult,
     StepSummary,
     ToolchainStatus,
     WorkspaceContext,
@@ -63,6 +69,7 @@ from twdll.init import (
     open_depot_console,
     status,
 )
+from twdll.sql import run_schema, run_sql
 
 _console = Console()
 
@@ -833,6 +840,209 @@ def open_command(
         else "[green]opened[/]"
     )
     _console.print(f"{result.binary.value}: {action} -> {result.project_path}")
+
+
+def _format_sql_cell(value: SqlScalar) -> str:
+    return "NULL" if value is None else str(value)
+
+
+def _render_sql_schema_text(result: SqlSchemaResult, *, ddl: bool = False) -> None:
+    attached_summary = ", ".join(
+        f"{item.alias} ({item.binary.value}, {item.arch.value}, sha256={item.binary_sha256[:12]})"
+        for item in result.attached_binaries
+    )
+    typer.echo(f"Attached: {attached_summary}")
+    if result.skipped_binaries:
+        skipped_summary = ", ".join(
+            f"{item.binary.value} ({item.reason})" for item in result.skipped_binaries
+        )
+        typer.echo(f"Skipped: {skipped_summary}")
+
+    grouped: list[tuple[list[str], str, tuple[SqlSchemaObject, ...]]] = []
+    index_by_key: dict[tuple[str, tuple[SqlSchemaObject, ...]], int] = {}
+    for db in result.databases:
+        label = (
+            f"{db.alias} ({db.binary.value})" if db.alias != db.binary.value else db.binary.value
+        )
+        key = (db.arch.value, db.objects)
+        existing = index_by_key.get(key)
+        if existing is not None:
+            grouped[existing][0].append(label)
+        else:
+            index_by_key[key] = len(grouped)
+            grouped.append(([label], db.arch.value, db.objects))
+
+    for labels, arch_name, objects in grouped:
+        typer.echo(f"\n=== {', '.join(labels)} ({arch_name}) ===")
+        if ddl:
+            for obj in objects:
+                typer.echo(f"{obj.sql};")
+            continue
+        tables = [obj for obj in objects if obj.kind == "table"]
+        indexes = [obj for obj in objects if obj.kind == "index"]
+        for obj in tables:
+            typer.echo(f"  {obj.name} ({', '.join(obj.columns)})")
+        if indexes:
+            typer.echo("  Indexes:")
+            for obj in indexes:
+                tbl = obj.table_name or "?"
+                typer.echo(f"    {obj.name}: {tbl}({', '.join(obj.columns)})")
+
+
+def _estimate_table_width(result: SqlQueryResult) -> int:
+    if not result.columns:
+        return 0
+    col_widths = [len(col) for col in result.columns]
+    for row in result.rows:
+        for idx, cell in enumerate(row):
+            col_widths[idx] = max(col_widths[idx], len(_format_sql_cell(cell)))
+    return sum(col_widths) + (3 * len(col_widths)) + 1
+
+
+def _render_sql_query_text(result: SqlQueryResult, *, limit: int, each: bool = False) -> None:
+    has_multiline = any(
+        isinstance(cell, str) and "\n" in cell for row in result.rows for cell in row
+    )
+    has_tab = any(isinstance(cell, str) and "\t" in cell for row in result.rows for cell in row)
+    is_tty = sys.stdout.isatty()
+    exceeds_tty_width = is_tty and _estimate_table_width(result) > _console.width
+
+    if has_multiline or exceeds_tty_width or (not is_tty and has_tab):
+        for idx, row in enumerate(result.rows, start=1):
+            typer.echo(f"--- row {idx} ---")
+            for col, cell in zip(result.columns, row, strict=True):
+                rendered = _format_sql_cell(cell)
+                if "\n" in rendered:
+                    typer.echo(f"{col}:\n{rendered}")
+                else:
+                    typer.echo(f"{col}: {rendered}")
+    elif is_tty:
+        table = Table(show_header=True)
+        for col in result.columns:
+            table.add_column(Text(col), overflow="fold")
+        for row in result.rows:
+            table.add_row(*(Text(_format_sql_cell(cell)) for cell in row))
+        _console.print(table)
+    else:
+        typer.echo("\t".join(result.columns))
+        for row in result.rows:
+            typer.echo("\t".join(_format_sql_cell(cell) for cell in row))
+
+    attached_label = ", ".join(
+        item.binary.value if each else item.alias for item in result.attached_binaries
+    )
+    trunc_note = f" [truncated at {limit} rows]" if result.truncated else ""
+    typer.echo(
+        f"({len(result.rows)} rows in {result.elapsed_ms} ms; attached: {attached_label})"
+        f"{trunc_note}",
+        err=True,
+    )
+
+
+@app.command("sql")
+def sql_command(
+    cli_ctx: typer.Context,
+    query: Annotated[
+        str | None,
+        typer.Argument(help="Single read-only SQL query to execute."),
+    ] = None,
+    schema: Annotated[
+        bool,
+        typer.Option(
+            "--schema",
+            help="Show compact table/column/index summaries across attached extract databases.",
+        ),
+    ] = False,
+    ddl: Annotated[
+        bool,
+        typer.Option(
+            "--ddl",
+            help="With --schema, print full CREATE TABLE/INDEX DDL instead of compact summaries.",
+        ),
+    ] = False,
+    binary: Annotated[
+        list[BinaryName] | None,
+        typer.Option(
+            "-b",
+            "--binary",
+            help=(
+                "Target binary (repeatable). A single -b opens that DB as 'main'; "
+                "omitting -b or passing multiple -b attaches by binary name."
+            ),
+        ),
+    ] = None,
+    each: Annotated[
+        bool,
+        typer.Option(
+            "--each",
+            help=(
+                "Run the same single-DB query independently against each target binary "
+                "and prepend a 'binary' column."
+            ),
+        ),
+    ] = False,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", min=1, help="Maximum number of rows to return."),
+    ] = 100,
+    timeout: Annotated[
+        float,
+        typer.Option("--timeout", min=0.1, help="Query timeout in seconds."),
+    ] = 10.0,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output."),
+    ] = False,
+) -> None:
+    """Run a read-only SQL query or inspect schemas across `.twdll/extract/*.sqlite`.
+
+    Without `-b/--binary`, all completed databases are attached by binary name
+    (qualify tables as `<binary>.<table>`, e.g. `attila_linux_64.functions`;
+    use `--each` to run one single-DB query across multiple binaries).
+    Read-only SQL functions: `va(int)` (lowercase `0x...` hex),
+    `slice_lines(text, start, end)` (1-based inclusive), and
+    `grep_lines(text, needle[, context])` (case-insensitive context grep).
+    """
+    if schema and query is not None:
+        typer.echo("Error: Pass either QUERY or --schema, not both.", err=True)
+        raise typer.Exit(code=1)
+    if not schema and query is None:
+        typer.echo("Error: Pass a SQL QUERY or --schema.", err=True)
+        raise typer.Exit(code=1)
+    if ddl and not schema:
+        typer.echo("Error: --ddl can only be used with --schema.", err=True)
+        raise typer.Exit(code=1)
+    if each and schema:
+        typer.echo("Error: --each cannot be combined with --schema.", err=True)
+        raise typer.Exit(code=1)
+
+    ctx = _get_context(cli_ctx)
+    try:
+        if schema:
+            schema_result = run_schema(ctx=ctx, binary=binary, timeout_seconds=timeout)
+            if json_output:
+                typer.echo(json.dumps(schema_result.to_dict(), indent=2))
+                return
+            _render_sql_schema_text(schema_result, ddl=ddl)
+            return
+
+        assert query is not None
+        query_result = run_sql(
+            ctx=ctx,
+            query=query,
+            binary=binary,
+            each=each,
+            limit=limit,
+            timeout_seconds=timeout,
+        )
+    except (FileNotFoundError, ValueError, QueryError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(query_result.to_dict(), indent=2))
+        return
+    _render_sql_query_text(query_result, limit=limit, each=each)
 
 
 @app.command("clean")

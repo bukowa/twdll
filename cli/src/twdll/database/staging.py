@@ -14,6 +14,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Final, Self
 
+from twdll.database.readonly import readonly_uri
 from twdll.domain import (
     Address,
     BinaryArch,
@@ -392,10 +393,6 @@ def _unlink_staging_files(staging_path: Path) -> None:
         candidate.unlink(missing_ok=True)
 
 
-def _readonly_uri(db_path: Path) -> str:
-    return f"{db_path.resolve().as_uri()}?mode=ro"
-
-
 def init_extract_staging_db(staging_path: Path, *, spec: BinarySpec) -> None:
     """Create a fresh `.sqlite.staging` database initialized for `spec`."""
     _unlink_staging_files(staging_path)
@@ -726,7 +723,7 @@ def is_extract_db_complete(
     """Return True if `db_path` exists and `meta` marks completion for `expected_sha256`."""
     if not db_path.is_file():
         return False
-    uri = _readonly_uri(db_path)
+    uri = readonly_uri(db_path)
     try:
         with closing(sqlite3.connect(uri, uri=True)) as conn:
             rows = conn.execute(
@@ -764,7 +761,7 @@ def list_sqlite_tables(db_path: Path) -> tuple[str, ...]:
     """Return user table names in a SQLite file if it exists, otherwise empty."""
     if not db_path.is_file():
         return ()
-    uri = _readonly_uri(db_path)
+    uri = readonly_uri(db_path)
     with closing(sqlite3.connect(uri, uri=True)) as conn:
         query = (
             "SELECT name FROM sqlite_master "

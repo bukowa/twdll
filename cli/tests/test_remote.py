@@ -195,3 +195,51 @@ def test_build_pack_script_prints_packed_artifacts() -> None:
     )
     assert 'echo "  + $f"' in linux_pack_single
     assert ".twdll/extract/attila_linux_64.meta.json" in linux_pack_single
+
+
+@pytest.mark.parametrize("remote_os", ["windows", "linux"])
+def test_run_remote_py_routes_banners_to_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    remote_os: str,
+) -> None:
+    remote = _load_remote_module()
+    captured: list[str] = []
+
+    monkeypatch.setattr(remote, "detect_remote_os", lambda _cfg: remote_os)
+
+    def _fake_shell(
+        _cfg: object,
+        os_name: str,
+        body: str,
+        *,
+        keep_awake: bool = False,
+    ) -> int:
+        assert os_name == remote_os
+        assert keep_awake is True
+        captured.append(body)
+        return 0
+
+    monkeypatch.setattr(remote, "run_remote_shell", _fake_shell)
+    cfg = remote.RemoteConfig(
+        host="box",
+        remote_dir="work/twdll",
+        remote_os=remote_os,
+        wake_cmd=(),
+    )
+    rc = remote.run_remote_py(
+        tmp_path,
+        cfg,
+        ["-m", "twdll.cli", "sql", "--json", "SELECT 1"],
+        sync=False,
+    )
+    assert rc == 0
+    assert len(captured) == 1
+    body = captured[0]
+    if remote_os == "windows":
+        assert '[Console]::Error.WriteLine("[twdll-remote] Bootstrapping' in body
+        assert '[Console]::Error.WriteLine("[twdll-remote] Completed in' in body
+        assert "[Console]::WriteLine(" not in body
+    else:
+        assert 'echo "[twdll-remote] Bootstrapping .twdll/uv via ./twdll..." >&2' in body
+        assert 'echo "[twdll-remote] Completed in ${elapsed}s (exit $rc)" >&2' in body

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Final, NewType, cast
+from typing import Final, Literal, NewType, cast
 
 Address = NewType("Address", int)
 SteamAppId = NewType("SteamAppId", str)
@@ -788,11 +788,75 @@ SqlScalar = int | float | str | None
 SqlRow = tuple[SqlScalar, ...]
 
 
+class QueryError(RuntimeError):
+    """Base error raised for read-only SQL query execution failures."""
+
+
+class QueryPermissionError(QueryError):
+    """Raised when SQLite's read-only authorizer blocks an unsafe action."""
+
+
+class QueryTimeoutError(QueryError):
+    """Raised when a query exceeds the configured execution timeout."""
+
+
+class SqlExecutionError(QueryError):
+    """Raised when SQLite rejects or fails while executing a SQL statement."""
+
+
+@dataclass(frozen=True)
+class SqlAttachedDb:
+    alias: str
+    binary: BinaryName
+    path: Path
+    arch: BinaryArch
+    binary_sha256: str
+    extracted_at: str | None
+
+
+@dataclass(frozen=True)
+class SqlSkippedDb:
+    binary: BinaryName
+    path: Path
+    reason: Literal["missing", "incomplete"]
+
+
 @dataclass(frozen=True)
 class SqlQueryResult:
     columns: tuple[str, ...]
     rows: tuple[SqlRow, ...]
     truncated: bool = False
+    attached_binaries: tuple[SqlAttachedDb, ...] = ()
+    skipped_binaries: tuple[SqlSkippedDb, ...] = ()
+    elapsed_ms: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return to_dict(self)
+
+
+@dataclass(frozen=True)
+class SqlSchemaObject:
+    kind: Literal["table", "index"]
+    name: str
+    sql: str
+    table_name: str | None = None
+    columns: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SqlDatabaseSchema:
+    alias: str
+    binary: BinaryName
+    arch: BinaryArch
+    objects: tuple[SqlSchemaObject, ...]
+
+
+@dataclass(frozen=True)
+class SqlSchemaResult:
+    mode: Literal["single", "multi"]
+    databases: tuple[SqlDatabaseSchema, ...]
+    attached_binaries: tuple[SqlAttachedDb, ...] = ()
+    skipped_binaries: tuple[SqlSkippedDb, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return to_dict(self)

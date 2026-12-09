@@ -458,7 +458,7 @@ def run_remote_py(
         body = f"""
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 if (-not (Test-Path {_REMOTE_PY_WIN})) {{
-    [Console]::WriteLine("[twdll-remote] Bootstrapping .twdll/uv via twdll.cmd...")
+    [Console]::Error.WriteLine("[twdll-remote] Bootstrapping .twdll/uv via twdll.cmd...")
     & .\\twdll.cmd --help | Out-Null
     if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}
 }}
@@ -467,7 +467,7 @@ $cmdArgs = @({ps_args})
 $rc = $LASTEXITCODE
 $sw.Stop()
 $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
-[Console]::WriteLine("[twdll-remote] Completed in ${{secs}}s (exit $rc)")
+[Console]::Error.WriteLine("[twdll-remote] Completed in ${{secs}}s (exit $rc)")
 exit $rc
 """
     else:
@@ -475,13 +475,13 @@ exit $rc
         body = f"""
 start_ts=$(date +%s)
 if [ ! -x {_REMOTE_PY_LINUX} ]; then
-    echo "[twdll-remote] Bootstrapping .twdll/uv via ./twdll..."
+    echo "[twdll-remote] Bootstrapping .twdll/uv via ./twdll..." >&2
     ./twdll --help >/dev/null
 fi
 {_REMOTE_PY_LINUX} {q_args}
 rc=$?
 elapsed=$(($(date +%s) - start_ts))
-echo "[twdll-remote] Completed in ${{elapsed}}s (exit $rc)"
+echo "[twdll-remote] Completed in ${{elapsed}}s (exit $rc)" >&2
 exit $rc
 """
     return run_remote_shell(cfg, remote_os, body, keep_awake=True)

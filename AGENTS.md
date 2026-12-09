@@ -16,6 +16,7 @@ starting new features or architectural changes.
 | :--- | :--- |
 | Roadmap, active/shelved plans, rejected paths | [PLAN.md](PLAN.md) (`-> docs/plans/*.md`) |
 | Staged binary `SHA256`, headers, sections, exports, imports, `.reloc`, RTTI | [docs/re/binaries.md](docs/re/binaries.md) |
+| Querying `.twdll/extract/*.sqlite` (`twdll sql` recipes, UDFs, schema gotchas) | [docs/re/querying.md](docs/re/querying.md) |
 | Per-binary analysis, compiler, ABI, DWARF, and Ghidra facts | `docs/re/<binary>/analysis.md` |
 | Per-binary subsystem RE fact sheets | `docs/re/<binary>/<topic>.md` (`attila_linux_64` first) |
 | Remote compute host (optional SSH offload) | [.agents/rules/remote.md](.agents/rules/remote.md) |
@@ -53,3 +54,6 @@ starting new features or architectural changes.
   `WorkspaceContext` (`domain.py`) as the single source of workspace paths/enums, keep `cli.py`
   wrapping the typed step functions, use no hardcoded machine paths or `shell=True`,
   keep English in all repo files/code/comments/CLI output, and run `./tools/check` before finishing.
+- **RE tooling feedback:** When RE tasks hit recurring `twdll sql` boilerplate (3+ queries),
+  output/schema friction, or missing KB tables, explicitly report the friction and propose a
+  minimal CLI/UDF/pass improvement in your reply or finding report.

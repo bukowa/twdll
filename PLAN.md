@@ -10,7 +10,7 @@
 
 ## 2. Active Stage 2.5 Queue
 
-- [ ] **[C1]** Ship read-only `twdll sql` (CLI) attaching completed `.twdll/extract/<binary>.sqlite` files via `?mode=ro` with `PRAGMA query_only = ON`, `set_authorizer` SELECT-only allowlist, timeout, and row cap.
+*(Empty — all Stage 2.5 extraction and read-only SQL query milestones are shipped; next milestones live in `docs/plans/` below.)*
 
 ## 3. Shelved Post-Extract Plans (`docs/plans/`)
 
@@ -24,6 +24,7 @@
 | Document | Scope |
 | :--- | :--- |
 | [docs/re/binaries.md](docs/re/binaries.md) | 4-binary `SHA256`, header, section, export, import, `.reloc`, and RTTI baseline + `SHA256` Drift Protocol |
+| [docs/re/querying.md](docs/re/querying.md) | Read-only `twdll sql` agent playbook, UDF reference, verified SQL recipes, and schema gotchas |
 | [docs/re/attila_linux_64/analysis.md](docs/re/attila_linux_64/analysis.md) | `attila_linux_64` compiler, Itanium/SysV ABI, DWARF v4, Ghidra 12.2 facts & verified non-bugs |
 | [docs/re/attila_linux_64/battle_message_reporter.md](docs/re/attila_linux_64/battle_message_reporter.md) | DWARF-anchored `EMPIREBATTLE::MESSAGE_REPORTER` & `ENTITY_HIT_MESSAGE` layout and dispatch facts |
 | [docs/re/rome2_windows_32/analysis.md](docs/re/rome2_windows_32/analysis.md) | `rome2_windows_32` MSVC `14.21` x86, `.reloc`, `FS:[0]` SEH, RTTI & Ghidra analysis facts |
