@@ -691,6 +691,10 @@ def _run_init_wizard(ctx: WorkspaceContext, *, skip_binaries: bool) -> Workspace
     return replace(updated_ctx, config=replace(updated_ctx.config, binaries=binaries))
 
 
+def _cli_cmd(host_os: HostOS) -> str:
+    return ".\\twdll.cmd" if host_os is HostOS.WINDOWS else "./twdll"
+
+
 @app.command("init")
 def init_command(
     cli_ctx: typer.Context,
@@ -729,6 +733,10 @@ def init_command(
     _console.print(f"[bold green]{action} config:[/] {result.config_file}")
     _print_binaries(result.binaries)
     _print_toolchain(result.toolchain)
+    _console.print(
+        f"\n[bold cyan]Next step:[/] run [bold]{_cli_cmd(ctx.host_os)} analyze[/] "
+        "to analyze staged binaries."
+    )
 
 
 @app.command("status")
@@ -798,6 +806,10 @@ def analyze_command(
             else f"[green]analyzed[/] ({item.duration_seconds:.2f}s)"
         )
         _console.print(f"{item.binary.value}: {state} -> {item.project_path}")
+    _console.print(
+        f"\n[bold cyan]Next step:[/] run [bold]{_cli_cmd(ctx.host_os)} extract[/] "
+        "to build the SQLite Knowledge Bases."
+    )
 
 
 @app.command("extract")
@@ -873,6 +885,10 @@ def extract_command(
             )
         suffix = f" | ghidra -> {item.ghidra_project_path}" if item.ghidra_project_path else ""
         _console.print(f"{item.binary.value}: {state} -> {item.db_path}{suffix}")
+    _console.print(
+        f"\n[bold green]Workspace ready.[/] Query the Knowledge Bases with "
+        f"[bold]{_cli_cmd(ctx.host_os)} sql --schema[/]."
+    )
 
 
 @app.command("open")

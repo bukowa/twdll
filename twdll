@@ -20,14 +20,24 @@ if [ ! -x "$UV_BIN" ]; then
     esac
     UV_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_TARGET}.tar.gz"
     TMP_ARCHIVE="$UV_ROOT/uv.tar.gz"
+    echo "Bootstrapping portable uv ${UV_VERSION}..." >&2
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$UV_URL" -o "$TMP_ARCHIVE"
+        if [ -t 2 ]; then
+            curl -fL# "$UV_URL" -o "$TMP_ARCHIVE"
+        else
+            curl -fsSL "$UV_URL" -o "$TMP_ARCHIVE"
+        fi
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO "$TMP_ARCHIVE" "$UV_URL"
+        if [ -t 2 ]; then
+            wget -q --show-progress -O "$TMP_ARCHIVE" "$UV_URL"
+        else
+            wget -qO "$TMP_ARCHIVE" "$UV_URL"
+        fi
     else
         echo "Neither curl nor wget found to bootstrap portable uv." >&2
         exit 1
     fi
+    echo "Extracting uv..." >&2
     tar -xzf "$TMP_ARCHIVE" -C "$UV_BIN_DIR" --strip-components=1
     rm -f "$TMP_ARCHIVE"
     chmod +x "$UV_BIN"
