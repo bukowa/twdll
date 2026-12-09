@@ -79,6 +79,7 @@
 // then the piece loop's "cmp [eax+0x80], esi" (piece count of the building description) at +0x7.
 // EBX = the BUILDING. The matrix is complete here and no piece has been made from it yet.
 #define BUILDING_WORLD_MATRIX_SET_SIG "0F 11 83 A4 00 00 00 39 B0 80 00 00 00 76 ? 0F 1F 40 00 8B 43 34 8B CB 6A 00 8B 80 84 00 00 00 FF 34 B0 E8 ? ? ? ? 8B 43 34 46 3B B0 80 00 00 00 72"
+#define BUILDING_LITE_WORLD_MATRIX_SET_SIG "0F 11 47 4C 0F 10 44 24 70 0F 11 47 5C F3 0F 10 50 4C 0F 57 C0 0F 2F D0 76 12 F3 0F 58 15 ? ? ? ? 0F 2F C2 76 08 0F 57 D2 EB 0B"
 // CAI recruitment location search: turns the chosen province into the region the army must
 // stand in (push [esp+0x44] / push [esi] / call first-owned-region / add esp,8 / mov ecx,eax /
 // call region-of / ...). The army is at [esp+0x88] in this frame (read again at +0x2A).
@@ -112,6 +113,7 @@ uintptr_t          g_unit_calc_engine_hit_points_addr = 0;
 uintptr_t          g_killzone_outline_index_addr = 0;
 uintptr_t          g_killzone_wall_radius_addr = 0;
 uintptr_t          g_building_world_matrix_set_addr = 0;
+uintptr_t          g_building_lite_world_matrix_set_addr = 0;
 uintptr_t          g_campaign_key_content_tail_addr = 0;
 uintptr_t          g_gift_region_availability_addr = 0;
 uintptr_t          g_gift_region_list_filter_addr = 0;
@@ -236,5 +238,6 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"CHARACTER::kill_instant",                            (void**)&g_character_kill_instant_addr, CHARACTER_KILL_INSTANT_SIG},
     {"CAI recruitment location: province to region",      (void**)&g_ai_recruit_region_pick_addr, AI_RECRUIT_REGION_PICK_SIG},
     {"EMPIREBATTLE::BUILDING setup (world matrix set)",    (void**)&g_building_world_matrix_set_addr, BUILDING_WORLD_MATRIX_SET_SIG},
+    {"EMPIREBATTLE::BUILDING_LITE ctor (world matrix set)", (void**)&g_building_lite_world_matrix_set_addr, BUILDING_LITE_WORLD_MATRIX_SET_SIG},
     {nullptr, nullptr, nullptr}
 };
