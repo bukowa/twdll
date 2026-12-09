@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib
 import os
 import shutil
+import ssl
 import subprocess
 import tarfile
 import urllib.request
@@ -18,6 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+import certifi
 import vdf
 
 from twdll.domain import (
@@ -143,6 +145,14 @@ def inspect_step_directories(ctx: WorkspaceContext) -> tuple[StepSummary, ...]:
     return tuple(summaries)
 
 
+def _create_ssl_context() -> ssl.SSLContext:
+    """Return default SSL context, falling back to certifi only when no CA certs are loaded."""
+    context = ssl.create_default_context()
+    if context.cert_store_stats()["x509_ca"] == 0:
+        context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
 def _default_download(
     url: str,
     destination: Path,
@@ -151,7 +161,11 @@ def _default_download(
     destination.parent.mkdir(parents=True, exist_ok=True)
     task_key = f"download:{destination.name}"
     label = f"Downloading {destination.name}"
-    with urllib.request.urlopen(url) as response, destination.open("wb") as out_file:
+    context = _create_ssl_context()
+    with (
+        urllib.request.urlopen(url, context=context) as response,
+        destination.open("wb") as out_file,
+    ):
         raw_len = response.headers.get("Content-Length")
         total = int(raw_len) if raw_len is not None and raw_len.isdigit() else None
         completed = 0

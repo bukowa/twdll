@@ -837,3 +837,46 @@ def test_provision_toolchain_respects_toml_overrides(tmp_path: Path) -> None:
     )
     init_mod.provision_toolchain(override_ctx, downloader=downloader)
     assert downloaded == []
+
+
+def test_create_ssl_context_falls_back_to_certifi_when_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded: list[str] = []
+
+    class FakeContext:
+        def cert_store_stats(self) -> dict[str, int]:
+            return {"x509": 0, "crl": 0, "x509_ca": 0}
+
+        def load_verify_locations(self, *, cafile: str | None = None) -> None:
+            assert cafile is not None
+            loaded.append(cafile)
+
+    fake_ctx = FakeContext()
+    monkeypatch.setattr(init_mod.ssl, "create_default_context", lambda: fake_ctx)
+    monkeypatch.setattr(init_mod.certifi, "where", lambda: "/fake/cacert.pem")
+
+    result = init_mod._create_ssl_context()
+    assert result is fake_ctx
+    assert loaded == ["/fake/cacert.pem"]
+
+
+def test_create_ssl_context_keeps_system_certs_when_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded: list[str] = []
+
+    class FakeContext:
+        def cert_store_stats(self) -> dict[str, int]:
+            return {"x509": 42, "crl": 0, "x509_ca": 42}
+
+        def load_verify_locations(self, *, cafile: str | None = None) -> None:
+            if cafile is not None:
+                loaded.append(cafile)
+
+    fake_ctx = FakeContext()
+    monkeypatch.setattr(init_mod.ssl, "create_default_context", lambda: fake_ctx)
+
+    result = init_mod._create_ssl_context()
+    assert result is fake_ctx
+    assert loaded == []
