@@ -340,7 +340,9 @@ def _discover_extract_dbs(
             if not db_path.is_file():
                 raise FileNotFoundError(
                     f"Extract database not found for {item.value}: {db_path}. "
-                    f"Run 'twdll extract {item.value}' first."
+                    f"Ask the user to run './twdll analyze {item.value}' and "
+                    f"'./twdll extract {item.value}' (after './twdll init'; can take hours), "
+                    f"or './tools/remote pull-db {item.value}'."
                 )
             alias = "main" if alias_as_main else item.value
             summary = read_extract_db_summary(db_path, item, alias=alias)
@@ -369,7 +371,8 @@ def _discover_extract_dbs(
     if not attached:
         raise FileNotFoundError(
             f"No completed extract databases found in {ctx.paths.extract_dir}. "
-            "Run 'twdll status' or 'twdll extract' first."
+            "Ask the user to run './twdll init', then './twdll analyze <binary>' and "
+            "'./twdll extract <binary>' (can take hours), or './tools/remote pull-db <binary>'."
         )
     return tuple(attached), tuple(skipped)
 

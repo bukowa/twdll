@@ -412,6 +412,15 @@ def build_mcp_server(
         "`./twdll sql --presets`. For Attila C++ layouts/vtables, start from `attila_linux_64` "
         "(DWARF) and map onto `attila_windows_32`."
     )
+    if not ready_binaries:
+        instructions += (
+            " NO KNOWLEDGE BASE IS SET UP YET: every tool will fail. Do not run the pipeline "
+            "yourself. Tell the user to run, in a regular terminal: `./twdll init` (downloads "
+            "the portable Ghidra/JDK/Rust toolchain and locates Steam binaries), then "
+            "`./twdll analyze <binary>` and `./twdll extract <binary>` (headless Ghidra, can "
+            "take hours per binary), or `./tools/remote pull-db <binary>` if a remote host "
+            "is configured. Then restart the MCP server."
+        )
 
     async def handle_list_tools(
         _req_ctx: ServerRequestContext[object],
