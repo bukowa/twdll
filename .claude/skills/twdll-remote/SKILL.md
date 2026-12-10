@@ -1,6 +1,7 @@
 ---
 name: twdll-remote
 description: Offload heavy Ghidra auto-analysis, DWARF/SQLite extraction, remote DB checks, working-tree sync, or SQLite DB pulls to a configured SSH compute host using ./tools/remote (run, check, wake, sync, push, shell, pull-db).
+disable-model-invocation: true
 ---
 
 # Remote Compute Host (`./tools/remote`)
