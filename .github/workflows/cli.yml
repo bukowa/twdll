@@ -1,0 +1,36 @@
+name: CLI
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: twdll init (Linux)
+        if: runner.os == 'Linux'
+        run: ./twdll init --no-binaries --json
+
+      - name: twdll init (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: .\twdll.cmd init --no-binaries --json
+
+      - name: tools/check all (Linux)
+        if: runner.os == 'Linux'
+        run: ./tools/check all
+
+      - name: tools/check all (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: tools\check.cmd all

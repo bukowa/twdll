@@ -1,0 +1,232 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "twdll"
+version = "0.1.0"
+description = "Cross-platform reverse-engineering CLI for Warscape Total War"
+requires-python = ">=3.12"
+dependencies = [
+    "certifi",
+    "iced-x86>=1.21.0",
+    "mcp>=2.0.0,<3.0.0",
+    "pefile>=2024.8.26",
+    "pyelftools>=0.31",
+    "pyghidra>=2.0.0",
+    "rich>=14.0.0",
+    "typer>=0.15.0",
+    "vdf>=3.4",
+]
+
+[project.scripts]
+twdll = "twdll.cli:main"
+
+[dependency-groups]
+dev = [
+    "basedpyright>=1.27.0",
+    "import-linter>=2.1",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/twdll"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "PTH",
+    "PT",
+    "RUF",
+    "C4",
+    "PIE",
+    "RET",
+    "TID",
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"twdll.domain.WorkspacePaths".msg = "Pass WorkspaceContext (ctx.paths) instead of importing WorkspacePaths outside domain.py."
+"twdll.domain.load_config".msg = "Use WorkspaceContext.from_root(root) instead of calling load_config directly."
+
+[tool.basedpyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = ["src"]
+extraPaths = ["src"]
+venvPath = "../.twdll/uv"
+venv = "venv"
+reportMissingTypeStubs = false
+reportUnusedCallResult = false
+reportAny = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--strict-config"]
+
+[tool.importlinter]
+root_package = "twdll"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Strict one-way domain layers"
+type = "layers"
+layers = [
+    "twdll.cli",
+    "twdll.mcp_server",
+    "twdll.init | twdll.analyze | twdll.extract | twdll.sql",
+    "twdll._ghidra",
+    "twdll.database",
+    "twdll.domain",
+]
+
+[[tool.importlinter.contracts]]
+name = "Core steps import only top-level _ghidra facade"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "twdll.cli",
+    "twdll.mcp_server",
+    "twdll.init",
+    "twdll.analyze",
+    "twdll.extract",
+    "twdll.sql",
+]
+forbidden_modules = [
+    "twdll._ghidra.runtime",
+    "twdll._ghidra.profiles",
+    "twdll._ghidra.analyze_passes",
+    "twdll._ghidra.enrich_passes",
+    "twdll._ghidra.extract_passes",
+]
+
+[[tool.importlinter.contracts]]
+name = "Ghidra runtime and profiles never import passes"
+type = "forbidden"
+source_modules = [
+    "twdll._ghidra.runtime",
+    "twdll._ghidra.profiles",
+]
+forbidden_modules = [
+    "twdll._ghidra.analyze_passes",
+    "twdll._ghidra.enrich_passes",
+    "twdll._ghidra.extract_passes",
+]
+
+[[tool.importlinter.contracts]]
+name = "Ghidra pass categories are independent"
+type = "independence"
+modules = [
+    "twdll._ghidra.analyze_passes",
+    "twdll._ghidra.enrich_passes",
+    "twdll._ghidra.extract_passes",
+]
+
+[[tool.importlinter.contracts]]
+name = "Enrich pass slots are independent"
+type = "independence"
+modules = [
+    "twdll._ghidra.enrich_passes.*",
+]
+
+[[tool.importlinter.contracts]]
+name = "Extract pass slots are independent"
+type = "independence"
+modules = [
+    "twdll._ghidra.extract_passes.*",
+]
+
+[[tool.importlinter.contracts]]
+name = "Only database module may import sqlite3"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "twdll.cli",
+    "twdll.mcp_server",
+    "twdll.init",
+    "twdll.analyze",
+    "twdll.extract",
+    "twdll.sql",
+    "twdll._ghidra",
+    "twdll.domain",
+]
+forbidden_modules = [
+    "sqlite3",
+]
+
+[[tool.importlinter.contracts]]
+name = "Only _ghidra module may import pyghidra or jpype"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "twdll.cli",
+    "twdll.mcp_server",
+    "twdll.init",
+    "twdll.analyze",
+    "twdll.extract",
+    "twdll.sql",
+    "twdll.database",
+    "twdll.domain",
+]
+forbidden_modules = [
+    "pyghidra",
+    "jpype",
+]
+
+[[tool.importlinter.contracts]]
+name = "Only cli module may import typer or rich"
+type = "forbidden"
+source_modules = [
+    "twdll.mcp_server",
+    "twdll.init",
+    "twdll.analyze",
+    "twdll.extract",
+    "twdll.sql",
+    "twdll._ghidra",
+    "twdll.database",
+    "twdll.domain",
+]
+forbidden_modules = [
+    "rich",
+    "typer",
+]
+
+[[tool.importlinter.contracts]]
+name = "Only mcp_server module may import mcp"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "twdll.cli",
+    "twdll.init",
+    "twdll.analyze",
+    "twdll.extract",
+    "twdll.sql",
+    "twdll._ghidra",
+    "twdll.database",
+    "twdll.domain",
+]
+forbidden_modules = [
+    "mcp",
+]
+
+[[tool.importlinter.contracts]]
+name = "SQL query and MCP modules never import _ghidra"
+type = "forbidden"
+source_modules = [
+    "twdll.mcp_server",
+    "twdll.sql",
+]
+forbidden_modules = [
+    "twdll._ghidra",
+]

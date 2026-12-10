@@ -2,6 +2,7 @@ import sys
 import re
 from pathlib import Path
 
+
 def get_changelog_for_version(version, changelog_text):
     """
     Parses CHANGELOG.md and extracts changes for a specific version.
@@ -18,12 +19,13 @@ def get_changelog_for_version(version, changelog_text):
     html_content = "<ul>\n"
     for line in content.splitlines():
         line = line.strip()
-        if line.startswith(('-', '*')):
+        if line.startswith(("-", "*")):
             html_content += f"  <li>{line[1:].strip()}</li>\n"
-        elif line.startswith(('###', '##')):
+        elif line.startswith(("###", "##")):
             html_content += f"</ul><h4>{line.lstrip('#').strip()}</h4><ul>\n"
     html_content += "</ul>"
     return html_content
+
 
 def main():
     """Main function to run the validation."""
@@ -36,7 +38,9 @@ def main():
     changelog_file = Path("CHANGELOG.md")
 
     if not changelog_file.exists():
-        print(f"❌ Błąd: Plik {changelog_file} nie został znaleziony w głównym katalogu.")
+        print(
+            f"❌ Błąd: Plik {changelog_file} nie został znaleziony w głównym katalogu."
+        )
         sys.exit(1)
 
     print(f"🔬 Walidacja pliku CHANGELOG.md dla wersji: {version_to_check}\n")
@@ -54,6 +58,7 @@ def main():
         print(parsed_html)
         print("-" * 40)
         sys.exit(0)
+
 
 if __name__ == "__main__":
     main()

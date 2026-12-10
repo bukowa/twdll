@@ -1,0 +1,16 @@
+# Example remote compute configuration for `./tools/remote`.
+# Copy to `.twdll/remote.toml` (per-repo, gitignored) or
+# `~/.config/twdll/remote.toml` (per-user, shared across worktrees).
+# All fields may also be supplied via `TWDLL_REMOTE_*` env vars or CLI flags.
+
+# SSH host or alias defined in ~/.ssh/config (required)
+host = "workstation"
+
+# Repository path on the remote host (relative to remote SSH home, or absolute)
+remote_dir = "projects/twdll"
+
+# Remote OS: "auto" (detect over SSH), "windows", or "linux"
+remote_os = "auto"
+
+# Optional Wake-on-LAN command executed locally when SSH is unreachable
+# wake_cmd = ["wakeonlan", "00:11:22:33:44:55"]
