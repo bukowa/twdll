@@ -38,5 +38,5 @@ Use this skill when reviewing recent RE sessions to turn repeated ad-hoc `./twdl
 
 4. **Apply, sync, and verify (only after user `ok`):**
    - Write the approved `.sql` file(s) under `cli/src/twdll/queries/`.
-   - Run `./tools/check agents --sync` — this compiles & executes every preset against live DDL + UDFs in `:memory:` SQLite, regenerates the preset table in `.agents/skills/twdll-sql/SKILL.md`, and mirrors all skills into `.claude/skills/`.
+   - Run `./tools/check agents --sync` — this compiles & executes every preset against live DDL + UDFs in `:memory:` SQLite and syncs `.agents/` mirrors for Claude Code. New `.sql` presets are automatically exposed as tools by `./twdll mcp` and as `@<name>` by `./twdll sql`.
    - Smoke-test each new preset with `./twdll sql @<name> ...` on a local extracted DB if available.

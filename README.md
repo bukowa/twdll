@@ -215,7 +215,7 @@ See [`.agents/skills/twdll-remote/SKILL.md`](.agents/skills/twdll-remote/SKILL.m
 ./twdll sql "SELECT count(*) FROM attila_windows_32.strings a JOIN tob_windows_32.strings t ON a.value = t.value"
 ```
 
-Full `@<preset>` commands, built-in UDFs (`va`, `pe_ret_kind`, `slice_lines`, `grep_lines`), schema gotchas, and table layouts live in [`.agents/skills/twdll-sql/SKILL.md`](.agents/skills/twdll-sql/SKILL.md). Repository verification (`./tools/check`) checks Python formatting, Ruff lint, `basedpyright`, `import-linter`, agent skills & `.sql` presets, and Python/Rust unit tests.
+AI coding agents connect automatically to the read-only MCP server (`./twdll mcp`, configured under [`.agents/plugins/twdll/mcp_config.json`](.agents/plugins/twdll/mcp_config.json) and mirrored to [`.mcp.json`](.mcp.json)), which exposes live DB schema, ad-hoc `sql`, and every preset in `cli/src/twdll/queries/*.sql` as typed tools. Repository verification (`./tools/check`) checks Python formatting, Ruff lint, `basedpyright`, `import-linter`, agent mirrors & `.sql` presets, and Python/Rust unit tests.
 
 ## Contributing
 
@@ -230,7 +230,7 @@ contribution work is reverse-engineering the game to map out what to hook.
 > through raw disassembly manually:
 >
 > 1. Run `./twdll init`, `./twdll analyze`, and `./twdll extract` (or pull pre-built DBs from your compute host via `./tools/remote pull-db all`).
-> 2. Query `attila_linux_64` via `./twdll sql` (see [`twdll-sql` reference](.agents/skills/twdll-sql/SKILL.md)) to inspect exact C++ class layouts, inheritance offsets, vtables, and decompiled logic.
+> 2. Query `attila_linux_64` via the `twdll` MCP server (`./twdll mcp`) or `./twdll sql` (`./twdll sql --presets` / `--schema`) to inspect exact C++ class layouts, inheritance offsets, vtables, and decompiled logic.
 > 3. Cross-reference strings, imports, `.reloc` pointers, and `RET imm16` signatures against `attila_windows_32` to verify 32-bit offsets and byte signatures.
 
 ### Adding a Lua API

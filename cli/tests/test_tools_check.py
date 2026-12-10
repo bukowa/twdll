@@ -446,46 +446,74 @@ def test_check_agents_sync_and_verification(
     check_agents = _load_tool_module("check_agents")
     run_fn = cast("_RunCheckAgentsFn", check_agents.run_check_agents)
 
-    skill_path = tmp_path / ".agents" / "skills" / "twdll-sql" / "SKILL.md"
+    skill_path = tmp_path / ".agents" / "skills" / "my-skill" / "SKILL.md"
     skill_path.parent.mkdir(parents=True, exist_ok=True)
     skill_path.write_text(
-        "---\n"
-        "name: twdll-sql\n"
-        "description: Query local SQLite Knowledge Bases.\n"
-        "---\n\n"
-        "<!-- BEGIN:twdll-sql-presets -->\nstale\n<!-- END:twdll-sql-presets -->\n\n"
-        "<!-- BEGIN:twdll-sql-schema -->\nstale\n<!-- END:twdll-sql-schema -->\n",
+        "---\nname: my-skill\ndescription: Sample skill.\n---\n\n# Sample\n",
         encoding="utf-8",
     )
     orphan = tmp_path / ".claude" / "skills" / "old-skill" / "SKILL.md"
     orphan.parent.mkdir(parents=True, exist_ok=True)
     orphan.write_text("# orphan\n", encoding="utf-8")
 
+    plugin_mcp = tmp_path / ".agents" / "plugins" / "twdll" / "mcp_config.json"
+    plugin_mcp.parent.mkdir(parents=True, exist_ok=True)
+    plugin_mcp.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "twdll": {
+                        "command": "./twdll",
+                        "args": ["mcp"],
+                        "cwd": "../../..",
+                    },
+                    "nested": {
+                        "command": "./run",
+                        "cwd": "../../../tools",
+                    },
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     rc_before = run_fn(tmp_path, ())
     out_before = capsys.readouterr().out
     assert rc_before == 1
     assert "[PASS] skill_frontmatter" in out_before
-    assert "[FAIL] twdll_sql_skill_presets" in out_before
-    assert "[FAIL] twdll_sql_skill_schema" in out_before
-    assert "[FAIL] skills_mirror_sync" in out_before
+    assert "[FAIL] skills_mirror_sync (.agents/skills/ -> .claude/skills/)" in out_before
+    assert "[FAIL] mcp_mirror_sync (.agents/plugins/*/mcp_config.json -> .mcp.json)" in out_before
 
     rc_sync = run_fn(tmp_path, ("--sync",))
     out_sync = capsys.readouterr().out
     assert rc_sync == 0
-    assert "[SYNC] updated generated blocks" in out_sync
-    assert "[SYNC] mirrored .claude/skills/twdll-sql/SKILL.md" in out_sync
+    assert "[SYNC] .agents/skills/my-skill/SKILL.md -> .claude/skills/my-skill/SKILL.md" in out_sync
     assert "[SYNC] removed orphan .claude/skills/old-skill/SKILL.md" in out_sync
-    assert "[PASS] twdll_sql_skill_presets" in out_sync
-    assert "[PASS] twdll_sql_skill_schema" in out_sync
-    assert "[PASS] skills_mirror_sync" in out_sync
+    assert "[SYNC] .agents/plugins/*/mcp_config.json -> .mcp.json" in out_sync
+    assert "[PASS] skills_mirror_sync (.agents/skills/ -> .claude/skills/)" in out_sync
+    assert "[PASS] mcp_mirror_sync (.agents/plugins/*/mcp_config.json -> .mcp.json)" in out_sync
     assert not orphan.exists()
 
-    mirror_path = tmp_path / ".claude" / "skills" / "twdll-sql" / "SKILL.md"
+    mirror_path = tmp_path / ".claude" / "skills" / "my-skill" / "SKILL.md"
     assert mirror_path.read_bytes() == skill_path.read_bytes()
-    content = skill_path.read_text(encoding="utf-8")
-    assert "@layout" in content
-    assert "dwarf_vtable_entries" in content
-    assert "pe_reloc_code_ptrs" in content
+
+    mcp_mirror = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))
+    assert mcp_mirror == {
+        "mcpServers": {
+            "twdll": {"command": "./twdll", "args": ["mcp"]},
+            "nested": {"command": "./run", "cwd": "tools"},
+        }
+    }
+
+    # Manual drift in .mcp.json is caught and fixed by --sync from .agents/.
+    (tmp_path / ".mcp.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    rc_drift = run_fn(tmp_path, ())
+    out_drift = capsys.readouterr().out
+    assert rc_drift == 1
+    assert "[FAIL] mcp_mirror_sync" in out_drift
+    assert "edit .agents/plugins/<name>/mcp_config.json" in out_drift
 
 
 def test_check_agents_rejects_broken_sql_preset(

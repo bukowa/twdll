@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "certifi",
     "iced-x86>=1.21.0",
+    "mcp>=2.0.0,<3.0.0",
     "pefile>=2024.8.26",
     "pyelftools>=0.31",
     "pyghidra>=2.0.0",
@@ -83,6 +84,7 @@ name = "Strict one-way domain layers"
 type = "layers"
 layers = [
     "twdll.cli",
+    "twdll.mcp_server",
     "twdll.init | twdll.analyze | twdll.extract | twdll.sql",
     "twdll._ghidra",
     "twdll.database",
@@ -95,6 +97,7 @@ type = "forbidden"
 allow_indirect_imports = true
 source_modules = [
     "twdll.cli",
+    "twdll.mcp_server",
     "twdll.init",
     "twdll.analyze",
     "twdll.extract",
@@ -150,6 +153,7 @@ type = "forbidden"
 allow_indirect_imports = true
 source_modules = [
     "twdll.cli",
+    "twdll.mcp_server",
     "twdll.init",
     "twdll.analyze",
     "twdll.extract",
@@ -167,6 +171,7 @@ type = "forbidden"
 allow_indirect_imports = true
 source_modules = [
     "twdll.cli",
+    "twdll.mcp_server",
     "twdll.init",
     "twdll.analyze",
     "twdll.extract",
@@ -183,6 +188,7 @@ forbidden_modules = [
 name = "Only cli module may import typer or rich"
 type = "forbidden"
 source_modules = [
+    "twdll.mcp_server",
     "twdll.init",
     "twdll.analyze",
     "twdll.extract",
@@ -197,9 +203,28 @@ forbidden_modules = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "SQL query step never imports _ghidra"
+name = "Only mcp_server module may import mcp"
+type = "forbidden"
+allow_indirect_imports = true
+source_modules = [
+    "twdll.cli",
+    "twdll.init",
+    "twdll.analyze",
+    "twdll.extract",
+    "twdll.sql",
+    "twdll._ghidra",
+    "twdll.database",
+    "twdll.domain",
+]
+forbidden_modules = [
+    "mcp",
+]
+
+[[tool.importlinter.contracts]]
+name = "SQL query and MCP modules never import _ghidra"
 type = "forbidden"
 source_modules = [
+    "twdll.mcp_server",
     "twdll.sql",
 ]
 forbidden_modules = [

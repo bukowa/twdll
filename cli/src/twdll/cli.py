@@ -73,6 +73,7 @@ from twdll.init import (
     open_depot_console,
     status,
 )
+from twdll.mcp_server import serve_mcp
 from twdll.sql import SqlPreset, load_sql_presets, run_schema, run_sql, run_sql_preset
 
 _console = Console()
@@ -1224,6 +1225,12 @@ def sql_command(
         typer.echo(json.dumps(query_result.to_dict(), indent=2))
         return
     _render_sql_query_text(query_result, limit=limit, each=effective_each)
+
+
+@app.command("mcp")
+def mcp_command(cli_ctx: typer.Context) -> None:
+    """Run the read-only stdio MCP server exposing extracted SQLite Knowledge Bases."""
+    serve_mcp(ctx=_get_context(cli_ctx))
 
 
 @app.command("clean")
