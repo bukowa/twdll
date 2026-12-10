@@ -10,9 +10,8 @@ Run custom C++ code inside Total War: Attila's Lua engine. (Rome 2 support is fr
 
 ## Installation
 
-1. Download the latest development build: [**`libtwdll-nightly.zip`**](https://github.com/bukowa/twdll/releases/download/nightly/libtwdll-nightly.zip) (or check all releases on the [Dev Build page](https://github.com/bukowa/twdll/releases/tag/nightly))
+1. Download `libtwdll-<version>.zip` from the [latest release](https://github.com/bukowa/twdll/releases/latest) (or the [nightly build](https://github.com/bukowa/twdll/releases/tag/nightly) from master)
 2. Extract `twdll_attila.dll` into your Total War: Attila game root directory (where `Attila.exe` is located)
-3. The DLL is active and ready to be loaded by your mod script
 
 ## Usage
 
@@ -25,41 +24,36 @@ twdll = package.loadlib("twdll_attila.dll", "luaopen_twdll")()
 twdll.core.Log("Hello from C++!")
 ```
 
-> **Where to load twdll**
->
-> Load the DLL from the campaign script — `campaigns/<campaign>/scripting.lua` — exactly as the
-> test suite does (`tests/attila/pack/campaigns/main_attila/scripting.lua`). On first load twdll
-> hooks game singletons (world, campaign UI, campaign model), and those objects are only
-> constructed once a campaign world is created. Calling singleton-dependent functions any earlier
-> (e.g. from the main menu or a global script) can return `nil` or crash.
->
-> Not every function requires this: plain utilities (`twdll.core.Log`, `twdll.core.GameBuild`) and
-> functions that read fixed module offsets work regardless of where they are called. This is how
-> the current hook architecture works, not a permanent contract — it may change in the future.
+> [!IMPORTANT]
+> Load twdll from the campaign script (`campaigns/<campaign>/scripting.lua`). Most functions need
+> the campaign world to exist and can return `nil` or crash if called earlier. See the
+> [test campaign script](tests/attila/pack/campaigns/main_attila/scripting.lua) for a full example.
 
 ## Documentation
 - [Online API Documentation](https://bukowa.github.io/twdll/)
 
-> **Rome 2 support is frozen.** No code, build, or docs changes are actively made for Rome 2 —
-> the `src/rome2/`, `tests/rome2/`, and `docs/rome2/` trees are preserved as-is. Active development,
-> releases, and documentation target Attila only.
+## Security & Verification
+
+Binaries are built on public GitHub Actions runners, signed with GitHub Artifact Attestations (Sigstore), and published with SHA-256 checksums.
+
+Check that a download was built from this repo:
+```bash
+gh attestation verify libtwdll-<version>.zip --repo bukowa/twdll
+```
+
+- **Public Attestation Log:** [github.com/bukowa/twdll/attestations](https://github.com/bukowa/twdll/attestations)
+- **Multi-AV Reports:** Automated VirusTotal scans are linked on each [Release page](https://github.com/bukowa/twdll/releases).
 
 ## Disclaimer: AI-Assisted & Vibe-Coded
 
 > [!NOTE]
-> This project is heavily **vibe-coded** with extensive AI assistance. We believe in complete transparency about how this software is built.
+> This project is heavily vibe-coded with AI assistance.
 >
-> While every effort is made to inspect, review, and test reverse-engineered offsets, memory layouts, and C++ hooks against real game binaries, unintended bugs, edge cases, and side effects can and will occur.
+> Offsets, memory layouts and hooks are checked and tested against the real game binaries, but
+> bugs and side effects will happen.
 >
-> - **Bug reports, code reviews, and PRs are warmly welcome!** If you spot an issue, an incorrect offset, or a cleaner way to implement something, your contributions are greatly appreciated.
-> - **Freedom to Fork:** `twdll` is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. You have the full right and freedom to fork, modify, maintain, or rebuild this project for your own needs.
-
-## License
-
-Licensed under the **GPL-3.0** ([`LICENSE`](LICENSE)).
-
-* **The code:** The C++/Lua code, tests, and header files are GPL-3.0.
-* **The offsets & ideas:** Raw facts about the game binary (offsets, addresses, and how the engine works) aren't ours to copyright or license. You don't need permission or attribution to read the repo and use those numbers or ideas in your own projects under any license.
+> - **Bug reports, reviews and PRs are welcome.** Found a wrong offset or a cleaner way to do something? Open an issue or a PR.
+> - **Fork it if you want.** twdll is GPL-3.0, so you can fork, modify and maintain your own version.
 
 ## Development
 
@@ -161,23 +155,17 @@ Questions and ideas go in [Issues](https://github.com/bukowa/twdll/issues) or on
 3. Create git tag: `git tag v1.0.0 && git push origin v1.0.0`
 4. GitHub Actions builds and releases automatically
 
+## License
+
+Licensed under the **GPL-3.0** ([`LICENSE`](LICENSE)).
+
+* **The code:** The C++/Lua code, tests, and header files are GPL-3.0.
+* **The offsets & ideas:** Raw facts about the game binary (offsets, addresses, and how the engine works) aren't ours to copyright or license. You don't need permission or attribution to read the repo and use those numbers or ideas in your own projects under any license.
+
 ## Credits & Acknowledgements
 
-This project would not have been possible without the immense work, research, and support of many individuals, modding teams, and tool creators across the Total War and reverse-engineering communities.
+twdll builds on research and tools from the Total War modding and reverse-engineering communities.
 
-Special thanks to **Jake Armitage**, **Valerius**, **Irishbandito**, **Divide et Impera (DeI)**, **Medieval Kingdoms 1212 AD (MK1212)**, **The Dawnless Days (TDD)**, **Para Bellum**, **M2TWEOP Maintainers**, **Frodo (RPFM)**, **Taw (etwng)**, **daniu (PFM)**, **Da Modding Den**, **TW Modders Agora**, **Creative Assembly**, **Hex-Rays**, **NSA Ghidra**, **Tsuda Kageyu (MinHook)**, and the entire Total War modding community.
+Thanks to **Jake Armitage**, **Valerius**, **Irishbandito**, **Divide et Impera (DeI)**, **Medieval Kingdoms 1212 AD (MK1212)**, **The Dawnless Days (TDD)**, **Para Bellum**, **M2TWEOP Maintainers**, **Frodo (RPFM)**, **Taw (etwng)**, **daniu (PFM)**, **Da Modding Den**, **TW Modders Agora**, **Creative Assembly**, **Hex-Rays**, **NSA Ghidra**, **Tsuda Kageyu (MinHook)**, and the entire Total War modding community.
 
 See [**`CREDITS.md`**](CREDITS.md) for the full list of acknowledgements and the [**GitHub Contributors Graph**](https://github.com/bukowa/twdll/graphs/contributors).
-
-## Security & Verification
-
-All `twdll` binaries are built on public GitHub Actions runners and cryptographically signed using **GitHub Artifact Attestations (Sigstore)** with published SHA-256 checksums.
-
-### Verify Provenance & Integrity
-You can verify that your downloaded binary matches the exact open-source commit built by GitHub:
-```bash
-gh attestation verify libtwdll-nightly.zip --repo bukowa/twdll
-```
-
-- **Public Attestation Log:** [github.com/bukowa/twdll/attestations](https://github.com/bukowa/twdll/attestations)
-- **Multi-AV Reports:** Automated VirusTotal scans are linked on each [Release page](https://github.com/bukowa/twdll/releases).
