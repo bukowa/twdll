@@ -115,7 +115,12 @@ def test_verify_binary_header(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
-def test_steam_discovery_and_staging_across_os(tmp_path: Path, host_os: HostOS) -> None:
+def test_steam_discovery_and_staging_across_os(
+    tmp_path: Path, host_os: HostOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(init_mod, "_windows_registry_steam_roots", lambda: ())
+    if host_os is HostOS.WINDOWS:
+        monkeypatch.setattr(init_mod, "default_steam_roots", lambda *_: ())
     workspace_root = tmp_path / "workspace"
     workspace_root.mkdir()
     home_dir = tmp_path / "home"
