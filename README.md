@@ -24,7 +24,13 @@ Load twdll from the campaign script (`campaigns/<campaign>/scripting.lua`). Most
 the campaign world to exist and can return `nil` or crash if called earlier. The
 [test campaign script](tests/attila/pack/campaigns/main_attila/scripting.lua) is a full example.
 
-**API reference: [bukowa.github.io/twdll](https://bukowa.github.io/twdll/)** · [Changelog](CHANGELOG.md) · [Discord](https://discord.gg/6vm2M94vhX)
+### Documentation
+
+- [API reference](https://bukowa.github.io/twdll/): every function twdll adds to Lua
+- [Changelog](CHANGELOG.md): what changed in each release
+- [Discord](https://discord.gg/6vm2M94vhX): questions and help
+
+### Verifying downloads
 
 Binaries are built on public GitHub Actions runners, signed with GitHub Artifact Attestations
 (Sigstore), and published with SHA-256 checksums. To check that a download was built from this repo:
