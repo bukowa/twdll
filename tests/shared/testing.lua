@@ -553,6 +553,14 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 10c: twdll.tweakers EnableShadowSplitFix
+        -- ======================================================
+        test("Test 10c: EnableShadowSplitFix", function(t)
+            t:assert_eq(twdll.tweakers.EnableShadowSplitFix(true), true, "EnableShadowSplitFix(true) hooked")
+            t:assert_eq(twdll.tweakers.EnableShadowSplitFix(false), true, "EnableShadowSplitFix(false) removed")
+        end)
+
+        -- ======================================================
         -- TEST 11: REGION_SCRIPT_INTERFACE methods
         -- ======================================================
         test("Test 11: REGION_SCRIPT_INTERFACE methods", function(t)

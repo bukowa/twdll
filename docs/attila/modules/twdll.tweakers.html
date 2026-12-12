@@ -136,6 +136,10 @@ twdll.tweakers.terrain_override_season.value = <span class="number">3</span>  <s
 	<td class="summary">Dumps all registered engine tweakers from the global registry to twdll.log.</td>
 	</tr>
 	<tr>
+	<td class="name" nowrap><a href="#EnableShadowSplitFix">EnableShadowSplitFix ([enabled=true])</a></td>
+	<td class="summary">Fixes the sun's shadows flickering and "retreating" at low frame rates (campaign and battle).</td>
+	</tr>
+	<tr>
 	<td class="name" nowrap><a href="#Find">Find (name)</a></td>
 	<td class="summary">Finds an engine tweaker object by name.</td>
 	</tr>
@@ -160,20 +164,20 @@ twdll.tweakers.terrain_override_season.value = <span class="number">3</span>  <s
 	<td class="summary">Source code filename in the CA repository where this tweaker was defined.</td>
 	</tr>
 	<tr>
-	<td class="name" nowrap><a href="#GetFloat">GetFloat (name)</a></td>
-	<td class="summary">Gets the float value of an engine tweaker by name.</td>
-	</tr>
-	<tr>
 	<td class="name" nowrap><a href="#GetFloat">GetFloat ()</a></td>
 	<td class="summary">Gets the current float value of the tweaker.</td>
 	</tr>
 	<tr>
-	<td class="name" nowrap><a href="#GetInt">GetInt ()</a></td>
-	<td class="summary">Gets the current integer value of the tweaker.</td>
+	<td class="name" nowrap><a href="#GetFloat">GetFloat (name)</a></td>
+	<td class="summary">Gets the float value of an engine tweaker by name.</td>
 	</tr>
 	<tr>
 	<td class="name" nowrap><a href="#GetInt">GetInt (name)</a></td>
 	<td class="summary">Gets the integer value of an engine tweaker by name.</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#GetInt">GetInt ()</a></td>
+	<td class="summary">Gets the current integer value of the tweaker.</td>
 	</tr>
 	<tr>
 	<td class="name" nowrap><a href="#GetLine">GetLine ()</a></td>
@@ -208,20 +212,20 @@ twdll.tweakers.terrain_override_season.value = <span class="number">3</span>  <s
 	<td class="summary">Sets the boolean value of an engine tweaker with state rollback on teardown.</td>
 	</tr>
 	<tr>
-	<td class="name" nowrap><a href="#SetFloat">SetFloat (name, value)</a></td>
-	<td class="summary">Sets the float value of an engine tweaker with state rollback on teardown.</td>
-	</tr>
-	<tr>
 	<td class="name" nowrap><a href="#SetFloat">SetFloat (value)</a></td>
 	<td class="summary">Sets the float value of the tweaker with state rollback on teardown.</td>
 	</tr>
 	<tr>
-	<td class="name" nowrap><a href="#SetInt">SetInt (value)</a></td>
-	<td class="summary">Sets the integer value of the tweaker with state rollback on teardown.</td>
+	<td class="name" nowrap><a href="#SetFloat">SetFloat (name, value)</a></td>
+	<td class="summary">Sets the float value of an engine tweaker with state rollback on teardown.</td>
 	</tr>
 	<tr>
 	<td class="name" nowrap><a href="#SetInt">SetInt (name, value)</a></td>
 	<td class="summary">Sets the integer value of an engine tweaker with state rollback on teardown.</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#SetInt">SetInt (value)</a></td>
+	<td class="summary">Sets the integer value of the tweaker with state rollback on teardown.</td>
 	</tr>
 	<tr>
 	<td class="name" nowrap><a href="#SetRawValue">SetRawValue (value)</a></td>
@@ -261,6 +265,47 @@ twdll.tweakers.terrain_override_season.value = <span class="number">3</span>  <s
     <h3>Usage:</h3>
     <ul>
         <pre class="example">twdll.tweakers.<span class="function-name">Dump</span>()</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "EnableShadowSplitFix"></a>
+    <strong>EnableShadowSplitFix ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Fixes the sun's shadows flickering and "retreating" at low frame rates (campaign and battle). </p>
+
+<p>The game spreads its shadow cascades over the depth range the last depth analysis measured, which is
+read back a few frames late, and takes a new range only while the camera moves: at a low frame rate
+the cascades fit a view several frames old (the near shadows flicker while zooming), and once the
+camera stops they keep a range measured before the stop until it moves again. With the fix, while the
+camera has moved in the last few frames the range is taken every frame and widened to what the
+cameras of those frames saw; a still camera gets the game's own behaviour, with a range measured at
+that camera. Display only, safe in multiplayer. Restored when the last Lua state using twdll closes.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to apply the fix, false for the game's behaviour
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true when the requested state is in place, false if hooking failed, nil if
+the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example">twdll.tweakers.<span class="function-name">EnableShadowSplitFix</span>(<span class="keyword">true</span>)</pre>
     </ul>
 
 </dd>
@@ -405,33 +450,6 @@ t.value = <span class="number">30</span></pre>
 </dd>
     <dt>
     <a name = "GetFloat"></a>
-    <strong>GetFloat (name)</strong>
-    </dt>
-    <dd>
-    Gets the float value of an engine tweaker by name.
-
-
-    <h3>Parameters:</h3>
-    <ul>
-        <li><span class="parameter">name</span>
-            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
-         tweaker name
-        </li>
-    </ul>
-
-    <h3>Returns:</h3>
-    <ol>
-
-           <span class="types"><span class="type">number</span> or <span class="type">nil</span></span>
-        current float value, or nil if not found
-    </ol>
-
-
-
-
-</dd>
-    <dt>
-    <a name = "GetFloat"></a>
     <strong>GetFloat ()</strong>
     </dt>
     <dd>
@@ -451,19 +469,26 @@ t.value = <span class="number">30</span></pre>
 
 </dd>
     <dt>
-    <a name = "GetInt"></a>
-    <strong>GetInt ()</strong>
+    <a name = "GetFloat"></a>
+    <strong>GetFloat (name)</strong>
     </dt>
     <dd>
-    Gets the current integer value of the tweaker.
+    Gets the float value of an engine tweaker by name.
 
 
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">name</span>
+            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
+         tweaker name
+        </li>
+    </ul>
 
     <h3>Returns:</h3>
     <ol>
 
-           <span class="types"><span class="type">integer</span></span>
-        current integer value
+           <span class="types"><span class="type">number</span> or <span class="type">nil</span></span>
+        current float value, or nil if not found
     </ol>
 
 
@@ -491,6 +516,26 @@ t.value = <span class="number">30</span></pre>
 
            <span class="types"><span class="type">integer</span> or <span class="type">nil</span></span>
         current value, or nil if not found
+    </ol>
+
+
+
+
+</dd>
+    <dt>
+    <a name = "GetInt"></a>
+    <strong>GetInt ()</strong>
+    </dt>
+    <dd>
+    Gets the current integer value of the tweaker.
+
+
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">integer</span></span>
+        current integer value
     </ol>
 
 
@@ -684,6 +729,33 @@ t.value = <span class="number">30</span></pre>
 </dd>
     <dt>
     <a name = "SetFloat"></a>
+    <strong>SetFloat (value)</strong>
+    </dt>
+    <dd>
+    Sets the float value of the tweaker with state rollback on teardown.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">value</span>
+            <span class="types"><span class="type">number</span></span>
+         new float value
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span></span>
+        true on success
+    </ol>
+
+
+
+
+</dd>
+    <dt>
+    <a name = "SetFloat"></a>
     <strong>SetFloat (name, value)</strong>
     </dt>
     <dd>
@@ -714,18 +786,22 @@ t.value = <span class="number">30</span></pre>
 
 </dd>
     <dt>
-    <a name = "SetFloat"></a>
-    <strong>SetFloat (value)</strong>
+    <a name = "SetInt"></a>
+    <strong>SetInt (name, value)</strong>
     </dt>
     <dd>
-    Sets the float value of the tweaker with state rollback on teardown.
+    Sets the integer value of an engine tweaker with state rollback on teardown.
 
 
     <h3>Parameters:</h3>
     <ul>
+        <li><span class="parameter">name</span>
+            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
+         tweaker name
+        </li>
         <li><span class="parameter">value</span>
-            <span class="types"><span class="type">number</span></span>
-         new float value
+            <span class="types"><span class="type">integer</span></span>
+         new integer value
         </li>
     </ul>
 
@@ -750,37 +826,6 @@ t.value = <span class="number">30</span></pre>
 
     <h3>Parameters:</h3>
     <ul>
-        <li><span class="parameter">value</span>
-            <span class="types"><span class="type">integer</span></span>
-         new integer value
-        </li>
-    </ul>
-
-    <h3>Returns:</h3>
-    <ol>
-
-           <span class="types"><span class="type">boolean</span></span>
-        true on success
-    </ol>
-
-
-
-
-</dd>
-    <dt>
-    <a name = "SetInt"></a>
-    <strong>SetInt (name, value)</strong>
-    </dt>
-    <dd>
-    Sets the integer value of an engine tweaker with state rollback on teardown.
-
-
-    <h3>Parameters:</h3>
-    <ul>
-        <li><span class="parameter">name</span>
-            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
-         tweaker name
-        </li>
         <li><span class="parameter">value</span>
             <span class="types"><span class="type">integer</span></span>
          new integer value

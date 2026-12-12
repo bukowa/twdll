@@ -147,7 +147,11 @@ void push_tweaker(lua_State* L, twdll::TW_ITweaker* tweaker) {
     l_setmetatable(L, -2);
 }
 
+void remove_shadow_split_fix();
+
 void uninstall_tweakers() {
+    remove_shadow_split_fix();
+
     if (!g_tweaker_snapshots.empty()) {
         Log("[twdll] Restoring %zu tweakers to vanilla defaults...", g_tweaker_snapshots.size());
         for (auto& pair : g_tweaker_snapshots) {
@@ -907,6 +911,47 @@ static int Mod_SetBool(lua_State* L) {
     return 1;
 }
 
+bool shadow_split_fix_available();
+bool install_shadow_split_fix();
+void remove_shadow_split_fix();
+
+/***
+Fixes the sun's shadows flickering and "retreating" at low frame rates (campaign and battle).
+
+The game spreads its shadow cascades over the depth range the last depth analysis measured, which is
+read back a few frames late, and takes a new range only while the camera moves: at a low frame rate
+the cascades fit a view several frames old (the near shadows flicker while zooming), and once the
+camera stops they keep a range measured before the stop until it moves again. With the fix, while the
+camera has moved in the last few frames the range is taken every frame and widened to what the
+cameras of those frames saw; a still camera gets the game's own behaviour, with a range measured at
+that camera. Display only, safe in multiplayer. Restored when the last Lua state using twdll closes.
+@function EnableShadowSplitFix
+@tparam[opt=true] boolean enabled true to apply the fix, false for the game's behaviour
+@treturn boolean|nil true when the requested state is in place, false if hooking failed, nil if
+the code was not found in this game build
+@usage
+twdll.tweakers.EnableShadowSplitFix(true)
+*/
+static int EnableShadowSplitFix(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!shadow_split_fix_available()) {
+        Log("[twdll] EnableShadowSplitFix: code not found - the game's shadow splits");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_shadow_split_fix();
+        Log("[twdll] EnableShadowSplitFix: %s", ok ? "on" : "hook failed - the game's shadow splits");
+    } else {
+        remove_shadow_split_fix();
+        Log("[twdll] EnableShadowSplitFix: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
 extern const luaL_Reg tweaker_functions[] = {
     {"Find",     Find},
     {"GetList",  GetList},
@@ -917,6 +962,7 @@ extern const luaL_Reg tweaker_functions[] = {
     {"SetFloat", Mod_SetFloat},
     {"GetBool",  Mod_GetBool},
     {"SetBool",  Mod_SetBool},
+    {"EnableShadowSplitFix", EnableShadowSplitFix},
     {nullptr,    nullptr}
 };
 
