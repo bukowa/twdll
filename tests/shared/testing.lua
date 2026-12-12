@@ -456,6 +456,14 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7b: twdll.world EnableAiRecruitInArmyRegion on / off
+        -- ======================================================
+        test("Test 7b: EnableAiRecruitInArmyRegion", function(t)
+            t:assert_eq(twdll.world.EnableAiRecruitInArmyRegion(true), true, "EnableAiRecruitInArmyRegion(true) -> true")
+            t:assert_eq(twdll.world.EnableAiRecruitInArmyRegion(false), false, "EnableAiRecruitInArmyRegion(false) -> false")
+        end)
+
+        -- ======================================================
         -- TEST 8: game:add_unit_to_force — add 80 units to every army
         -- ======================================================
         test("Test 8: game:add_unit_to_force (add 80 to our armies)", function(t)
@@ -534,6 +542,22 @@ local function run_twdll_tests()
             else
                 t:assert(false, "GetBattleInfo unexpected type " .. type(info))
             end
+        end)
+
+        -- ======================================================
+        -- TEST 10b: twdll.battle EnableBuildingScale (inert outside a battle)
+        -- ======================================================
+        test("Test 10b: EnableBuildingScale", function(t)
+            t:assert_eq(twdll.battle.EnableBuildingScale(true), true, "EnableBuildingScale(true) patched")
+            t:assert_eq(twdll.battle.EnableBuildingScale(false), true, "EnableBuildingScale(false) restored")
+        end)
+
+        -- ======================================================
+        -- TEST 10c: twdll.tweakers EnableShadowSplitFix
+        -- ======================================================
+        test("Test 10c: EnableShadowSplitFix", function(t)
+            t:assert_eq(twdll.tweakers.EnableShadowSplitFix(true), true, "EnableShadowSplitFix(true) hooked")
+            t:assert_eq(twdll.tweakers.EnableShadowSplitFix(false), true, "EnableShadowSplitFix(false) removed")
         end)
 
         -- ======================================================

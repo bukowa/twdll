@@ -475,14 +475,33 @@ struct TW_CaiFaction {
     TW_Faction* m_faction;     // 0xEC
 };
 
+// CAI_REGION +0x04: link object; +0x04 of the link is the CAI faction that owns the region
+struct TW_CaiRegionOwnerLink {
+    void*          _vptr;    // 0x00
+    TW_CaiFaction* m_owner;  // 0x04
+};
+
 struct TW_CaiRegion {
-    char        pad_00[0x114];
-    const char* m_settlement_key; // 0x114
+    char                   pad_00[0x4];
+    TW_CaiRegionOwnerLink* m_owner_link;     // 0x04
+    char                   pad_08[0x10C];
+    const char*            m_settlement_key; // 0x114
 };
 
 struct TW_CaiSettlement {
     char          pad_00[0x10];
     TW_CaiRegion* m_cai_region;   // 0x10
+};
+
+// CAI resource mobile: an army, navy or agent the campaign AI controls
+struct TW_CaiResourceMobile {
+    void*          _vptr;           // 0x00
+    TW_CaiFaction* m_owner;         // 0x04
+    void*          m_location_vptr; // 0x08  start of the embedded location
+    uint32_t       m_position;      // 0x0C  (uint16_t x, uint16_t y)
+    TW_CaiRegion*  m_region;        // 0x10  CAI region the mobile stands in
+    char           pad_14[0x30];
+    uint32_t       m_id;            // 0x44  CAI resource id
 };
 
 // EMPIREBATTLE::LAND_STATS — live battle statistics (embedded in UNIT via LAND_STATS_MANAGER)
@@ -515,6 +534,14 @@ struct TW_VectorNcc {
     const T& operator[](int idx) const { return m_elements[idx]; }
 };
 
+// CAI faction-province: one faction's view of one province (recruitment province candidate)
+struct TW_CaiFactionProvince {
+    char                        pad_00[0x98];
+    TW_CaiRegion*               m_main_region;  // 0x98  first region (usually the capital)
+    void*                       m_regions_vptr; // 0x9C
+    TW_VectorNcc<TW_CaiRegion*> m_regions;      // 0xA0  every region of the province, any owner
+};
+
 // EMPIREBATTLE::ENTITY
 struct TW_BattleEntity {
     char     pad_00[0x70C];
@@ -541,9 +568,11 @@ struct TW_BattleScriptUnit {
 // EMPIREBATTLE::BATTLE_UI_UNIT
 struct TW_BattleUIUnit {
     char           pad_00[0xC0];
-    uint32_t       m_num_men_initial; // 0xC0
-    char           pad_C4[0x18];
-    uint32_t       m_num_men;         // 0xDC
+    uint32_t       m_num_men_initial;      // 0xC0  full unit size (battle setup m_full_unit_size_xp)
+    char           pad_C4[0x8];
+    uint32_t       m_num_engines_initial;  // 0xCC
+    char           pad_D0[0xC];
+    uint32_t       m_num_men;              // 0xDC  living men
     char           pad_E0[0x58];
     TW_BattleUnit* m_unit;            // 0x138
 };
@@ -568,6 +597,66 @@ struct TW_BattleHealthBar {
     char             pad_00[0x58];
     TW_BattleUIUnit* m_unit;                 // 0x58
     bool             m_is_using_hit_points;  // 0x5C
+};
+
+// EMPIREUTILITY::DOOR_TRANSFORM (not read)
+struct TW_DoorTransform;
+
+// EMPIREUTILITY::BATTLEFIELD_BUILDING_INFO
+struct TW_BattlefieldBuildingInfo {
+    TW_VectorNcc<TW_DoorTransform> m_door_transforms;  // 0x0
+};
+
+// EMPIREUTILITY::BATTLEFIELD_BUILDING — one entry of a battle map's building list
+struct TW_BattlefieldBuilding {
+    char                       pad_00[0x40];
+    float                      m_scale[3];                   // 0x40  read from the map; the game never applies it
+    char                       pad_4C[0x30];
+    TW_BattlefieldBuildingInfo m_battlefield_building_info;  // 0x7C
+
+    // BUILDING points at the entry's info member, not at the entry.
+    static const TW_BattlefieldBuilding* from_info(const TW_BattlefieldBuildingInfo* info) {
+        return reinterpret_cast<const TW_BattlefieldBuilding*>(
+            reinterpret_cast<const char*>(info) - offsetof(TW_BattlefieldBuilding, m_battlefield_building_info));
+    }
+};
+
+// EMPIREBATTLE::BUILDING — selected fields
+struct TW_BattleBuilding {
+    char                              pad_00[0x38];
+    const TW_BattlefieldBuildingInfo* m_battlefield_building_info;  // 0x38  inside its map entry
+    char                              pad_3C[0x38];
+    float                             m_world_matrix[16];           // 0x74  MATRIX_44, row-major, translation in column 3
+};
+
+// EMPIREBATTLE::BUILDING_LITE: the simple building the game makes for a map building outside the
+// playable area (or marked lite).
+struct TW_BattleBuildingLite {
+    char  pad_00[0x2C];
+    float m_world_matrix[16];  // 0x2C  MATRIX_44, row-major, translation in column 3
+};
+
+// SHADOW_MAP_VIEW — the fields of its cascade range update (fns 0x11794320 / 0x11794430 / 0x11784c00)
+struct TW_ShadowMapView {
+    char  pad_00[0x58];
+    void* m_view_context;      // 0x58  vfunc 0x28 gives the main camera
+    char  pad_5C[0xC39 - 0x5C];
+    bool  m_force_static;      // 0xC39 a teleport: the static splits (camera near .. far), not the analysis
+    char  pad_C3A[2];
+    float m_range_min;         // 0xC3C the depth analysis's min view depth taken (0: none yet)
+    float m_range_max;         // 0xC40 its max, times shadow_split_enlargement_safe_zone
+};
+
+// The camera's frustum snapshot (camera vfunc 0xe8, 0x194 bytes; copied by fn 0x117187e0). A point at
+// NDC (x, y) and view depth d (fn 0x116a6d40): eye + (forward + right * x + up * y) * d / |forward|.
+struct TW_CameraFrustum {
+    char  pad_00[0x60];
+    float m_eye[3];            // 0x60
+    char  pad_6C[0x144 - 0x6C];
+    float m_right[3];          // 0x144 the half width at unit depth
+    float m_up[3];             // 0x150 the half height at unit depth
+    float m_forward[3];        // 0x15C
+    char  pad_168[0x194 - 0x168];
 };
 
 struct TW_ReinforcementsManager {
@@ -838,6 +927,13 @@ TW_ASSERT_OFFSET(TW_CaiFaction,    m_num_regions,           0xA4);
 TW_ASSERT_OFFSET(TW_CaiFaction,    m_faction,               0xEC);
 TW_ASSERT_OFFSET(TW_CaiRegion,     m_settlement_key,        0x114);
 TW_ASSERT_OFFSET(TW_CaiSettlement, m_cai_region,            0x10);
+TW_ASSERT_OFFSET(TW_CaiRegionOwnerLink, m_owner,       0x04);
+TW_ASSERT_OFFSET(TW_CaiRegion,          m_owner_link,  0x04);
+TW_ASSERT_OFFSET(TW_CaiResourceMobile,  m_owner,       0x04);
+TW_ASSERT_OFFSET(TW_CaiResourceMobile,  m_region,      0x10);
+TW_ASSERT_OFFSET(TW_CaiResourceMobile,  m_id,          0x44);
+TW_ASSERT_OFFSET(TW_CaiFactionProvince, m_main_region, 0x98);
+TW_ASSERT_OFFSET(TW_CaiFactionProvince, m_regions,     0xA0);
 TW_ASSERT_OFFSET(TW_LandStats,     charge_bonus,            0x38);
 TW_ASSERT_OFFSET(TW_LandStats,     morale,                  0x44);
 TW_ASSERT_OFFSET(TW_LandStats,     melee_attack,            0x48);
@@ -854,6 +950,21 @@ TW_ASSERT_OFFSET(TW_UnitCardUpdateInfo,     percent_men_left,        0x8);
 TW_ASSERT_OFFSET(TW_BattleLandUnitCardStyle, m_unit,                 0xAC);
 TW_ASSERT_OFFSET(TW_BattleHealthBar,        m_unit,                  0x58);
 TW_ASSERT_OFFSET(TW_BattleHealthBar,        m_is_using_hit_points,   0x5C);
+static_assert(sizeof(TW_BattlefieldBuilding) == 0x88, "TW_BattlefieldBuilding size must be 0x88");
+TW_ASSERT_OFFSET(TW_BattlefieldBuilding,    m_scale,                     0x40);
+TW_ASSERT_OFFSET(TW_BattlefieldBuilding,    m_battlefield_building_info, 0x7C);
+TW_ASSERT_OFFSET(TW_BattleBuilding,         m_battlefield_building_info, 0x38);
+TW_ASSERT_OFFSET(TW_BattleBuilding,         m_world_matrix,              0x74);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_view_context,              0x58);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_force_static,              0xC39);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_range_min,                 0xC3C);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_range_max,                 0xC40);
+static_assert(sizeof(TW_CameraFrustum) == 0x194, "TW_CameraFrustum size must be 0x194");
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_eye,                       0x60);
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_right,                     0x144);
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_up,                        0x150);
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_forward,                   0x15C);
+TW_ASSERT_OFFSET(TW_BattleBuildingLite,     m_world_matrix,              0x2C);
 TW_ASSERT_OFFSET(TW_FamilyMember,    mother,                  0x18);
 TW_ASSERT_OFFSET(TW_FamilyMember,    father,                  0x1C);
 TW_ASSERT_OFFSET(TW_OneToOneLink<TW_Character>, m_link_node,  0x04);
