@@ -636,6 +636,29 @@ struct TW_BattleBuildingLite {
     float m_world_matrix[16];  // 0x2C  MATRIX_44, row-major, translation in column 3
 };
 
+// SHADOW_MAP_VIEW — the fields of its cascade range update (fns 0x11794320 / 0x11794430 / 0x11784c00)
+struct TW_ShadowMapView {
+    char  pad_00[0x58];
+    void* m_view_context;      // 0x58  vfunc 0x28 gives the main camera
+    char  pad_5C[0xC39 - 0x5C];
+    bool  m_force_static;      // 0xC39 a teleport: the static splits (camera near .. far), not the analysis
+    char  pad_C3A[2];
+    float m_range_min;         // 0xC3C the depth analysis's min view depth taken (0: none yet)
+    float m_range_max;         // 0xC40 its max, times shadow_split_enlargement_safe_zone
+};
+
+// The camera's frustum snapshot (camera vfunc 0xe8, 0x194 bytes; copied by fn 0x117187e0). A point at
+// NDC (x, y) and view depth d (fn 0x116a6d40): eye + (forward + right * x + up * y) * d / |forward|.
+struct TW_CameraFrustum {
+    char  pad_00[0x60];
+    float m_eye[3];            // 0x60
+    char  pad_6C[0x144 - 0x6C];
+    float m_right[3];          // 0x144 the half width at unit depth
+    float m_up[3];             // 0x150 the half height at unit depth
+    float m_forward[3];        // 0x15C
+    char  pad_168[0x194 - 0x168];
+};
+
 struct TW_ReinforcementsManager {
     void*         m_battle_env;                    // 0x0
     bool          m_debug_draw;                    // 0x4
@@ -932,6 +955,15 @@ TW_ASSERT_OFFSET(TW_BattlefieldBuilding,    m_scale,                     0x40);
 TW_ASSERT_OFFSET(TW_BattlefieldBuilding,    m_battlefield_building_info, 0x7C);
 TW_ASSERT_OFFSET(TW_BattleBuilding,         m_battlefield_building_info, 0x38);
 TW_ASSERT_OFFSET(TW_BattleBuilding,         m_world_matrix,              0x74);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_view_context,              0x58);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_force_static,              0xC39);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_range_min,                 0xC3C);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_range_max,                 0xC40);
+static_assert(sizeof(TW_CameraFrustum) == 0x194, "TW_CameraFrustum size must be 0x194");
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_eye,                       0x60);
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_right,                     0x144);
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_up,                        0x150);
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_forward,                   0x15C);
 TW_ASSERT_OFFSET(TW_BattleBuildingLite,     m_world_matrix,              0x2C);
 TW_ASSERT_OFFSET(TW_FamilyMember,    mother,                  0x18);
 TW_ASSERT_OFFSET(TW_FamilyMember,    father,                  0x1C);
