@@ -1169,93 +1169,7 @@ static int EnableThirdSkillLevelPip(lua_State* L) {
     return 1;
 }
 
-// ---- Character attribute level 0 ------------------------------------------------------
-// The character attribute level getter computes base + bonus values and clamps the result to at
-// least 1 ("mov ecx, 1 / cmp eax, ecx / cmovl eax, ecx"), in two variants. While enabled, the
-// minimum is 0, so a character's Command / Authority / Governance can be 0 (base values from
-// agent_to_agent_attributes.default_value, effects keyed by attribute_level 0).
-namespace {
-constexpr uintptr_t kAttrClampImmA = 10;     // imm32 of "mov ecx, imm" inside ATTR_CLAMP_A_SIG
-constexpr uintptr_t kAttrClampImmB = 1;      // same for ATTR_CLAMP_B_SIG
-uint8_t g_attr_clamp_orig_a = 1;
-uint8_t g_attr_clamp_orig_b = 1;
-bool    g_attr_level0_on = false;
-
-bool write_attr_clamp(uintptr_t addr, uint8_t value) {
-    uint8_t* p = reinterpret_cast<uint8_t*>(addr);
-    DWORD old_protect = 0;
-    if (!VirtualProtect(p, 1, PAGE_EXECUTE_READWRITE, &old_protect)) {
-        Log("[twdll] AllowAttributeLevelZero: VirtualProtect failed (%lu)", GetLastError());
-        return false;
-    }
-    *p = value;
-    VirtualProtect(p, 1, old_protect, &old_protect);
-    FlushInstructionCache(GetCurrentProcess(), p, 1);
-    return true;
-}
-
-bool install_attr_level0() {
-    if (g_attr_level0_on) return true;
-    uint8_t* a = reinterpret_cast<uint8_t*>(g_attr_clamp_a_addr + kAttrClampImmA);
-    uint8_t* b = reinterpret_cast<uint8_t*>(g_attr_clamp_b_addr + kAttrClampImmB);
-    if (a[-1] != 0xB9 || b[-1] != 0xB9) {
-        Log("[twdll] AllowAttributeLevelZero: mov ecx, imm not found at the patch sites - not patched");
-        return false;
-    }
-    g_attr_clamp_orig_a = *a;
-    g_attr_clamp_orig_b = *b;
-    if (!write_attr_clamp(g_attr_clamp_a_addr + kAttrClampImmA, 0)) return false;
-    if (!write_attr_clamp(g_attr_clamp_b_addr + kAttrClampImmB, 0)) {
-        write_attr_clamp(g_attr_clamp_a_addr + kAttrClampImmA, g_attr_clamp_orig_a);
-        return false;
-    }
-    g_attr_level0_on = true;
-    return true;
-}
-
-void remove_attr_level0() {
-    if (!g_attr_level0_on) return;
-    write_attr_clamp(g_attr_clamp_a_addr + kAttrClampImmA, g_attr_clamp_orig_a);
-    write_attr_clamp(g_attr_clamp_b_addr + kAttrClampImmB, g_attr_clamp_orig_b);
-    g_attr_level0_on = false;
-    Log("[twdll] AllowAttributeLevelZero: attribute level minimum restored to 1");
-}
-} // namespace
-
-/***
-Lets character attributes (Command, Authority, Governance: the DB keys authority, zeal and
-subterfuge) reach level 0. The engine computes a character's attribute level as the base value
-plus bonus values and clamps it to at least 1; while enabled the minimum is 0. Base values come
-from agent_to_agent_attributes.default_value (and the saved character), and effects can use
-attribute_level 0 rows in campaign_character_attribute_effects. Existing characters keep their
-saved base values. Removed on Lua teardown; call it again on every campaign load. It changes
-campaign state, so in multiplayer every player must enable it.
-@function AllowAttributeLevelZero
-@tparam[opt=true] boolean enabled true to allow level 0, false for vanilla behaviour (minimum 1)
-@treturn boolean|nil true if level 0 is now allowed, false if it is off, nil if the code was not found in this game build
-@usage
-twdll.world.AllowAttributeLevelZero()
-*/
-static int AllowAttributeLevelZero(lua_State* L) {
-    bool enable = true;
-    if (l_type(L, 1) == LUA_TBOOLEAN) enable = l_tobool(L, 1);
-    if (!g_attr_clamp_a_addr || !g_attr_clamp_b_addr) {
-        Log("[twdll] AllowAttributeLevelZero: signature not resolved");
-        l_pushnil(L);
-        return 1;
-    }
-    if (enable) {
-        const bool ok = install_attr_level0();
-        Log("[twdll] AllowAttributeLevelZero: %s", ok ? "enabled" : "patch failed - vanilla behaviour kept");
-    } else {
-        remove_attr_level0();
-    }
-    l_pushboolean(L, g_attr_level0_on);
-    return 1;
-}
-
 extern const luaL_Reg world_functions[] = {
-    {"AllowAttributeLevelZero",     AllowAttributeLevelZero},
     {"EnableThirdSkillLevelPip",    EnableThirdSkillLevelPip},
     {"ProtectGovernorsOnRegionTrade", ProtectGovernorsOnRegionTrade},
     {"EnableAiRecruitInArmyRegion", EnableAiRecruitInArmyRegion},
@@ -1309,7 +1223,6 @@ void uninstall_world_hook() {
     remove_governor_hooks();
     remove_army_region_recruit();
     remove_skill_pip3();
-    remove_attr_level0();
 
     if (world_ctor_addr) {
         MH_DisableHook(reinterpret_cast<void*>(world_ctor_addr));
