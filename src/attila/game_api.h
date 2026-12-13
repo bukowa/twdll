@@ -146,6 +146,9 @@ extern uintptr_t g_update_card_info_addr;
 extern uintptr_t g_unit_behaviour_states_update_addr;
 extern uintptr_t g_unit_is_behaviour_allowed_addr;
 
+// UIDLL::BattleHealthBar value setter (current, max)
+extern uintptr_t g_battle_health_bar_set_values_addr;
+
 // UIDLL::BattleHealthBar::OnUpdatePulse entry point
 extern uintptr_t g_battle_health_bar_on_update_pulse_addr;
 

@@ -52,8 +52,26 @@ static bool g_unit_card_hit_points = false; // EnableUnitCardHitPoints
 
 typedef void(__thiscall* t_calc_hit_points)(TW_BattleUnit* self, uint32_t* current, uint32_t* max);
 
+typedef void(__thiscall* t_health_bar_set_values)(TW_BattleHealthBar* self, float current, float max);
+
+static bool  battle_model_readable_from_ui();
+static float unit_hit_point_fraction(const TW_BattleUIUnit* ui_unit);
+
+// The bar on a unit's flag (unit_ID layout, BattleHealthBar with use_hit_points = false) shows the
+// men count: SetValues(men alive, full unit size). With EnableUnitCardHitPoints it is given the
+// same value as the unit card (unit_hit_point_fraction) through the game's own setter, on a 0..1000
+// scale; the game keeps animating the fill. While the battle model is owned by the simulation thread
+// the game's update does nothing, and neither does this.
 static void __fastcall HookedBattleHealthBarOnUpdatePulse(TW_BattleHealthBar* self, void* /*edx*/, int a2) {
-    if (self && self->m_unit && self->m_unit->m_num_men_initial == 1) {
+    if (g_unit_card_hit_points && self && self->m_unit && g_battle_health_bar_set_values_addr) {
+        if (!battle_model_readable_from_ui()) return;
+        const float fraction = unit_hit_point_fraction(self->m_unit);
+        if (fraction >= 0.0f) {
+            reinterpret_cast<t_health_bar_set_values>(g_battle_health_bar_set_values_addr)(self, fraction * 1000.0f, 1000.0f);
+            return;
+        }
+    }
+    if (g_sme_health_bars && self && self->m_unit && self->m_unit->m_num_men_initial == 1) {
         self->m_is_using_hit_points = true;
     }
     orig_battle_health_bar_on_update_pulse(self, a2);
@@ -239,7 +257,7 @@ static bool sync_card_hooks() {
     bool ok = true;
     if (g_sme_health_bars || g_unit_card_hit_points) ok = install_update_info_hook() && ok;
     else uninstall_update_info_hook();
-    if (g_sme_health_bars) ok = install_health_bar_hook() && ok;
+    if (g_sme_health_bars || g_unit_card_hit_points) ok = install_health_bar_hook() && ok;
     else uninstall_health_bar_hook();
     return ok;
 }
@@ -505,7 +523,9 @@ hit points over their full hit points, times living men over full unit size, plu
 artillery pieces' hit points for artillery units. Wounded men lower the bar as well as dead
 ones; a unit that starts the battle under strength starts below a full bar, as before. Mount
 hit points are not counted (the game's own hit-point bar leaves them out too). The bar's
-colour and its "Health" tooltip percentage follow the new value.
+colour and its "Health" tooltip percentage follow the new value. The health bar on the unit's
+flag (the unit_ID banner, which showed men alive over full unit size) gets the same value, so
+the flag and the card always agree.
 
 Display only: nothing in the battle simulation changes, so it is safe in multiplayer.
 While the battle model is busy on the simulation thread the card keeps the value it shows.
@@ -524,7 +544,7 @@ static int EnableUnitCardHitPoints(lua_State* L) {
     if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) {
         enable = l_tobool(L, 1);
     }
-    if (enable && (!g_update_card_info_addr || !g_battle_health_bar_on_update_pulse_addr || !g_unit_calc_engine_hit_points_addr)) {
+    if (enable && (!g_update_card_info_addr || !g_battle_health_bar_on_update_pulse_addr || !g_battle_health_bar_set_values_addr || !g_unit_calc_engine_hit_points_addr)) {
         Log("[twdll] EnableUnitCardHitPoints: game functions not found - vanilla unit card bars kept");
         l_pushnil(L);
         return 1;

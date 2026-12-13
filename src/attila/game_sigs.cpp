@@ -49,6 +49,11 @@
 // the tail-jump target of BATTLE_UI_UNIT::can_use_behaviour_this_battle (the button is built only
 // when every selected unit passes it). Hooked by battle.EnableGuardModeToggle.
 #define UNIT_IS_BEHAVIOUR_ALLOWED_SIG "8B 54 24 04 B8 01 00 00 00 56 8B F1 8B CA 83 E1 1F C1 EA 05 D3 E0 85 84 96 E0 1F 00 00 5E 0F 95 C0 C2 04 00"
+// UIDLL::BattleHealthBar value setter (thiscall, ret 8): SetValues(float current, float max). It
+// clamps current to max, stores both in the bar (+0x44 / +0x48) and refreshes the fill when either
+// changed. BattleHealthBar::OnUpdatePulse calls it with (men, full unit size) for the bar on a
+// unit's flag (the unit_ID layout, use_hit_points = false).
+#define BATTLE_HEALTH_BAR_SET_VALUES_SIG "51 F3 0F 10 44 24 08 F3 0F 10 4C 24 0C F3 0F 5D C1 56 8B F1 F3 0F 11 44 24 04 0F 2E 46 44 9F F6 C4 44 7A 0A"
 #define UPDATE_CARD_INFO_SIG "56 8B F1 57 8B 8E AC 00 00 00 E8 ? ? ? ? 8B 7C 24 0C 84 C0 75 0F 8B 86 AC 00 00 00 8B 80 04 01 00 00"
 // Tail of the function that maps a campaign key to its content (DLC) flag:
 //   test al,al / jnz +4 / xor eax,eax / pop esi / ret / mov eax,0x80 ... / mov eax,0x20 ... / mov eax,1 / pop esi / ret
@@ -133,6 +138,7 @@ uintptr_t          g_battle_dtor_addr    = 0;
 uintptr_t          g_settlement_cb_initialize_addr = 0;
 uintptr_t          g_make_occupation_decision_addr = 0;
 uintptr_t          g_update_card_info_addr = 0;
+uintptr_t          g_battle_health_bar_set_values_addr = 0;
 uintptr_t          g_unit_behaviour_states_update_addr = 0;
 uintptr_t          g_unit_is_behaviour_allowed_addr = 0;
 uintptr_t          g_battle_health_bar_on_update_pulse_addr = 0;
@@ -256,6 +262,7 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"UIDLL::BattleLandUnitCardStyle::update_information_changed", (void**)&g_update_card_info_addr, UPDATE_CARD_INFO_SIG},
     {"EMPIREBATTLE::UNIT::attack_behaviour_states_update", (void**)&g_unit_behaviour_states_update_addr, UNIT_BEHAVIOUR_STATES_UPDATE_SIG},
     {"EMPIREBATTLE::UNIT::is_behaviour_allowed",           (void**)&g_unit_is_behaviour_allowed_addr, UNIT_IS_BEHAVIOUR_ALLOWED_SIG},
+    {"UIDLL::BattleHealthBar value setter",                (void**)&g_battle_health_bar_set_values_addr, BATTLE_HEALTH_BAR_SET_VALUES_SIG},
     {"UIDLL::BattleHealthBar::OnUpdatePulse",              (void**)&g_battle_health_bar_on_update_pulse_addr, BATTLE_HEALTH_BAR_ON_UPDATE_PULSE_SIG},
     {"EMPIREBATTLE::UNIT::calculate_engine_hit_points",    (void**)&g_unit_calc_engine_hit_points_addr, UNIT_CALC_ENGINE_HIT_POINTS_SIG},
     {"BUILDING_PIECE::kill_all_entities_within_killzone (outline index)", (void**)&g_killzone_outline_index_addr, KILLZONE_OUTLINE_INDEX_SIG},
