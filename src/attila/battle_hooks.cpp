@@ -39,6 +39,8 @@ typedef int(__thiscall* t_update_information_changed)(TW_BattleLandUnitCardStyle
 static t_update_information_changed orig_update_information_changed = nullptr;
 static uintptr_t update_card_info_hook_addr = 0;
 
+namespace { void remove_guard_hooks(); }   // EnableGuardModeToggle, defined below
+
 typedef void(__thiscall* t_battle_health_bar_on_update_pulse)(TW_BattleHealthBar* self, int a2);
 static t_battle_health_bar_on_update_pulse orig_battle_health_bar_on_update_pulse = nullptr;
 static uintptr_t battle_health_bar_hook_addr = 0;
@@ -392,6 +394,7 @@ void uninstall_battle_hook() {
     uninstall_card_hook();
     remove_tob_killzone();
     remove_building_scale();
+    remove_guard_hooks();
 
     if (battle_ctor_addr) {
         MH_DisableHook(reinterpret_cast<void*>(battle_ctor_addr));
@@ -618,7 +621,147 @@ static int EnableBuildingScale(lua_State* L) {
     return 1;
 }
 
+// ---- Guard mode toggle ------------------------------------------------------------------
+// Attila ships the whole guard mode feature of Thrones of Britannia ("defend", unit behaviour 0:
+// a unit holds its position and does not attack enemies it was not ordered to attack; the button
+// icon ui/battle ui/ability_icons/defend.png and the text "Toggle Guard Mode" exist) but hides it:
+//  * UNIT::attack_behaviour_states_update, at the end of every unit's set-up, clears the allowed bit
+//    of behaviour 0, so the ability panel (BattleUISpecialAbilityManager::UpdateAbilities ->
+//    UnitsHaveBehaviour -> can_use_behaviour_this_battle) never builds the button; and
+//  * the same function sets the current bit of behaviour 0 on at every call, so guard mode is
+//    permanently on, and a toggle would be undone by the next call (convert, dismount, ...).
+// While enabled: is_behaviour_allowed(0) is true for every unit that is not a ship group, and the
+// state update keeps the player's choice (it saves the current bit before the call and puts it back
+// unless the update is a reset, where the bit gets the default). The click itself needs no change:
+// it already runs UseSpecialAbility -> IssueSpecialOrder -> BATTLE_ORDERS::IssueOrder ->
+// BCQ_MULTIPLE_SELECTION_UNIT_BEHAVIOUR_TOGGLE -> UNIT::issue_order_change_behaviour, which sets or
+// clears the bit in the current states.
+namespace {
+constexpr uint32_t kGuardAllowedOffset = 0x1fe0;     // UNIT::m_allowed_behaviours
+constexpr uint32_t kGuardCurrentOffset = 0x1fe4;     // UNIT::m_current_behaviour_states
+constexpr uintptr_t kUnitShipsOffset   = 0x104;      // UNIT::m_ship_entities.m_size
+
+typedef void(__thiscall* t_states_update)(void* self, bool reset_choices);
+typedef bool(__thiscall* t_is_behaviour_allowed)(void* self, int behaviour);
+t_states_update       orig_states_update = nullptr;
+t_is_behaviour_allowed orig_is_behaviour_allowed = nullptr;
+uintptr_t             g_guard_states_hook_addr = 0;
+uintptr_t             g_guard_allowed_hook_addr = 0;
+bool                  g_guard_default_on = true;
+
+void __fastcall HookedStatesUpdate(void* self, void* /*edx*/, bool reset_choices) {
+    uint32_t* current = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(self) + kGuardCurrentOffset);
+    const uint32_t before = *current & 1u;
+    orig_states_update(self, reset_choices);
+    if (reset_choices) {
+        *current = g_guard_default_on ? (*current | 1u) : (*current & ~1u);
+    } else {
+        *current = (*current & ~1u) | before;
+    }
+}
+
+bool __fastcall HookedIsBehaviourAllowed(void* self, void* /*edx*/, int behaviour) {
+    if (behaviour == 0) {
+        return *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(self) + kUnitShipsOffset) == 0;
+    }
+    return orig_is_behaviour_allowed(self, behaviour);
+}
+
+bool create_guard_hook(uintptr_t target, void* detour, void** original, const char* name) {
+    MH_STATUS mhs = MH_CreateHook(reinterpret_cast<void*>(target), detour, original);
+    if (mhs != MH_OK) {
+        Log("[twdll] EnableGuardModeToggle: MH_CreateHook (%s) failed (%d)", name, mhs);
+        *original = nullptr;
+        return false;
+    }
+    mhs = MH_EnableHook(reinterpret_cast<void*>(target));
+    if (mhs != MH_OK) {
+        Log("[twdll] EnableGuardModeToggle: MH_EnableHook (%s) failed (%d)", name, mhs);
+        MH_RemoveHook(reinterpret_cast<void*>(target));
+        *original = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void remove_guard_hooks() {
+    if (g_guard_states_hook_addr) {
+        MH_DisableHook(reinterpret_cast<void*>(g_guard_states_hook_addr));
+        MH_RemoveHook(reinterpret_cast<void*>(g_guard_states_hook_addr));
+        g_guard_states_hook_addr = 0;
+    }
+    if (g_guard_allowed_hook_addr) {
+        MH_DisableHook(reinterpret_cast<void*>(g_guard_allowed_hook_addr));
+        MH_RemoveHook(reinterpret_cast<void*>(g_guard_allowed_hook_addr));
+        g_guard_allowed_hook_addr = 0;
+        Log("[twdll] EnableGuardModeToggle: guard mode button hidden again (vanilla)");
+    }
+    orig_states_update = nullptr;
+    orig_is_behaviour_allowed = nullptr;
+}
+
+bool install_guard_hooks() {
+    if (g_guard_states_hook_addr && g_guard_allowed_hook_addr) return true;
+    remove_guard_hooks();
+    if (!create_guard_hook(g_unit_behaviour_states_update_addr, reinterpret_cast<void*>(HookedStatesUpdate),
+                           reinterpret_cast<void**>(&orig_states_update), "attack_behaviour_states_update")) return false;
+    g_guard_states_hook_addr = g_unit_behaviour_states_update_addr;
+    if (!create_guard_hook(g_unit_is_behaviour_allowed_addr, reinterpret_cast<void*>(HookedIsBehaviourAllowed),
+                           reinterpret_cast<void**>(&orig_is_behaviour_allowed), "is_behaviour_allowed")) {
+        remove_guard_hooks();
+        return false;
+    }
+    g_guard_allowed_hook_addr = g_unit_is_behaviour_allowed_addr;
+    return true;
+}
+} // namespace
+
+/***
+Shows the "Toggle Guard Mode" button in battles and lets the player switch it. Attila contains
+Thrones of Britannia's guard mode (unit behaviour "defend": the unit holds its position and does
+not attack enemies it was not ordered to attack) but hides the button and keeps it switched on for
+every unit. While enabled, the button is built for any selection that has no ship group, and
+turning it off stays off (the game switched it back on at every dismount, conversion and similar
+update).
+
+The default state of a new unit is on, as in vanilla Attila; pass `default_on = false` for
+Thrones of Britannia's default (off).
+
+Call it in the battle Lua state; units that already exist keep their current state. Changes the
+battle simulation: in multiplayer every player must use the same setting. Restored when the last
+Lua state using twdll closes.
+@function EnableGuardModeToggle
+@tparam[opt=true] boolean enabled true to show the button, false for vanilla
+@tparam[opt=true] boolean default_on state of a unit when it is created or reset
+@treturn boolean|nil true when the requested state is in place, false if hooking failed, nil if
+the code was not found in this game build
+@usage
+-- In battle_scripted.lua:
+twdll.battle.EnableGuardModeToggle(true, true)
+*/
+static int EnableGuardModeToggle(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (l_type(L, 2) != LUA_TNONE && l_type(L, 2) != LUA_TNIL) g_guard_default_on = l_tobool(L, 2);
+    if (!g_unit_behaviour_states_update_addr || !g_unit_is_behaviour_allowed_addr) {
+        Log("[twdll] EnableGuardModeToggle: code not found - guard mode button stays hidden");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_guard_hooks();
+        Log("[twdll] EnableGuardModeToggle: %s (new units start %s)",
+            ok ? "button shown" : "hooking failed - vanilla kept", g_guard_default_on ? "on" : "off");
+    } else {
+        remove_guard_hooks();
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
 extern const luaL_Reg battle_functions[] = {
+    {"EnableGuardModeToggle", EnableGuardModeToggle},
     {"GetBattleInfo",        GetBattleInfo},
     {"EnableSmeHealthBars",  EnableSmeHealthBars},
     {"EnableUnitCardHitPoints", EnableUnitCardHitPoints},

@@ -141,6 +141,11 @@ extern uintptr_t g_make_occupation_decision_addr;
 // UIDLL::BattleLandUnitCardStyle::update_information_changed entry point
 extern uintptr_t g_update_card_info_addr;
 
+// EMPIREBATTLE::UNIT::attack_behaviour_states_update and ::is_behaviour_allowed entry points
+// (battle.EnableGuardModeToggle)
+extern uintptr_t g_unit_behaviour_states_update_addr;
+extern uintptr_t g_unit_is_behaviour_allowed_addr;
+
 // UIDLL::BattleHealthBar::OnUpdatePulse entry point
 extern uintptr_t g_battle_health_bar_on_update_pulse_addr;
 
