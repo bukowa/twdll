@@ -92,6 +92,10 @@ unowned DLC.</td>
 AI chose to recruit them in.</td>
 	</tr>
 	<tr>
+	<td class="name" nowrap><a href="#EnableThirdSkillLevelPip">EnableThirdSkillLevelPip ([enabled=true])</a></td>
+	<td class="summary">Makes character skill cards show a third level pip.</td>
+	</tr>
+	<tr>
 	<td class="name" nowrap><a href="#ExitGame">ExitGame ()</a></td>
 	<td class="summary">Requests the engine to cleanly exit the game process to Windows.</td>
 	</tr>
@@ -300,6 +304,44 @@ campaign load.
     <ul>
         <pre class="example"><span class="comment">-- In the campaign script:
 </span>twdll.world.<span class="function-name">EnableAiRecruitInArmyRegion</span>()</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "EnableThirdSkillLevelPip"></a>
+    <strong>EnableThirdSkillLevelPip ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Makes character skill cards show a third level pip.  The skill tree card sets its level pips with
+two hard-coded calls (levels 1 and 2); the campaign UI layout needs a component named "level3"
+on the card (a copy of "level2" placed one step further) for the pip to appear, and levels 3 and
+above in the skill's DB rows (character<em>skill</em>level<em>details and ...</em>to<em>effects</em>junctions). The
+pip is display only; it does not change which levels the game allows. Without a "level3"
+component the call does nothing. Removed when the campaign's Lua state is torn down; call it
+again on every campaign load.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to set pip 3 as well, false for vanilla behaviour
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if the third pip is now on, false if it is off, nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example">twdll.world.<span class="function-name">EnableThirdSkillLevelPip</span>()</pre>
     </ul>
 
 </dd>
