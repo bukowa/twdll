@@ -472,6 +472,70 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7d: twdll.world AllowCustomCampaignKeys / IsCustomCampaignKeysAllowed
+        -- ======================================================
+        test("Test 7d: AllowCustomCampaignKeys", function(t)
+            local before = twdll.world.IsCustomCampaignKeysAllowed()
+            if before == nil then
+                return t:skip("campaign key check not found in this build")
+            end
+            t:assert_eq(twdll.world.AllowCustomCampaignKeys(true), true, "AllowCustomCampaignKeys(true) -> true")
+            t:assert_eq(twdll.world.IsCustomCampaignKeysAllowed(), true, "IsCustomCampaignKeysAllowed() after enable")
+            t:assert_eq(twdll.world.AllowCustomCampaignKeys(false), false, "AllowCustomCampaignKeys(false) -> false")
+            t:assert_eq(twdll.world.IsCustomCampaignKeysAllowed(), false, "IsCustomCampaignKeysAllowed() after disable")
+            twdll.world.AllowCustomCampaignKeys(before)
+            t:assert_eq(twdll.world.IsCustomCampaignKeysAllowed(), before, "AllowCustomCampaignKeys restores the previous state")
+        end)
+
+        -- ======================================================
+        -- TEST 7e: twdll.world AllowGiftRegion / GetGiftRegionState
+        -- ======================================================
+        test("Test 7e: AllowGiftRegion", function(t)
+            local before = twdll.world.GetGiftRegionState()
+            if before == nil then
+                return t:skip("gift region code not found in this build")
+            end
+            t:assert_eq(twdll.world.AllowGiftRegion(true), true, "AllowGiftRegion(true) -> true")
+            local on = twdll.world.GetGiftRegionState()
+            t:assert(on.any == true and on.reverse == false and on.horde_givers == false, "default options: core only")
+            twdll.world.AllowGiftRegion(true, { reverse = true, horde_givers = true })
+            on = twdll.world.GetGiftRegionState()
+            t:assert(on.any == true and on.reverse == true and on.horde_givers == true, "options enable reverse and horde givers")
+            twdll.world.AllowGiftRegion(false)
+            local off = twdll.world.GetGiftRegionState()
+            t:assert(off.any == false and off.reverse == false and off.horde_givers == false, "AllowGiftRegion(false) restores vanilla")
+            if before.any then
+                twdll.world.AllowGiftRegion(true, { reverse = before.reverse, horde_givers = before.horde_givers })
+            end
+        end)
+
+        -- ======================================================
+        -- TEST 7f: twdll.world SetCustomBattleDefaultMap
+        -- ======================================================
+        test("Test 7f: SetCustomBattleDefaultMap", function(t)
+            local vanilla = twdll.world.SetCustomBattleDefaultMap(nil)
+            if vanilla == nil then
+                return t:skip("custom battle default map code not found in this build")
+            end
+            t:assert_eq(vanilla, "main_attila_map", "nil restores the vanilla default map")
+            t:assert_eq(twdll.world.SetCustomBattleDefaultMap("twdll_test_map"), "twdll_test_map", "custom mapname becomes the default")
+            t:assert_eq(twdll.world.SetCustomBattleDefaultMap(string.rep("x", 64)), "twdll_test_map", "a 64-character mapname is refused")
+            t:assert_eq(twdll.world.SetCustomBattleDefaultMap(nil), "main_attila_map", "nil restores main_attila_map")
+        end)
+
+        -- ======================================================
+        -- TEST 7g: twdll.world ProtectGovernorsOnRegionTrade on / off
+        -- ======================================================
+        test("Test 7g: ProtectGovernorsOnRegionTrade", function(t)
+            local on = twdll.world.ProtectGovernorsOnRegionTrade(true)
+            if on == nil then
+                return t:skip("governor protection code not found in this build")
+            end
+            t:assert_eq(on, true, "ProtectGovernorsOnRegionTrade(true) -> true")
+            t:assert_eq(twdll.world.ProtectGovernorsOnRegionTrade(false), false, "ProtectGovernorsOnRegionTrade(false) -> false")
+        end)
+
+        -- ======================================================
         -- TEST 8: game:add_unit_to_force — add 80 units to every army
         -- ======================================================
         test("Test 8: game:add_unit_to_force (add 80 to our armies)", function(t)
@@ -569,6 +633,43 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 10d: twdll.battle EnableUnitCardHitPoints (inert outside a battle)
+        -- ======================================================
+        test("Test 10d: EnableUnitCardHitPoints", function(t)
+            local on = twdll.battle.EnableUnitCardHitPoints(true)
+            if on == nil then
+                return t:skip("unit card hit point signatures not found in this build")
+            end
+            t:assert_eq(on, true, "EnableUnitCardHitPoints(true) hooked")
+            t:assert_eq(twdll.battle.EnableUnitCardHitPoints(false), true, "EnableUnitCardHitPoints(false) removed")
+        end)
+
+        -- ======================================================
+        -- TEST 10e: twdll.battle EnableToBCollapseKillZone (inert outside a battle)
+        -- ======================================================
+        test("Test 10e: EnableToBCollapseKillZone", function(t)
+            local on = twdll.battle.EnableToBCollapseKillZone(true)
+            if on == nil then
+                return t:skip("collapse kill zone code not found in this build")
+            end
+            t:assert_eq(on, true, "EnableToBCollapseKillZone(true) patched")
+            t:assert_eq(twdll.battle.EnableToBCollapseKillZone(false), true, "EnableToBCollapseKillZone(false) restored")
+        end)
+
+        -- ======================================================
+        -- TEST 10f: twdll.battle EnableGuardModeToggle (inert outside a battle)
+        -- ======================================================
+        test("Test 10f: EnableGuardModeToggle", function(t)
+            local on = twdll.battle.EnableGuardModeToggle(true, false)
+            if on == nil then
+                return t:skip("guard mode signatures not found in this build")
+            end
+            t:assert_eq(on, true, "EnableGuardModeToggle(true, false) hooked")
+            t:assert_eq(twdll.battle.EnableGuardModeToggle(true, true), true, "EnableGuardModeToggle(true, true) changes the default")
+            t:assert_eq(twdll.battle.EnableGuardModeToggle(false), true, "EnableGuardModeToggle(false) removed")
+        end)
+
+        -- ======================================================
         -- TEST 11: REGION_SCRIPT_INTERFACE methods
         -- ======================================================
         test("Test 11: REGION_SCRIPT_INTERFACE methods", function(t)
@@ -597,6 +698,33 @@ local function run_twdll_tests()
 
             local addr = region:GetMemoryAddress()
             t:assert(type(addr) == "string" and string.match(addr, "^0x"), "region GetMemoryAddress valid")
+        end)
+
+        -- ======================================================
+        -- TEST 11b: region:GetMercenaryPool / Add / Remove / SetMercenaryUnitCap
+        -- ======================================================
+        test("Test 11b: region mercenary pool", function(t)
+            local region = game:model():world():region_manager():region_by_key("att_reg_scandza_hafn")
+            if not region or region:is_null_interface() then
+                return t:skip("region att_reg_scandza_hafn not found")
+            end
+            if type(region.GetMercenaryPool) ~= "function" then
+                return t:skip("mercenary pool methods not registered")
+            end
+            local pool = region:GetMercenaryPool()
+            t:assert(type(pool) == "table", "GetMercenaryPool returns a table")
+            if type(pool) ~= "table" or #pool == 0 then
+                return t:skip("the region's mercenary pool is empty")
+            end
+            local e = pool[1]
+            t:assert(type(e.unit) == "string" and type(e.count) == "number" and type(e.cap) == "number", "pool entry has unit, count and cap")
+
+            local cap_before = e.base_cap
+            t:assert(type(region:SetMercenaryUnitCap(e.unit, cap_before + 3)) == "number", "SetMercenaryUnitCap returns the current cap")
+            region:SetMercenaryUnitCap(e.unit, cap_before)
+
+            t:assert(region:RemoveMercenaryUnits(e.unit, 0) ~= nil, "RemoveMercenaryUnits(unit, 0) finds the unit")
+            t:assert_eq(region:RemoveMercenaryUnits("twdll_no_such_unit", 1), nil, "RemoveMercenaryUnits of an unknown unit -> nil")
         end)
 
         -- ======================================================
