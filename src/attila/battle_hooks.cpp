@@ -44,6 +44,8 @@ namespace { void remove_guard_hooks(); }   // EnableGuardModeToggle, defined bel
 typedef void(__thiscall* t_battle_health_bar_on_update_pulse)(TW_BattleHealthBar* self, int a2);
 static t_battle_health_bar_on_update_pulse orig_battle_health_bar_on_update_pulse = nullptr;
 static uintptr_t battle_health_bar_hook_addr = 0;
+// &BATTLE_UI::s_ui, read from the function's first instruction before MinHook overwrites it.
+static void**    g_battle_ui_singleton_var = nullptr;
 
 // Which callers want the update_information_changed hook. The hook stays installed while
 // either is on; the BattleHealthBar hook belongs to the SME mode only.
@@ -81,10 +83,9 @@ static void __fastcall HookedBattleHealthBarOnUpdatePulse(TW_BattleHealthBar* se
 // own hit-point bar (BattleHealthBar::OnUpdatePulse) skips reading units then; this is the
 // same test: BATTLE_UI::s_ui->m_battle_env (+0x118), m_multi_thread_model (+0x64428) and
 // m_battle_model_owner (+0x640A8) == 1. The s_ui address comes from that function's first
-// instruction (mov eax, [s_ui]).
+// instruction (mov eax, [s_ui]), read once before the hook patches it.
 static bool battle_model_readable_from_ui() {
-    if (!g_battle_health_bar_on_update_pulse_addr) return false;
-    void** s_ui_var = *reinterpret_cast<void***>(g_battle_health_bar_on_update_pulse_addr + 1);
+    void** s_ui_var = g_battle_ui_singleton_var;
     if (!s_ui_var || !*s_ui_var) return false;
     const char* env = *reinterpret_cast<const char* const*>(static_cast<const char*>(*s_ui_var) + 0x118);
     if (!env) return false;
@@ -222,6 +223,8 @@ static bool install_health_bar_hook() {
         Log("[twdll] [BATTLE] BattleHealthBar::OnUpdatePulse signature not resolved");
         return false;
     }
+    if (!g_battle_ui_singleton_var)
+        g_battle_ui_singleton_var = *reinterpret_cast<void***>(g_battle_health_bar_on_update_pulse_addr + 1);
     MH_STATUS mhs = MH_CreateHook(reinterpret_cast<void*>(g_battle_health_bar_on_update_pulse_addr),
                                   reinterpret_cast<void*>(HookedBattleHealthBarOnUpdatePulse),
                                   reinterpret_cast<void**>(&orig_battle_health_bar_on_update_pulse));
