@@ -99,6 +99,10 @@
 // SHADOW_MAP_VIEW::update_shadow_near_far_distances: takes the depth analysis's range (+0x16c / +0x170 of the
 // analysis view) into the shadow view's +0xc3c / +0xc40 when the camera moved (shadow_splits.cpp).
 #define SHADOW_NEAR_FAR_UPDATE_SIG "83 EC 10 56 57 8B F9 8B 4F 58 E8 ? ? ? ? 8B F0 B9 ? ? ? ? F3 0F 10 86 6C 01 00 00 F3 0F 11 44 24 08 E8 ? ? ? ? F3 0F 10 87 3C 0C 00 00"
+// The shadow rasterizers' bias setter (fn 0x117846d0, called only from fn 0x11784690 when a shadow rasterizer
+// is created): writes g_new_slope_scale_depth_bias to +0x1c and g_new_depth_bias to +0x14 of the description
+// passed on the stack (shadow_depth_clamp.cpp). The whole function, one match in 1.6.0.
+#define SHADOW_RASTERIZER_BIAS_SIG "56 B9 ? ? ? ? E8 ? ? ? ? 8B 74 24 08 B9 ? ? ? ? D9 5E 1C E8 ? ? ? ? E8 ? ? ? ? 89 46 14 5E C2 04 00"
 // CAI recruitment location search: turns the chosen province into the region the army must
 // stand in (push [esp+0x44] / push [esi] / call first-owned-region / add esp,8 / mov ecx,eax /
 // call region-of / ...). The army is at [esp+0x88] in this frame (read again at +0x2A).
@@ -148,6 +152,7 @@ uintptr_t          g_killzone_wall_radius_addr = 0;
 uintptr_t          g_building_world_matrix_set_addr = 0;
 uintptr_t          g_building_lite_world_matrix_set_addr = 0;
 uintptr_t          g_shadow_near_far_update_addr = 0;
+uintptr_t          g_shadow_rasterizer_bias_addr = 0;
 uintptr_t          g_campaign_key_content_tail_addr = 0;
 uintptr_t          g_gift_region_availability_addr = 0;
 uintptr_t          g_gift_region_list_filter_addr = 0;
@@ -280,6 +285,7 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"EMPIREBATTLE::BUILDING setup (world matrix set)",    (void**)&g_building_world_matrix_set_addr, BUILDING_WORLD_MATRIX_SET_SIG},
     {"EMPIREBATTLE::BUILDING_LITE ctor (world matrix set)", (void**)&g_building_lite_world_matrix_set_addr, BUILDING_LITE_WORLD_MATRIX_SET_SIG},
     {"SHADOW_MAP_VIEW::update_shadow_near_far_distances",  (void**)&g_shadow_near_far_update_addr, SHADOW_NEAR_FAR_UPDATE_SIG},
+    {"Shadow rasterizer bias setter",                       (void**)&g_shadow_rasterizer_bias_addr, SHADOW_RASTERIZER_BIAS_SIG},
     {"UIDLL::SkillTreeEntry level pip calls",              (void**)&g_skill_pip_site_addr, SKILL_PIP_SIG},
     {"UIDLL::HudClanButton::Initialise",                   (void**)&g_hud_clan_button_init_addr, HUD_CLAN_BUTTON_INIT_SIG},
     {"UIDLL::HudClanButton faction flag set image",        (void**)&g_hud_faction_flag_set_image, HUD_FACTION_FLAG_SET_IMAGE_SIG},

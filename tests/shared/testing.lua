@@ -670,6 +670,14 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 10g: twdll.tweakers EnableShadowDepthClamp
+        -- ======================================================
+        test("Test 10g: EnableShadowDepthClamp", function(t)
+            t:assert_eq(twdll.tweakers.EnableShadowDepthClamp(true), true, "EnableShadowDepthClamp(true) hooked")
+            t:assert_eq(twdll.tweakers.EnableShadowDepthClamp(false), true, "EnableShadowDepthClamp(false) removed")
+        end)
+
+        -- ======================================================
         -- TEST 11: REGION_SCRIPT_INTERFACE methods
         -- ======================================================
         test("Test 11: REGION_SCRIPT_INTERFACE methods", function(t)

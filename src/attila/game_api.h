@@ -163,6 +163,8 @@ extern uintptr_t g_building_world_matrix_set_addr;
 extern uintptr_t g_building_lite_world_matrix_set_addr;
 // SHADOW_MAP_VIEW::update_shadow_near_far_distances entry point (shadow_splits.cpp)
 extern uintptr_t g_shadow_near_far_update_addr;
+// The shadow rasterizers' bias setter, fn 0x117846d0 (shadow_depth_clamp.cpp)
+extern uintptr_t g_shadow_rasterizer_bias_addr;
 extern uintptr_t g_campaign_key_content_tail_addr;
 extern uintptr_t g_gift_region_availability_addr;
 extern uintptr_t g_gift_region_list_filter_addr;

@@ -147,10 +147,12 @@ void push_tweaker(lua_State* L, twdll::TW_ITweaker* tweaker) {
     l_setmetatable(L, -2);
 }
 
+void remove_shadow_depth_clamp();
 void remove_shadow_split_fix();
 
 void uninstall_tweakers() {
     remove_shadow_split_fix();
+    remove_shadow_depth_clamp();
 
     if (!g_tweaker_snapshots.empty()) {
         Log("[twdll] Restoring %zu tweakers to vanilla defaults...", g_tweaker_snapshots.size());
@@ -952,6 +954,47 @@ static int EnableShadowSplitFix(lua_State* L) {
     return 1;
 }
 
+bool shadow_depth_clamp_available();
+bool install_shadow_depth_clamp();
+
+/***
+Fixes the sun's shadows of tall casters ending in a straight line (campaign and battle).
+
+Each shadow cascade is drawn into a light box that starts only 150 units sunward of the part of the view
+it covers, and the game clips its casters there: a caster taller than that above the ground it shades (a
+mountain over a valley, a high cliff) is left out of the near cascades, and its shadow stops in a straight
+line where the next cascade begins. With the fix the shadow rasterizers clamp depth instead of clipping
+it, so such a caster still casts; the shadows of everything else are unchanged. It applies to the shadow
+rasterizers the game creates while it is on (call it before a battle or map loads); those created
+earlier keep the game's behaviour until the game creates them again. Display only, safe in multiplayer.
+Turned off when the last Lua state using twdll closes; rasterizers already created keep the fix.
+@function EnableShadowDepthClamp
+@tparam[opt=true] boolean enabled true to apply the fix, false for the game's behaviour
+@treturn boolean|nil true when the requested state is in place, false if hooking failed, nil if
+the code was not found in this game build
+@usage
+twdll.tweakers.EnableShadowDepthClamp(true)
+*/
+static int EnableShadowDepthClamp(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!shadow_depth_clamp_available()) {
+        Log("[twdll] EnableShadowDepthClamp: code not found - the game's shadow clipping");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_shadow_depth_clamp();
+        Log("[twdll] EnableShadowDepthClamp: %s", ok ? "on" : "hook failed - the game's shadow clipping");
+    } else {
+        remove_shadow_depth_clamp();
+        Log("[twdll] EnableShadowDepthClamp: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
 extern const luaL_Reg tweaker_functions[] = {
     {"Find",     Find},
     {"GetList",  GetList},
@@ -963,6 +1006,7 @@ extern const luaL_Reg tweaker_functions[] = {
     {"GetBool",  Mod_GetBool},
     {"SetBool",  Mod_SetBool},
     {"EnableShadowSplitFix", EnableShadowSplitFix},
+    {"EnableShadowDepthClamp", EnableShadowDepthClamp},
     {nullptr,    nullptr}
 };
 
