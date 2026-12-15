@@ -91,6 +91,14 @@
 // CHARACTER::kill_instant(death_type): an immortal character (CHARACTER+0x54C) gets
 // DEATH_TYPE_CONVALESCING instead of the requested death type.
 #define CHARACTER_KILL_INSTANT_SIG "56 8B 74 24 08 B8 08 00 00 00 57 8B F9 80 BF 4C 05 00 00 00 8D 8F ? ? ? ? 0F 45 F0 E8"
+// UNIT::can_disband (thiscall, returns bool): among other checks it refuses a unit whose
+// commander (UNIT+0x110) is immortal (CHARACTER+0x54C).
+#define UNIT_CAN_DISBAND_SIG "56 57 8B F1 E8 ? ? ? ? 84 C0 0F 85 ? ? ? ? 8D 8E 10 01 00 00 E8 ? ? ? ? 85 C0 74 ? 8D 8E 10 01 00 00 E8 ? ? ? ? 80 B8 4C 05 00 00 00 0F 85"
+// CCQ_DISBAND_UNIT command handler (cdecl), registered by name; runs the disband of the
+// ordered units on every machine (the disband re-checks UNIT::can_disband per unit).
+#define CCQ_DISBAND_UNIT_SIG "83 EC 18 55 8B 6C 24 20 8D 44 24 08 56 57 50 55 C7 44 24 20 00 00 00 00 C7 44 24 24 00 00 00 00 C7 44 24 28 00 00 00 00 E8 ? ? ? ? 8B 7C 24 18 83 C4 08 8B 74 24 1C"
+// Campaign units panel: "can the selected units be disbanded" (sets the Disband button state).
+#define UNITS_PANEL_CAN_DISBAND_SIG "83 EC 34 53 8B D9 89 5C 24 0C 83 BB 84 00 00 00 00 0F 84 ? ? ? ? A1 ? ? ? ? 85 C0 0F 84 ? ? ? ? 8B 80 54 0A 00 00 6A 06"
 #define BATTLE_HEALTH_BAR_ON_UPDATE_PULSE_SIG "A1 ? ? ? ? 83 EC 48 8B 80 18 01 00 00 55 8B E9 80 B8 28 44 06 00 00"
 // EMPIREBATTLE::BUILDING_PIECE::kill_all_entities_within_killzone: picking the piece's 2D
 // collision outline by m_destruction_level_index (movzx ecx, [ebx+0x159]; cmp ecx, size;
@@ -173,6 +181,9 @@ uintptr_t          g_region_trade_apply_addr = 0;
 uintptr_t          g_settlement_pre_change_hands_addr = 0;
 uintptr_t          g_character_kill_instant_addr = 0;
 uintptr_t          g_ai_recruit_region_pick_addr = 0;
+uintptr_t          g_unit_can_disband_addr = 0;
+uintptr_t          g_ccq_disband_unit_addr = 0;
+uintptr_t          g_units_panel_can_disband_addr = 0;
 uintptr_t          g_skill_pip_site_addr = 0;
 uintptr_t          g_hud_clan_button_init_addr = 0;
 FnHudFactionFlagSetImage g_hud_faction_flag_set_image = nullptr;
@@ -294,6 +305,9 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"SETTLEMENT::handle_garrison_army_and_navy_pre_change_hands", (void**)&g_settlement_pre_change_hands_addr, SETTLEMENT_PRE_CHANGE_HANDS_SIG},
     {"CHARACTER::kill_instant",                            (void**)&g_character_kill_instant_addr, CHARACTER_KILL_INSTANT_SIG},
     {"CAI recruitment location: province to region",      (void**)&g_ai_recruit_region_pick_addr, AI_RECRUIT_REGION_PICK_SIG},
+    {"UNIT::can_disband",                                  (void**)&g_unit_can_disband_addr, UNIT_CAN_DISBAND_SIG},
+    {"CCQ_DISBAND_UNIT command handler",                   (void**)&g_ccq_disband_unit_addr, CCQ_DISBAND_UNIT_SIG},
+    {"units panel can-disband-selection check",            (void**)&g_units_panel_can_disband_addr, UNITS_PANEL_CAN_DISBAND_SIG},
     {"EMPIREBATTLE::BUILDING setup (world matrix set)",    (void**)&g_building_world_matrix_set_addr, BUILDING_WORLD_MATRIX_SET_SIG},
     {"EMPIREBATTLE::BUILDING_LITE ctor (world matrix set)", (void**)&g_building_lite_world_matrix_set_addr, BUILDING_LITE_WORLD_MATRIX_SET_SIG},
     {"SHADOW_MAP_VIEW::update_shadow_near_far_distances",  (void**)&g_shadow_near_far_update_addr, SHADOW_NEAR_FAR_UPDATE_SIG},

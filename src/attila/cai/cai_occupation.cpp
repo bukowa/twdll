@@ -92,19 +92,19 @@ static int __fastcall Hooked_make_occupation_decision(
         format_decision_mask(effective, eff_str, sizeof(eff_str));
 
         int num_regions = 0;
-        bool is_major = false;
+        bool is_human = false;
         __try {
             if (faction_cai) {
                 auto* fc = static_cast<twdll::TW_CaiFaction*>(faction_cai);
                 num_regions = fc->m_num_regions;
                 if (fc->m_faction) {
-                    is_major = fc->m_faction->is_major;
+                    is_human = fc->m_faction->is_human;
                 }
             }
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
 
-        Log("[twdll][CAI:OCCUPATION] '%s' (regions=%d, major=%s) -> '%s' | Effective: %s | Decision: %s (id=%d) [Allowed: %s | In-Context: %s]",
-            fact_name, num_regions, is_major ? "yes" : "no", sett_name, 
+        Log("[twdll][CAI:OCCUPATION] '%s' (regions=%d, human=%s) -> '%s' | Effective: %s | Decision: %s (id=%d) [Allowed: %s | In-Context: %s]",
+            fact_name, num_regions, is_human ? "yes" : "no", sett_name, 
             eff_str, dec_name, decision, allowed_str, avail_str);
     }
 

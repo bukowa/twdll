@@ -536,6 +536,20 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7h: twdll.world AllowDisbandImmortalCharacters on / off
+        -- ======================================================
+        test("Test 7h: AllowDisbandImmortalCharacters", function(t)
+            local on = twdll.world.AllowDisbandImmortalCharacters(true)
+            if on == nil then
+                return t:skip("disband code not found in this build")
+            end
+            t:assert_eq(on, true, "AllowDisbandImmortalCharacters(true) -> true")
+            t:assert_eq(twdll.world.AllowDisbandImmortalCharacters(true), true, "second enable keeps it on")
+            t:assert_eq(twdll.world.AllowDisbandImmortalCharacters(false), false, "AllowDisbandImmortalCharacters(false) -> false")
+            t:assert_eq(twdll.core.GetApiVersion() >= 18, true, "API version is at least 18")
+        end)
+
+        -- ======================================================
         -- TEST 8: game:add_unit_to_force — add 80 units to every army
         -- ======================================================
         test("Test 8: game:add_unit_to_force (add 80 to our armies)", function(t)

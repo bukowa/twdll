@@ -218,7 +218,7 @@ struct TW_Faction {
     char pad_7E0[0x20];
     TW_FactionRecord* m_faction_record; // 0x800
     char pad_804[0x48];
-    bool is_major;                  // 0x84C
+    bool is_human;                  // 0x84C  (what the game's faction:is_human() returns)
     char pad_84D[0x43];
     void* m_home_region;            // 0x890
     void* m_original_home_region;   // 0x894
@@ -469,8 +469,8 @@ struct TW_Unit {
     int               max_num_men;      // 0x48
     char              pad_4C[0x18];
     int               action_points;    // 0x64
-    char                           pad_68[0xAC];
-    TW_OneToOneLink<TW_Character>* m_commander_link; // 0x114 (ONE_TO_ONE_LINK to CHARACTER)
+    char                           pad_68[0xA8];
+    TW_OneToOneLink<TW_Character>  m_commander;      // 0x110 (ONE_TO_ONE_LINK to CHARACTER, embedded)
 
     TW_MilitaryForce* get_military_force() const {
         if (!m_force_link || !m_force_link->m_container) return nullptr;
@@ -892,7 +892,7 @@ TW_ASSERT_OFFSET(TW_TweakerMap, m_deleted_key,  0x14);
 TW_ASSERT_OFFSET(TW_Faction,       treasury,                0x7DC);
 TW_ASSERT_OFFSET(TW_Faction,       m_faction_record,        0x800);
 TW_ASSERT_OFFSET(TW_FactionRecord, m_key,                   0x0);
-TW_ASSERT_OFFSET(TW_Faction,       is_major,                0x84C);
+TW_ASSERT_OFFSET(TW_Faction,       is_human,                0x84C);
 TW_ASSERT_OFFSET(TW_Faction,       m_home_region,            0x890);
 TW_ASSERT_OFFSET(TW_Faction,       m_original_home_region,   0x894);
 TW_ASSERT_OFFSET(TW_Faction,       m_home_theatre,           0x898);
@@ -965,7 +965,7 @@ TW_ASSERT_OFFSET(TW_Unit,          m_force_link,            0x38);
 TW_ASSERT_OFFSET(TW_Unit,          num_men,                 0x44);
 TW_ASSERT_OFFSET(TW_Unit,          max_num_men,             0x48);
 TW_ASSERT_OFFSET(TW_Unit,          action_points,           0x64);
-TW_ASSERT_OFFSET(TW_Unit,          m_commander_link,        0x114);
+TW_ASSERT_OFFSET(TW_Unit,          m_commander,             0x110);
 TW_ASSERT_OFFSET(TW_CaiFaction,    m_num_regions,           0xA4);
 TW_ASSERT_OFFSET(TW_CaiFaction,    m_faction,               0xEC);
 TW_ASSERT_OFFSET(TW_CaiRegion,     m_settlement_key,        0x114);
@@ -1097,7 +1097,7 @@ TW_ASSERT_OFFSET(TW_TraitInfoRecord, m_character_trait,               0x0);
 TW_ASSERT_OFFSET(TW_LoyaltyFactorRecord, m_key,                       0x0);
 TW_ASSERT_OFFSET(TW_MainUnitRecord, m_key,                            0x0);
 TW_ASSERT_OFFSET(TW_MainUnitRecord, m_num_men,                        0x28);
-TW_ASSERT_OFFSET(TW_Unit, m_commander_link,                           0x114);
+TW_ASSERT_OFFSET(TW_Unit, m_commander,                                0x110);
 TW_ASSERT_OFFSET(TW_DatabaseTable, m_size,                            0x8);
 TW_ASSERT_OFFSET(TW_DatabaseTable, m_elements,                        0xC);
 

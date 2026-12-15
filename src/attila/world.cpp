@@ -1071,6 +1071,125 @@ static int EnableAiRecruitInArmyRegion(lua_State* L) {
     return 1;
 }
 
+// ---- Disbanding the units of immortal characters ------------------------------------
+// UNIT::can_disband refuses a unit whose commander is immortal, so the campaign units panel
+// greys out Disband and the disband step skips the unit. The disband itself is safe for such
+// a character: it calls CHARACTER::kill_instant, which records an immortal character as
+// convalescing (wounded) instead of dead, as when he falls in battle.
+// While enabled, a human faction's unit whose only refusal is its immortal commander can be
+// disbanded: when UNIT::can_disband is asked by the units panel or from inside the
+// CCQ_DISBAND_UNIT command, the commander's immortal flag is cleared while the vanilla check
+// runs again and put back right after. AI factions and every other disband path are unchanged.
+// Both detours are removed on Lua teardown.
+namespace {
+using FnUnitCanDisband = bool(__fastcall*)(twdll::TW_Unit* self, void* edx);
+using FnCcqDisbandUnit = void(__cdecl*)(void* a, void* b, void* c, void* d);
+// Length of the units panel "can the selection be disbanded" function; its UNIT::can_disband
+// call returns inside it.
+constexpr uintptr_t kUnitsPanelCanDisbandSize = 0x278;
+
+FnUnitCanDisband g_orig_unit_can_disband = nullptr;
+FnCcqDisbandUnit g_orig_ccq_disband_unit = nullptr;
+bool             g_disband_immortal_hooks_installed = false;
+int              g_ccq_disband_depth = 0;
+
+void __cdecl hooked_ccq_disband_unit(void* a, void* b, void* c, void* d) {
+    ++g_ccq_disband_depth;
+    g_orig_ccq_disband_unit(a, b, c, d);
+    --g_ccq_disband_depth;
+}
+
+bool __fastcall hooked_unit_can_disband(twdll::TW_Unit* self, void* edx) {
+    if (g_orig_unit_can_disband(self, edx)) return true;
+    const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    const bool from_panel = ret - g_units_panel_can_disband_addr < kUnitsPanelCanDisbandSize;
+    if (!from_panel && g_ccq_disband_depth == 0) return false;
+    twdll::TW_Character* commander = self ? self->m_commander.get() : nullptr;
+    if (!commander || !commander->details.m_is_immortal) return false;
+    twdll::TW_MilitaryForce* force = self->get_military_force();
+    twdll::TW_Faction* faction = force ? force->m_faction_link.get() : nullptr;
+    if (!faction || !faction->is_human) return false;
+    commander->details.m_is_immortal = false;
+    const bool ok = g_orig_unit_can_disband(self, edx);
+    commander->details.m_is_immortal = true;
+    if (ok && !from_panel) {
+        Log("[twdll] AllowDisbandImmortalCharacters: disbanding unit 0x%08X of immortal character 0x%08X",
+            reinterpret_cast<uintptr_t>(self), reinterpret_cast<uintptr_t>(commander));
+    }
+    return ok;
+}
+
+void remove_disband_immortal_hooks() {
+    if (!g_disband_immortal_hooks_installed) return;
+    void* can_disband = reinterpret_cast<void*>(g_unit_can_disband_addr);
+    void* command     = reinterpret_cast<void*>(g_ccq_disband_unit_addr);
+    MH_DisableHook(can_disband);
+    MH_DisableHook(command);
+    MH_RemoveHook(can_disband);
+    MH_RemoveHook(command);
+    g_orig_unit_can_disband = nullptr;
+    g_orig_ccq_disband_unit = nullptr;
+    g_ccq_disband_depth = 0;
+    g_disband_immortal_hooks_installed = false;
+    Log("[twdll] AllowDisbandImmortalCharacters: hooks removed");
+}
+
+bool install_disband_immortal_hooks() {
+    if (g_disband_immortal_hooks_installed) return true;
+    void* can_disband = reinterpret_cast<void*>(g_unit_can_disband_addr);
+    void* command     = reinterpret_cast<void*>(g_ccq_disband_unit_addr);
+    const bool check_created   = MH_CreateHook(can_disband, reinterpret_cast<void*>(&hooked_unit_can_disband),
+                                               reinterpret_cast<void**>(&g_orig_unit_can_disband)) == MH_OK;
+    const bool command_created = MH_CreateHook(command, reinterpret_cast<void*>(&hooked_ccq_disband_unit),
+                                               reinterpret_cast<void**>(&g_orig_ccq_disband_unit)) == MH_OK;
+    if (check_created && command_created &&
+        MH_EnableHook(can_disband) == MH_OK && MH_EnableHook(command) == MH_OK) {
+        g_disband_immortal_hooks_installed = true;
+        Log("[twdll] AllowDisbandImmortalCharacters: enabled");
+        return true;
+    }
+    if (check_created)   { MH_DisableHook(can_disband); MH_RemoveHook(can_disband); }
+    if (command_created) { MH_DisableHook(command);     MH_RemoveHook(command); }
+    g_orig_unit_can_disband = nullptr;
+    g_orig_ccq_disband_unit = nullptr;
+    Log("[twdll] AllowDisbandImmortalCharacters: hook install failed - vanilla behaviour kept");
+    return false;
+}
+} // namespace
+
+/***
+Lets the player disband the units of immortal characters (their bodyguard units). The game
+greys out Disband for such a unit and skips it in a disband order. While this is on, a human
+faction's unit whose only obstacle is its immortal commander can be disbanded, from the units
+panel and through the disband order; the character is then recorded as convalescing (wounded),
+exactly as when he falls in battle, and comes back as wounded immortals do. The game's other
+rules are kept (for example, a general's unit can only be disbanded together with his whole
+army). AI factions and automatic disbands are unchanged. The disband order runs on every
+machine, so in multiplayer every player must have it on. Removed when the campaign's Lua
+state is torn down; call it again on every campaign load.
+@function AllowDisbandImmortalCharacters
+@tparam[opt=true] boolean enabled true to allow it, false for vanilla behaviour
+@treturn boolean|nil true if it is now allowed, false if not, nil if the code was not found in this game build
+@usage
+-- In the campaign script:
+twdll.world.AllowDisbandImmortalCharacters()
+-- Back to vanilla:
+twdll.world.AllowDisbandImmortalCharacters(false)
+*/
+static int AllowDisbandImmortalCharacters(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) == LUA_TBOOLEAN) enable = l_tobool(L, 1);
+    if (!g_unit_can_disband_addr || !g_ccq_disband_unit_addr || !g_units_panel_can_disband_addr) {
+        Log("[twdll] AllowDisbandImmortalCharacters: signatures not resolved");
+        l_pushnil(L);
+        return 1;
+    }
+    if (enable) install_disband_immortal_hooks();
+    else remove_disband_immortal_hooks();
+    l_pushboolean(L, g_disband_immortal_hooks_installed);
+    return 1;
+}
+
 // ---- Third level pip on skill cards ---------------------------------------------------
 // The skill tree card updater sets the level pips with two hard-coded calls of the pip setter
 // (levels 1 and 2). The setter finds the card component "level<n>" and turns it on when the
@@ -1173,6 +1292,7 @@ extern const luaL_Reg world_functions[] = {
     {"EnableThirdSkillLevelPip",    EnableThirdSkillLevelPip},
     {"ProtectGovernorsOnRegionTrade", ProtectGovernorsOnRegionTrade},
     {"EnableAiRecruitInArmyRegion", EnableAiRecruitInArmyRegion},
+    {"AllowDisbandImmortalCharacters", AllowDisbandImmortalCharacters},
     {"SetCustomBattleDefaultMap",   SetCustomBattleDefaultMap},
     {"AllowGiftRegion",             AllowGiftRegion},
     {"GetGiftRegionState",          GetGiftRegionState},
@@ -1222,6 +1342,7 @@ void uninstall_world_hook() {
     // custom battle default map: kept on purpose, see SetCustomBattleDefaultMap
     remove_governor_hooks();
     remove_army_region_recruit();
+    remove_disband_immortal_hooks();
     remove_skill_pip3();
 
     if (world_ctor_addr) {
