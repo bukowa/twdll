@@ -811,8 +811,89 @@ struct TW_CampaignLoadGameDescription {
     char           pad_11[3];
 };
 
+// EMPIRECOMMON::COMMAND_QUEUE_DATA — the serialised commands of one queue (UTILITYLIB::STACK<card8, 20480>).
+// Each command: u16 total size (little endian, header included), u32 command id (big endian),
+// u8 version, then the command's own payload.
+struct TW_CommandQueueData {
+    uint8_t  m_data[0x5000];  // 0x0000
+    uint32_t m_size;          // 0x5000  bytes in use
+};
+
+// EMPIRECAMPAIGN::CAMPAIGN_COMMAND_QUEUE — CAMPAIGN_ENV's local queue: the commands this machine
+// issues. Each tick carries every player's queue; every machine runs them in the same tick.
+struct TW_CampaignCommandQueue {
+    void*               _vptr;         // 0x00
+    TW_CommandQueueData m_queue_data;  // 0x04
+};
+
+// EMPIRECAMPAIGN::CAMPAIGN_COMMAND_READER (EMPIRECOMMON::COMMAND_QUEUE_COMMAND_READER base) —
+// what CAMPAIGN_COMMAND_QUEUE::process_commands passes to a command handler.
+struct TW_CampaignCommandReader {
+    void*                      _vptr;      // 0x00
+    bool                       m_error;    // 0x04
+    char                       pad_05[3];
+    const TW_CommandQueueData* m_cq;       // 0x08  the queue being processed
+    uint32_t                   m_start;    // 0x0C  offset of this command's header in m_cq->m_data
+    uint32_t                   m_size;     // 0x10  total size of this command, header included
+    uint32_t                   m_cursor;   // 0x14  read position (m_start + 7 on entry)
+    uint32_t                   m_id;       // 0x18  command id
+    uint32_t                   m_version;  // 0x1C  version byte of the command header
+    void*                      m_index_tables; // 0x20  CAMPAIGN_SERIALISABLE_INDEX_TABLES*
+};
+
+// CAMPAIGN_COMMAND_QUEUE::COMMAND_DISPATCHER: void (*)(CAMPAIGN_COMMAND_READER*, CAMPAIGN_MODEL*), cdecl.
+using FnCampaignCommandDispatcher = void(__cdecl*)(TW_CampaignCommandReader* reader, void* campaign_model);
+
+// EMPIRECAMPAIGN::CAMPAIGN_COMMAND_QUEUE::COMMAND_QUEUE_ENTRY
+struct TW_CampaignCommandEntry {
+    TW_CAString                 m_name;        // 0x00
+    uint32_t                    m_version;     // 0x0C  (the game's commands use 0)
+    FnCampaignCommandDispatcher m_dispatcher;  // 0x10  nullptr: process_commands skips the command
+    uint32_t                    m_id;          // 0x14  COMMAND_QUEUE_ID (hash of m_name)
+};
+
+// CA::KeyValuePair<card32, COMMAND_QUEUE_ENTRY>
+struct TW_CampaignCommandPair {
+    uint32_t                key;    // 0x00  command id, or the table's unused_key for an empty slot
+    TW_CampaignCommandEntry value;  // 0x04
+};
+
+// CA::HashTableNoRemove<card32, COMMAND_QUEUE_ENTRY> — CAMPAIGN_COMMAND_QUEUE::commands()::s_commands,
+// the process-wide registry of campaign commands (open addressing, linear probing, grows on insert).
+struct TW_CampaignCommandTable {
+    TW_CampaignCommandPair* pairs;       // 0x00
+    uint32_t                size;        // 0x04  number of slots
+    uint32_t                unused_key;  // 0x08  key of an empty slot
+
+    // Same probe as process_commands: from id % size to the end, then from the start.
+    TW_CampaignCommandPair* find(uint32_t id) const {
+        if (!pairs || size == 0) return nullptr;
+        const uint32_t start = id % size;
+        for (uint32_t n = 0; n < size; ++n) {
+            TW_CampaignCommandPair* p = &pairs[(start + n) % size];
+            if (p->key == id) return p;
+            if (p->key == unused_key) return nullptr;
+        }
+        return nullptr;
+    }
+};
+
+// Lua 5.1 lua_State header (the game's Lua). l_G identifies the Lua universe a thread belongs to.
+struct TW_LuaStateHeader {
+    void*   next;       // 0x00
+    uint8_t tt;         // 0x04
+    uint8_t marked;     // 0x05
+    uint8_t status;     // 0x06
+    uint8_t pad_07;
+    void*   top;        // 0x08
+    void*   base;       // 0x0C
+    void*   l_G;        // 0x10  global_State*
+};
+
 struct TW_CampaignEnv {
-    char                           pad_00[0x30];
+    char                           pad_00[0x28];
+    void*                          m_campaign_model;    // 0x28  CAMPAIGN_MODEL*
+    TW_CampaignCommandQueue*       m_local_command_queue; // 0x2C  commands issued by this machine
     void*                          m_game_core;         // 0x30  EMPIRECOMMON::GAME_CORE*
     char                           pad_34[0x28];
     TW_CampaignLoadGameDescription m_load_game;         // 0x5C  load game request descriptor
@@ -1046,7 +1127,26 @@ TW_ASSERT_OFFSET(TW_RegionData,    m_theatre,                0x94);
 TW_ASSERT_OFFSET(TW_CampaignModel, m_campaign_env,           0x10F0);
 TW_ASSERT_OFFSET(TW_CampaignModel, m_campaign_variables,     0x1100);
 TW_ASSERT_OFFSET(TW_Databases,     m_campaign_variables,     0x0000);
+TW_ASSERT_OFFSET(TW_CampaignEnv,   m_campaign_model,         0x28);
+TW_ASSERT_OFFSET(TW_CampaignEnv,   m_local_command_queue,    0x2C);
 TW_ASSERT_OFFSET(TW_CampaignEnv,   m_game_core,              0x30);
+TW_ASSERT_OFFSET(TW_CommandQueueData,      m_size,           0x5000);
+TW_ASSERT_OFFSET(TW_CampaignCommandQueue,  m_queue_data,     0x04);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_cq,             0x08);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_start,          0x0C);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_size,           0x10);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_cursor,         0x14);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_id,             0x18);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_version,        0x1C);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_index_tables,   0x20);
+TW_ASSERT_OFFSET(TW_CampaignCommandEntry,  m_version,        0x0C);
+TW_ASSERT_OFFSET(TW_CampaignCommandEntry,  m_dispatcher,     0x10);
+TW_ASSERT_OFFSET(TW_CampaignCommandEntry,  m_id,             0x14);
+TW_ASSERT_OFFSET(TW_CampaignCommandPair,   value,            0x04);
+TW_ASSERT_OFFSET(TW_CampaignCommandTable,  unused_key,       0x08);
+TW_ASSERT_OFFSET(TW_LuaStateHeader,        l_G,              0x10);
+static_assert(sizeof(TW_CampaignCommandQueue) == 0x5008, "CAMPAIGN_COMMAND_QUEUE is allocated with 0x5008 bytes");
+static_assert(sizeof(TW_CampaignCommandPair) == 0x1C, "command table slots are 0x1C bytes");
 TW_ASSERT_OFFSET(TW_CampaignEnv,   m_load_game,              0x5C);
 TW_ASSERT_OFFSET(TW_CampaignEnv,   m_quit_to_main_menu,      0x9C);
 TW_ASSERT_OFFSET(TW_CampaignEnv,   m_quit_to_windows,        0x9D);

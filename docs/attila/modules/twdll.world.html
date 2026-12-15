@@ -83,6 +83,10 @@
 unowned DLC.</td>
 	</tr>
 	<tr>
+	<td class="name" nowrap><a href="#AllowDisbandImmortalCharacters">AllowDisbandImmortalCharacters ([enabled=true])</a></td>
+	<td class="summary">Lets the player disband the units of immortal characters (their bodyguard units).</td>
+	</tr>
+	<tr>
 	<td class="name" nowrap><a href="#AllowGiftRegion">AllowGiftRegion ([enabled=true[, options]])</a></td>
 	<td class="summary">Offers the vanilla "Gift Region" diplomacy option between any factions, not only to hordes.</td>
 	</tr>
@@ -170,6 +174,16 @@ in any other deal.</td>
 	<td class="summary">Sets the reinforcement cap (maximum concurrent units per army in tactical battles) for battles started
 after this call.</td>
 	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#SetScriptEventHandler">SetScriptEventHandler (handler)</a></td>
+	<td class="summary">Sets the Lua function that receives campaign script events, and turns the script event command
+on (a function) or off (nil).</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#TriggerCampaignScriptEvent">TriggerCampaignScriptEvent (faction_cqi, trigger)</a></td>
+	<td class="summary">Sends a campaign script event: Attila's version of Warhammer 3's
+CampaignUI.TriggerCampaignScriptEvent.</td>
+	</tr>
 </table>
 
 <br/>
@@ -216,6 +230,49 @@ effect until disabled or the game exits (it is not rolled back on Lua teardown).
     <ul>
         <pre class="example"><span class="comment">-- In the frontend script:
 </span>twdll.world.<span class="function-name">AllowCustomCampaignKeys</span>()</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "AllowDisbandImmortalCharacters"></a>
+    <strong>AllowDisbandImmortalCharacters ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Lets the player disband the units of immortal characters (their bodyguard units).  The game
+greys out Disband for such a unit and skips it in a disband order. While this is on, a human
+faction's unit whose only obstacle is its immortal commander can be disbanded, from the units
+panel and through the disband order; the character is then recorded as convalescing (wounded),
+exactly as when he falls in battle, and comes back as wounded immortals do. The game's other
+rules are kept (for example, a general's unit can only be disbanded together with his whole
+army). AI factions and automatic disbands are unchanged. The disband order runs on every
+machine, so in multiplayer every player must have it on. Removed when the campaign's Lua
+state is torn down; call it again on every campaign load.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to allow it, false for vanilla behaviour
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if it is now allowed, false if not, nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="comment">-- In the campaign script:
+</span>twdll.world.<span class="function-name">AllowDisbandImmortalCharacters</span>()
+<span class="comment">-- Back to vanilla:
+</span>twdll.world.<span class="function-name">AllowDisbandImmortalCharacters</span>(<span class="keyword">false</span>)</pre>
     </ul>
 
 </dd>
@@ -858,6 +915,97 @@ Any value <code>&gt;= 0</code> is applied as an absolute cap.
 
 <span class="comment">-- Restore vanilla behavior:
 </span>twdll.world.<span class="function-name">SetReinforcementCap</span>()</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "SetScriptEventHandler"></a>
+    <strong>SetScriptEventHandler (handler)</strong>
+    </dt>
+    <dd>
+    Sets the Lua function that receives campaign script events, and turns the script event command
+on (a function) or off (nil).  Attila's version of Warhammer 3's UITriggerScriptEvent: an event sent
+with TriggerCampaignScriptEvent runs this function on every machine of a multiplayer campaign, in
+the same game tick, so the function may change the game (treasury, units, characters, diplomacy...)
+without a desync. It must decide only from its arguments and the game state, never from things that
+differ between machines (the local faction, the UI, the camera, Lua's own math.random).
+The function receives (faction_cqi, trigger): the numbers and text given to
+TriggerCampaignScriptEvent. It runs in the Lua state that called this function; set it from the
+campaign script's main chunk or an event callback, not from inside a coroutine. Errors in it are
+written to the twdll log. In multiplayer every player must set a handler; a machine without one
+skips the event, and if the handler changes the game, that machine desyncs. Campaign only. Removed
+when the campaign's Lua state is torn down; call it again on every campaign load.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">handler</span>
+            <span class="types"><span class="type">function</span> or <span class="type">nil</span></span>
+         function(faction_cqi, trigger), or nil to turn script events off
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if script events are on, false if off, nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example">twdll.world.<span class="function-name">SetScriptEventHandler</span>(<span class="keyword">function</span>(faction_cqi, trigger)
+    <span class="keyword">if</span> trigger == <span class="string">"my_mod_bonus"</span> <span class="keyword">then</span>
+        <span class="keyword">local</span> faction = scripting.game_interface:<span class="function-name">model</span>():<span class="function-name">faction_for_command_queue_index</span>(faction_cqi)
+        scripting.game_interface:<span class="function-name">treasury_mod</span>(faction:<span class="function-name">name</span>(), <span class="number">500</span>)
+    <span class="keyword">end</span>
+<span class="keyword">end</span>)</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "TriggerCampaignScriptEvent"></a>
+    <strong>TriggerCampaignScriptEvent (faction_cqi, trigger)</strong>
+    </dt>
+    <dd>
+    Sends a campaign script event: Attila's version of Warhammer 3's
+CampaignUI.TriggerCampaignScriptEvent.  The event goes into this machine's command queue, like a
+player's order, and the function set with SetScriptEventHandler runs with (faction_cqi, trigger)
+on every machine of a multiplayer campaign in the same game tick (in single player, on this
+machine). Use it in UI events (ComponentLClickUp, PanelOpenedCampaign...), which run only on the
+machine where the player clicked: send the event there and make the game change in the handler.
+The handler runs a moment later, not before this function returns. The faction cqi is not checked;
+pass the local faction's cqi as Warhammer 3 does. Script events must be on (SetScriptEventHandler).
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">faction_cqi</span>
+            <span class="types"><span class="type">number</span></span>
+         command queue index of the faction the event is for
+        </li>
+        <li><span class="parameter">trigger</span>
+            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
+         text passed to the handler, at most 1024 bytes, no zero bytes
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if the event was queued, false if not (script events off, no campaign, queue full, bad arguments), nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="comment">-- In a UI event (runs only on the clicking machine):
+</span><span class="keyword">local</span> faction = scripting.game_interface:<span class="function-name">model</span>():<span class="function-name">world</span>():<span class="function-name">faction_by_key</span>(cm:<span class="function-name">get_local_faction</span>())
+twdll.world.<span class="function-name">TriggerCampaignScriptEvent</span>(faction:<span class="function-name">command_queue_index</span>(), <span class="string">"my_mod_bonus"</span>)</pre>
     </ul>
 
 </dd>

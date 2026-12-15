@@ -36,6 +36,7 @@ extern void register_mercenary_pool_methods(lua_State *L);
 extern const luaL_Reg tweaker_functions[];
 extern void register_tweaker_methods(lua_State *L);
 extern void uninstall_tweakers();
+extern void script_event_on_lua_state_closed(lua_State* L);
 
 static bool g_is_initialized = false;
 static bool g_api_resolved = false;   // game/Lua function addresses, resolved once per process
@@ -47,7 +48,9 @@ static bool g_api_resolved = false;   // game/Lua function addresses, resolved o
 // let one state's teardown silently disable the hooks another state still uses.
 static int g_lua_state_count = 0;
 
-static int l_twdll_gc_cleanup(lua_State*) {
+static int l_twdll_gc_cleanup(lua_State* L) {
+    // A campaign script event handler lives in one Lua state; forget it when that state goes.
+    script_event_on_lua_state_closed(L);
     if (g_lua_state_count > 0) --g_lua_state_count;
     Log("[twdll] GC destroying Lua state — %d state(s) still using the runtime", g_lua_state_count);
     if (g_lua_state_count == 0 && g_is_initialized) {

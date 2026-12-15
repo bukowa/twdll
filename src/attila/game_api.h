@@ -25,6 +25,26 @@ extern FnResolvePortraitPath g_resolve_portrait_path;
 using FnCaStringAssign = void*(__thiscall*)(void* str, const char* src);
 extern FnCaStringAssign g_ca_string_assign;
 
+// ── Campaign command registry (world.SetScriptEventHandler / TriggerCampaignScriptEvent) ──
+// Taken from the game's own static registration of a campaign command; resolved once per
+// process by resolve_campaign_command_api() (game_sigs.cpp).
+namespace twdll { struct TW_CampaignCommandTable; }
+// EMPIRECOMMON::COMMAND_QUEUE_ID::COMMAND_QUEUE_ID(const char* name): id = hash of the name
+using FnCommandQueueIdCtor = uint32_t*(__thiscall*)(uint32_t* id, const char* name);
+extern FnCommandQueueIdCtor g_command_queue_id_ctor;
+// EMPIRECAMPAIGN::CAMPAIGN_COMMAND_QUEUE::commands(): the registry (thread-safe static)
+using FnCampaignCommandTableGet = twdll::TW_CampaignCommandTable*(__cdecl*)();
+extern FnCampaignCommandTableGet g_campaign_command_table_get;
+// HashTableNoRemove<card32, COMMAND_QUEUE_ENTRY>::set(key, value): inserts or replaces (copies value)
+using FnCampaignCommandTableSet = void(__thiscall*)(twdll::TW_CampaignCommandTable* table, const uint32_t* key, const void* value);
+extern FnCampaignCommandTableSet g_campaign_command_table_set;
+// CA::String::String(const char*) and CA::String::~String()
+using FnCaStringCtor = void*(__thiscall*)(void* str, const char* src);
+extern FnCaStringCtor g_ca_string_ctor;
+using FnCaStringDtor = void(__thiscall*)(void* str);
+extern FnCaStringDtor g_ca_string_dtor;
+bool resolve_campaign_command_api();
+
 // CA::UniString::operator=(const wchar_t* src)
 using FnCaUniStringAssign = void*(__thiscall*)(void* unistr, const wchar_t* src);
 extern FnCaUniStringAssign g_ca_unistring_assign;

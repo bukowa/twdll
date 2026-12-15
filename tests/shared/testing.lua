@@ -550,6 +550,28 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7i: twdll.world campaign script events
+        -- The event is handled on a later game tick, after this suite has finished, so its
+        -- delivery is logged on its own as "[TEST] Test 7i delivery: OK / FAILED".
+        -- ======================================================
+        test("Test 7i: SetScriptEventHandler / TriggerCampaignScriptEvent", function(t)
+            local on = twdll.world.SetScriptEventHandler(function(cqi, trigger)
+                local ok = cqi == 4242 and trigger == "twdll_test_7i"
+                twdll.core.Log("[TEST] Test 7i delivery: " .. (ok and "OK" or "FAILED") ..
+                    " (cqi " .. tostring(cqi) .. ", trigger '" .. tostring(trigger) .. "')")
+                twdll.world.SetScriptEventHandler(nil)
+            end)
+            if on == nil then
+                return t:skip("campaign command registry not found in this build")
+            end
+            t:assert_eq(on, true, "SetScriptEventHandler(function) -> true")
+            t:assert_eq(twdll.world.TriggerCampaignScriptEvent(4242, "twdll_test_7i"), true, "TriggerCampaignScriptEvent queued")
+            t:assert_eq(twdll.world.TriggerCampaignScriptEvent(4242, string.rep("x", 1025)), false, "trigger over 1024 bytes refused")
+            t:assert_eq(twdll.world.TriggerCampaignScriptEvent("4242", 1), false, "wrong argument types refused")
+            t:assert_eq(twdll.core.GetApiVersion() >= 19, true, "API version is at least 19")
+        end)
+
+        -- ======================================================
         -- TEST 8: game:add_unit_to_force — add 80 units to every army
         -- ======================================================
         test("Test 8: game:add_unit_to_force (add 80 to our armies)", function(t)

@@ -8,9 +8,12 @@
 #include <MinHook.h>
 #include <intrin.h>
 
+#include "../common/runtime.h"
+
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 using twdll::TW_World;
 
@@ -1288,7 +1291,260 @@ static int EnableThirdSkillLevelPip(lua_State* L) {
     return 1;
 }
 
+// ---- Campaign script events through the command queue ----------------------------------
+// Warhammer 3's CampaignUI.TriggerCampaignScriptEvent for Attila. The game's campaign commands
+// (CCQ_*) are what makes multiplayer stay in sync: the machine that issues one writes it into
+// its local command queue, each tick carries every player's queue, and every machine runs the
+// command's handler in the same tick. The commands live in a registry keyed by a hash of their
+// name; twdll adds one more, CCQ_TWDLL_SCRIPT_EVENT (payload: faction cqi, trigger string), whose
+// handler calls the Lua function given to SetScriptEventHandler. A machine whose registry lacks
+// the command skips it (process_commands ignores unknown ids).
+// The registry cannot remove an entry: SetScriptEventHandler(nil) and Lua teardown set the
+// entry's handler to nullptr, which process_commands treats as "skip", as for an unknown id.
+namespace {
+constexpr const char* kScriptEventCommandName = "CCQ_TWDLL_SCRIPT_EVENT";
+constexpr uint8_t     kScriptEventVersion     = 1;     // payload format: u32 cqi, u16 length, bytes
+constexpr uint32_t    kScriptEventHeaderSize  = 7;     // u16 size, u32 id, u8 version
+constexpr uint32_t    kScriptEventMaxTrigger  = 1024;  // bytes; one tick's queue holds 20 KB
+const std::string     kScriptEventHandlerKey  = std::string(TWDLL_NAMESPACE) + ".script_event_handler";
+
+uint32_t   g_script_event_id      = 0;        // command id, set once registered
+bool       g_script_event_on      = false;    // the registry entry points at our handler
+lua_State* g_script_event_lua     = nullptr;  // Lua state that holds the handler
+void*      g_script_event_lua_G   = nullptr;  // its global_State, to recognise it on teardown
+
+void* lua_global_of(lua_State* L) {
+    return L ? reinterpret_cast<twdll::TW_LuaStateHeader*>(L)->l_G : nullptr;
+}
+
+void __cdecl script_event_dispatch(twdll::TW_CampaignCommandReader* reader, void* /*campaign_model*/) {
+    if (!reader || reader->m_error || !reader->m_cq) return;
+    if (reader->m_version != kScriptEventVersion) {
+        Log("[twdll] script event: version %u not understood - skipped", reader->m_version);
+        return;
+    }
+    const uint8_t* p   = reader->m_cq->m_data + reader->m_cursor;
+    const uint32_t end = reader->m_start + reader->m_size;
+    if (end > sizeof(reader->m_cq->m_data) || reader->m_cursor + 6 > end) return;
+    const uint32_t cqi = p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<uint32_t>(p[3]) << 24);
+    const uint32_t len = p[4] | (p[5] << 8);
+    if (reader->m_cursor + 6 + len > end) return;
+    const std::string trigger(reinterpret_cast<const char*>(p + 6), len);
+
+    lua_State* L = g_script_event_lua;
+    if (!L) {
+        Log("[twdll] script event '%s' (faction cqi %u): no handler - skipped", trigger.c_str(), cqi);
+        return;
+    }
+    l_getfield(L, LUA_REGISTRYINDEX, kScriptEventHandlerKey.c_str());
+    if (l_type(L, -1) != LUA_TFUNCTION) {
+        l_pop(L, 1);
+        return;
+    }
+    l_pushinteger(L, static_cast<lua_Integer>(cqi));
+    l_pushstring(L, trigger.c_str());
+    if (l_pcall(L, 2, 0, 0) != 0) {
+        const char* err = l_type(L, -1) == LUA_TSTRING ? l_checkstring(L, -1) : "(no message)";
+        Log("[twdll] script event '%s': handler error: %s", trigger.c_str(), err);
+        l_pop(L, 1);
+    }
+}
+
+// Inserts the command or points its existing entry at script_event_dispatch.
+bool register_script_event_command() {
+    if (!resolve_campaign_command_api()) return false;
+    twdll::TW_CampaignCommandTable* table = g_campaign_command_table_get();
+    if (!table) return false;
+    uint32_t id = 0;
+    g_command_queue_id_ctor(&id, kScriptEventCommandName);
+    if (twdll::TW_CampaignCommandPair* slot = table->find(id)) {
+        const twdll::TW_CAString& name = slot->value.m_name;
+        if (!name.m_data || std::strcmp(name.m_data, kScriptEventCommandName) != 0) {
+            Log("[twdll] script event: command id 0x%08X is taken by '%s' - not registered",
+                id, name.m_data ? name.m_data : "?");
+            return false;
+        }
+        slot->value.m_dispatcher = &script_event_dispatch;
+    } else {
+        twdll::TW_CampaignCommandEntry entry = {};
+        g_ca_string_ctor(&entry.m_name, kScriptEventCommandName);
+        entry.m_version    = kScriptEventVersion;
+        entry.m_dispatcher = &script_event_dispatch;
+        entry.m_id         = id;
+        g_campaign_command_table_set(table, &id, &entry);   // copies the entry
+        g_ca_string_dtor(&entry.m_name);
+        twdll::TW_CampaignCommandPair* added = table->find(id);
+        if (!added || added->value.m_dispatcher != &script_event_dispatch) {
+            Log("[twdll] script event: insert into the command registry failed");
+            return false;
+        }
+    }
+    g_script_event_id = id;
+    g_script_event_on = true;
+    Log("[twdll] script event: %s registered (id 0x%08X)", kScriptEventCommandName, id);
+    return true;
+}
+
+void unregister_script_event_command() {
+    if (!g_script_event_on) return;
+    g_script_event_on = false;
+    twdll::TW_CampaignCommandTable* table = g_campaign_command_table_get();
+    twdll::TW_CampaignCommandPair* slot = table ? table->find(g_script_event_id) : nullptr;
+    if (slot && slot->value.m_dispatcher == &script_event_dispatch) slot->value.m_dispatcher = nullptr;
+    Log("[twdll] script event: command handler removed");
+}
+
+void clear_script_event_handler() {
+    g_script_event_lua   = nullptr;
+    g_script_event_lua_G = nullptr;
+}
+
+void remove_script_event() {
+    unregister_script_event_command();
+    clear_script_event_handler();
+}
+
+// The local command queue of the running campaign, or nullptr.
+twdll::TW_CampaignCommandQueue* local_command_queue() {
+    auto* model = static_cast<twdll::TW_CampaignModel*>(g_campaign_model);
+    auto* env = model ? static_cast<twdll::TW_CampaignEnv*>(model->m_campaign_env) : nullptr;
+    if (!env || env->m_campaign_model != model) return nullptr;
+    return env->m_local_command_queue;
+}
+} // namespace
+
+// Called for every Lua state that closes (main.cpp): drops the handler if it lived there.
+void script_event_on_lua_state_closed(lua_State* L) {
+    if (g_script_event_lua_G && lua_global_of(L) == g_script_event_lua_G) {
+        clear_script_event_handler();
+        Log("[twdll] script event: handler's Lua state closed - handler dropped");
+    }
+}
+
+/***
+Sets the Lua function that receives campaign script events, and turns the script event command
+on (a function) or off (nil). Attila's version of Warhammer 3's UITriggerScriptEvent: an event sent
+with TriggerCampaignScriptEvent runs this function on every machine of a multiplayer campaign, in
+the same game tick, so the function may change the game (treasury, units, characters, diplomacy...)
+without a desync. It must decide only from its arguments and the game state, never from things that
+differ between machines (the local faction, the UI, the camera, Lua's own math.random).
+The function receives (faction_cqi, trigger): the numbers and text given to
+TriggerCampaignScriptEvent. It runs in the Lua state that called this function; set it from the
+campaign script's main chunk or an event callback, not from inside a coroutine. Errors in it are
+written to the twdll log. In multiplayer every player must set a handler; a machine without one
+skips the event, and if the handler changes the game, that machine desyncs. Campaign only. Removed
+when the campaign's Lua state is torn down; call it again on every campaign load.
+@function SetScriptEventHandler
+@tparam function|nil handler function(faction_cqi, trigger), or nil to turn script events off
+@treturn boolean|nil true if script events are on, false if off, nil if the code was not found in this game build
+@usage
+twdll.world.SetScriptEventHandler(function(faction_cqi, trigger)
+    if trigger == "my_mod_bonus" then
+        local faction = scripting.game_interface:model():faction_for_command_queue_index(faction_cqi)
+        scripting.game_interface:treasury_mod(faction:name(), 500)
+    end
+end)
+*/
+static int SetScriptEventHandler(lua_State* L) {
+    const int type = l_type(L, 1);
+    if (type != LUA_TFUNCTION && type != LUA_TNIL && type != LUA_TNONE) {
+        Log("[twdll] SetScriptEventHandler: argument must be a function or nil");
+        l_pushboolean(L, g_script_event_on);
+        return 1;
+    }
+    if (!resolve_campaign_command_api()) {
+        l_pushnil(L);
+        return 1;
+    }
+    if (type == LUA_TFUNCTION) {
+        l_pushvalue(L, 1);
+        l_setfield(L, LUA_REGISTRYINDEX, kScriptEventHandlerKey.c_str());
+        if (register_script_event_command()) {
+            g_script_event_lua   = L;
+            g_script_event_lua_G = lua_global_of(L);
+        }
+    } else {
+        l_pushnil(L);
+        l_setfield(L, LUA_REGISTRYINDEX, kScriptEventHandlerKey.c_str());
+        remove_script_event();
+    }
+    l_pushboolean(L, g_script_event_on);
+    return 1;
+}
+
+/***
+Sends a campaign script event: Attila's version of Warhammer 3's
+CampaignUI.TriggerCampaignScriptEvent. The event goes into this machine's command queue, like a
+player's order, and the function set with SetScriptEventHandler runs with (faction_cqi, trigger)
+on every machine of a multiplayer campaign in the same game tick (in single player, on this
+machine). Use it in UI events (ComponentLClickUp, PanelOpenedCampaign...), which run only on the
+machine where the player clicked: send the event there and make the game change in the handler.
+The handler runs a moment later, not before this function returns. The faction cqi is not checked;
+pass the local faction's cqi as Warhammer 3 does. Script events must be on (SetScriptEventHandler).
+@function TriggerCampaignScriptEvent
+@tparam number faction_cqi command queue index of the faction the event is for
+@tparam string trigger text passed to the handler, at most 1024 bytes, no zero bytes
+@treturn boolean|nil true if the event was queued, false if not (script events off, no campaign, queue full, bad arguments), nil if the code was not found in this game build
+@usage
+-- In a UI event (runs only on the clicking machine):
+local faction = scripting.game_interface:model():world():faction_by_key(cm:get_local_faction())
+twdll.world.TriggerCampaignScriptEvent(faction:command_queue_index(), "my_mod_bonus")
+*/
+static int TriggerCampaignScriptEvent(lua_State* L) {
+    if (!resolve_campaign_command_api()) {
+        l_pushnil(L);
+        return 1;
+    }
+    if (l_type(L, 1) != LUA_TNUMBER || l_type(L, 2) != LUA_TSTRING) {
+        Log("[twdll] TriggerCampaignScriptEvent: expected (faction_cqi, trigger)");
+        l_pushboolean(L, false);
+        return 1;
+    }
+    const uint32_t cqi = static_cast<uint32_t>(l_tointeger(L, 1));
+    size_t len = 0;
+    const char* trigger = l_checklstring(L, 2, &len);
+    if (len > kScriptEventMaxTrigger || std::memchr(trigger, 0, len)) {
+        Log("[twdll] TriggerCampaignScriptEvent: trigger too long (%u bytes) or contains a zero byte",
+            static_cast<unsigned>(len));
+        l_pushboolean(L, false);
+        return 1;
+    }
+    twdll::TW_CampaignCommandQueue* queue = g_script_event_on ? local_command_queue() : nullptr;
+    if (!queue) {
+        Log("[twdll] TriggerCampaignScriptEvent: script events off or no campaign - '%s' not sent", trigger);
+        l_pushboolean(L, false);
+        return 1;
+    }
+    twdll::TW_CommandQueueData& q = queue->m_queue_data;
+    const uint32_t total = kScriptEventHeaderSize + 6 + static_cast<uint32_t>(len);
+    if (q.m_size > sizeof(q.m_data) || total > sizeof(q.m_data) - q.m_size) {
+        Log("[twdll] TriggerCampaignScriptEvent: command queue full - '%s' not sent", trigger);
+        l_pushboolean(L, false);
+        return 1;
+    }
+    uint8_t* p = q.m_data + q.m_size;
+    p[0]  = static_cast<uint8_t>(total);
+    p[1]  = static_cast<uint8_t>(total >> 8);
+    p[2]  = static_cast<uint8_t>(g_script_event_id >> 24);    // the id is stored big endian
+    p[3]  = static_cast<uint8_t>(g_script_event_id >> 16);
+    p[4]  = static_cast<uint8_t>(g_script_event_id >> 8);
+    p[5]  = static_cast<uint8_t>(g_script_event_id);
+    p[6]  = kScriptEventVersion;
+    p[7]  = static_cast<uint8_t>(cqi);
+    p[8]  = static_cast<uint8_t>(cqi >> 8);
+    p[9]  = static_cast<uint8_t>(cqi >> 16);
+    p[10] = static_cast<uint8_t>(cqi >> 24);
+    p[11] = static_cast<uint8_t>(len);
+    p[12] = static_cast<uint8_t>(len >> 8);
+    std::memcpy(p + 13, trigger, len);
+    q.m_size += total;
+    l_pushboolean(L, true);
+    return 1;
+}
+
 extern const luaL_Reg world_functions[] = {
+    {"SetScriptEventHandler",       SetScriptEventHandler},
+    {"TriggerCampaignScriptEvent",  TriggerCampaignScriptEvent},
     {"EnableThirdSkillLevelPip",    EnableThirdSkillLevelPip},
     {"ProtectGovernorsOnRegionTrade", ProtectGovernorsOnRegionTrade},
     {"EnableAiRecruitInArmyRegion", EnableAiRecruitInArmyRegion},
@@ -1344,6 +1600,7 @@ void uninstall_world_hook() {
     remove_army_region_recruit();
     remove_disband_immortal_hooks();
     remove_skill_pip3();
+    remove_script_event();
 
     if (world_ctor_addr) {
         MH_DisableHook(reinterpret_cast<void*>(world_ctor_addr));

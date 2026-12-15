@@ -3,6 +3,9 @@
 #include "../common/tw.h"
 #include "../common/game_api.h"
 #include "../common/log.h"
+#include "../common/signature_scanner.h"
+#include <windows.h>
+#include <psapi.h>
 
 // clang-format off
 #define NEW_FACTION_LEADER_SIG  "83 EC ? 53 55 56 57 8B F9 8D 4C 24 ? 68 ? ? ? ? 8B B7 ? ? ? ? E8 ? ? ? ? 8D 44 24"
@@ -323,3 +326,74 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"UIDLL::HudClanButton faction flag set image",        (void**)&g_hud_faction_flag_set_image, HUD_FACTION_FLAG_SET_IMAGE_SIG},
     {nullptr, nullptr, nullptr}
 };
+
+// ---- Campaign command registry --------------------------------------------------------
+// Every campaign command (CCQ_*) is registered by a static initializer of the same shape:
+//   push name / mov ecx, &id / call COMMAND_QUEUE_ID ctor / ... / call commands() /
+//   push name / lea ecx, [esp+8] / mov esi, eax / call CA::String ctor / push name /
+//   lea ecx, [esp+0x1C] / mov [esp+0x14], 0 (version) / mov [esp+0x18], dispatcher /
+//   call COMMAND_QUEUE_ID ctor / lea eax, [esp+4] / mov ecx, esi / push eax / push &id /
+//   call HashTableNoRemove::set / lea ecx, [esp+4] / call CA::String dtor
+// The 200 initializers of Attila 1.6.0 all match this pattern and call the same five
+// functions. The site is anchored on the push of the "CCQ_SET_UNIT_CUSTOM_NAME" string, so the
+// match is unique; the five callees are read from their call instructions.
+#define CAMPAIGN_COMMAND_REGISTRATION_ANCHOR "CCQ_SET_UNIT_CUSTOM_NAME"
+#define CAMPAIGN_COMMAND_REGISTRATION_SIG "68 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? A1 ? ? ? ? 51 8B CC 89 01 E8 ? ? ? ? 83 C4 04 E8 ? ? ? ? 68 ? ? ? ? 8D 4C 24 08 8B F0 E8 ? ? ? ? 68 ? ? ? ? 8D 4C 24 1C C7 44 24 14 00 00 00 00 C7 44 24 18 ? ? ? ? E8 ? ? ? ? 8D 44 24 04 8B CE 50 68 ? ? ? ? E8 ? ? ? ? 8D 4C 24 04 E8"
+constexpr size_t kRegistrationSiteSize = 0x6E;   // through the rel32 of the String dtor call
+constexpr size_t kCallIdCtor     = 0x0A;          // E8 offsets inside the site
+constexpr size_t kCallTableGet   = 0x21;
+constexpr size_t kCallStringCtor = 0x31;
+constexpr size_t kCallTableSet   = 0x60;
+constexpr size_t kCallStringDtor = 0x69;
+
+FnCommandQueueIdCtor      g_command_queue_id_ctor      = nullptr;
+FnCampaignCommandTableGet g_campaign_command_table_get = nullptr;
+FnCampaignCommandTableSet g_campaign_command_table_set = nullptr;
+FnCaStringCtor            g_ca_string_ctor             = nullptr;
+FnCaStringDtor            g_ca_string_dtor             = nullptr;
+
+static uintptr_t call_target(uintptr_t call_insn) {
+    if (*reinterpret_cast<const uint8_t*>(call_insn) != 0xE8) return 0;
+    return call_insn + 5 + *reinterpret_cast<const int32_t*>(call_insn + 1);
+}
+
+bool resolve_campaign_command_api() {
+    static int s_state = 0;   // 0 not tried, 1 resolved, -1 failed (addresses never change)
+    if (s_state != 0) return s_state > 0;
+    s_state = -1;
+    if (!g_empire_module) {
+        Log("[twdll] campaign command registry: game module not set");
+        return false;
+    }
+    MODULEINFO mi = {};
+    if (!GetModuleInformation(GetCurrentProcess(), g_empire_module, &mi, sizeof(mi))) {
+        Log("[twdll] campaign command registry: GetModuleInformation failed (%lu)", GetLastError());
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(g_empire_module);
+    const size_t    size = mi.SizeOfImage;
+    const uintptr_t name = Scanner::FindString(base, size, CAMPAIGN_COMMAND_REGISTRATION_ANCHOR);
+    const uintptr_t site = name ? Scanner::FindPushRef(base, size, name) : 0;
+    if (!site || Scanner::find_signature(site, kRegistrationSiteSize, CAMPAIGN_COMMAND_REGISTRATION_SIG) != site) {
+        Log("[twdll] campaign command registry: registration site not found (string 0x%08X, push 0x%08X)", name, site);
+        return false;
+    }
+    const uintptr_t id_ctor  = call_target(site + kCallIdCtor);
+    const uintptr_t get      = call_target(site + kCallTableGet);
+    const uintptr_t str_ctor = call_target(site + kCallStringCtor);
+    const uintptr_t set      = call_target(site + kCallTableSet);
+    const uintptr_t str_dtor = call_target(site + kCallStringDtor);
+    if (!id_ctor || !get || !str_ctor || !set || !str_dtor) {
+        Log("[twdll] campaign command registry: unexpected call layout at 0x%08X", site);
+        return false;
+    }
+    g_command_queue_id_ctor      = reinterpret_cast<FnCommandQueueIdCtor>(id_ctor);
+    g_campaign_command_table_get = reinterpret_cast<FnCampaignCommandTableGet>(get);
+    g_ca_string_ctor             = reinterpret_cast<FnCaStringCtor>(str_ctor);
+    g_campaign_command_table_set = reinterpret_cast<FnCampaignCommandTableSet>(set);
+    g_ca_string_dtor             = reinterpret_cast<FnCaStringDtor>(str_dtor);
+    Log("[twdll] campaign command registry: site 0x%08X, id 0x%08X, table 0x%08X, set 0x%08X",
+        site, id_ctor, get, set);
+    s_state = 1;
+    return true;
+}
