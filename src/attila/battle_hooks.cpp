@@ -23,6 +23,8 @@ using twdll::TW_BattleHealthBar;
 using twdll::TW_UnitCardUpdateInfo;
 using twdll::TW_BattleUIUnit;
 using twdll::TW_BattleUnit;
+using twdll::TW_BattleSquadTask;
+using twdll::TW_SquadTaskAttackUnitMissile;
 using twdll::TW_BattleEntity;
 
 bool building_scale_available();
@@ -690,6 +692,39 @@ bool __fastcall HookedIsBehaviourAllowed(void* self, void* /*edx*/, int behaviou
     return orig_is_behaviour_allowed(self, behaviour);
 }
 
+typedef bool(__thiscall* t_should_pursue_enemy)(void* self, bool initial_pursuit);
+typedef bool(__thiscall* t_should_intercept_target)(void* self);
+t_should_pursue_enemy     orig_should_pursue_enemy = nullptr;
+t_should_intercept_target orig_should_intercept_target = nullptr;
+uintptr_t                 g_guard_pursue_hook_addr = 0;
+uintptr_t                 g_guard_intercept_hook_addr = 0;
+
+bool squad_task_unit_guarded(const TW_BattleSquadTask* task) {
+    const TW_BattleUnit* unit = task->m_squad ? task->m_squad->m_unit : nullptr;
+    return unit && (unit->m_current_behaviour_states & 1u) != 0;
+}
+
+// Thrones of Britannia: a unit in guard mode never pursues (Attila pursued regardless).
+bool __fastcall HookedShouldPursueEnemy(void* self, void* /*edx*/, bool initial_pursuit) {
+    if (squad_task_unit_guarded(static_cast<const TW_BattleSquadTask*>(self))) return false;
+    return orig_should_pursue_enemy(self, initial_pursuit);
+}
+
+// Thrones of Britannia: once a guarded missile unit has fired on this order it no longer moves to
+// get a shot (it still closes in for the first volley).
+bool __fastcall HookedShouldInterceptTarget(void* self, void* /*edx*/) {
+    const auto* task = static_cast<const TW_SquadTaskAttackUnitMissile*>(self);
+    if (task->m_fired_since_last_reform && squad_task_unit_guarded(&task->base)) return false;
+    return orig_should_intercept_target(self);
+}
+
+void remove_one_guard_hook(uintptr_t& addr) {
+    if (!addr) return;
+    MH_DisableHook(reinterpret_cast<void*>(addr));
+    MH_RemoveHook(reinterpret_cast<void*>(addr));
+    addr = 0;
+}
+
 bool create_guard_hook(uintptr_t target, void* detour, void** original, const char* name) {
     MH_STATUS mhs = MH_CreateHook(reinterpret_cast<void*>(target), detour, original);
     if (mhs != MH_OK) {
@@ -708,6 +743,10 @@ bool create_guard_hook(uintptr_t target, void* detour, void** original, const ch
 }
 
 void remove_guard_hooks() {
+    remove_one_guard_hook(g_guard_pursue_hook_addr);
+    remove_one_guard_hook(g_guard_intercept_hook_addr);
+    orig_should_pursue_enemy = nullptr;
+    orig_should_intercept_target = nullptr;
     if (g_guard_states_hook_addr) {
         MH_DisableHook(reinterpret_cast<void*>(g_guard_states_hook_addr));
         MH_RemoveHook(reinterpret_cast<void*>(g_guard_states_hook_addr));
@@ -735,6 +774,28 @@ bool install_guard_hooks() {
         return false;
     }
     g_guard_allowed_hook_addr = g_unit_is_behaviour_allowed_addr;
+    // Thrones of Britannia's guard checks; if a signature is missing the button still works,
+    // without that check.
+    if (g_squad_melee_should_pursue_addr) {
+        if (!create_guard_hook(g_squad_melee_should_pursue_addr, reinterpret_cast<void*>(HookedShouldPursueEnemy),
+                               reinterpret_cast<void**>(&orig_should_pursue_enemy), "should_pursue_enemy")) {
+            remove_guard_hooks();
+            return false;
+        }
+        g_guard_pursue_hook_addr = g_squad_melee_should_pursue_addr;
+    } else {
+        Log("[twdll] EnableGuardModeToggle: should_pursue_enemy not found - guarded units still pursue");
+    }
+    if (g_squad_missile_should_intercept_addr) {
+        if (!create_guard_hook(g_squad_missile_should_intercept_addr, reinterpret_cast<void*>(HookedShouldInterceptTarget),
+                               reinterpret_cast<void**>(&orig_should_intercept_target), "should_intercept_target")) {
+            remove_guard_hooks();
+            return false;
+        }
+        g_guard_intercept_hook_addr = g_squad_missile_should_intercept_addr;
+    } else {
+        Log("[twdll] EnableGuardModeToggle: should_intercept_target not found - guarded missile units still advance");
+    }
     return true;
 }
 } // namespace
@@ -746,6 +807,11 @@ not attack enemies it was not ordered to attack) but hides the button and keeps 
 every unit. While enabled, the button is built for any selection that has no ship group, and
 turning it off stays off (the game switched it back on at every dismount, conversion and similar
 update).
+
+Attila's own guard check only stops a unit attacking routing enemies near it that are not its
+target. While enabled, guard mode also does what it does in Thrones of Britannia: a guarded unit
+does not pursue an enemy that routs, and a guarded missile unit that has fired on its current order
+no longer moves to get a shot (it still closes in for the first volley).
 
 The default state of a new unit is on, as in vanilla Attila; pass `default_on = false` for
 Thrones of Britannia's default (off).

@@ -567,6 +567,28 @@ struct TW_BattleUnit {
     TW_LandStats                   stats;           // 0x1220  (m_stat_modifier_manager.m_stats)
     char                           pad_127C[0x9A8]; // pad to m_num_men_initial (0x127C + 0x9A8 = 0x1C24)
     int                            num_men_initial; // 0x1C24
+    char                           pad_1C28[0x3B8];
+    uint32_t                       m_allowed_behaviours;        // 0x1FE0  bit 0 = DEFEND (guard mode)
+    uint32_t                       m_current_behaviour_states;  // 0x1FE4
+};
+
+// EMPIREBATTLE::SQUAD — selected fields
+struct TW_BattleSquad {
+    char           pad_00[0x510];
+    TW_BattleUnit* m_unit;                  // 0x510
+};
+
+// EMPIREBATTLE::SQUAD_TASK — the squad the task runs on
+struct TW_BattleSquadTask {
+    void*           vtable;                 // 0x0
+    TW_BattleSquad* m_squad;                // 0x4
+};
+
+// EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MISSILE — selected fields
+struct TW_SquadTaskAttackUnitMissile {
+    TW_BattleSquadTask base;                // 0x0
+    char               pad_08[0x15C];
+    bool               m_fired_since_last_reform;  // 0x164  set by fire_enter, cleared only by the ctor
 };
 
 // EMPIREBATTLE::BATTLE_SCRIPT_UNIT — Lua-facing wrapper
@@ -963,6 +985,11 @@ TW_ASSERT_OFFSET(TW_BattleEntity,           m_hit_points,            0x710);
 TW_ASSERT_OFFSET(TW_BattleUnit,             m_men,                   0x40);
 TW_ASSERT_OFFSET(TW_BattleUnit,             stats,                   0x1220);
 TW_ASSERT_OFFSET(TW_BattleUnit,             num_men_initial,         0x1C24);
+TW_ASSERT_OFFSET(TW_BattleUnit,             m_allowed_behaviours,    0x1FE0);
+TW_ASSERT_OFFSET(TW_BattleUnit,             m_current_behaviour_states, 0x1FE4);
+TW_ASSERT_OFFSET(TW_BattleSquad,            m_unit,                  0x510);
+TW_ASSERT_OFFSET(TW_BattleSquadTask,        m_squad,                 0x4);
+TW_ASSERT_OFFSET(TW_SquadTaskAttackUnitMissile, m_fired_since_last_reform, 0x164);
 TW_ASSERT_OFFSET(TW_BattleScriptUnit,       m_unit,                  0x4);
 TW_ASSERT_OFFSET(TW_BattleUIUnit,           m_num_men_initial,       0xC0);
 TW_ASSERT_OFFSET(TW_BattleUIUnit,           m_num_men,               0xDC);

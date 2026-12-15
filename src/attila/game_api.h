@@ -146,6 +146,11 @@ extern uintptr_t g_update_card_info_addr;
 extern uintptr_t g_unit_behaviour_states_update_addr;
 extern uintptr_t g_unit_is_behaviour_allowed_addr;
 
+// EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MELEE::should_pursue_enemy and
+// SQUAD_TASK_ATTACK_UNIT_MISSILE::should_intercept_target (battle.EnableGuardModeToggle)
+extern uintptr_t g_squad_melee_should_pursue_addr;
+extern uintptr_t g_squad_missile_should_intercept_addr;
+
 // UIDLL::BattleHealthBar value setter (current, max)
 extern uintptr_t g_battle_health_bar_set_values_addr;
 

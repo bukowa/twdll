@@ -49,6 +49,14 @@
 // the tail-jump target of BATTLE_UI_UNIT::can_use_behaviour_this_battle (the button is built only
 // when every selected unit passes it). Hooked by battle.EnableGuardModeToggle.
 #define UNIT_IS_BEHAVIOUR_ALLOWED_SIG "8B 54 24 04 B8 01 00 00 00 56 8B F1 8B CA 83 E1 1F C1 EA 05 D3 E0 85 84 96 E0 1F 00 00 5E 0F 95 C0 C2 04 00"
+// EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MELEE::should_pursue_enemy(bool initial_pursuit) (thiscall,
+// ret 4). Thrones of Britannia returns false here when the unit is in guard mode; Attila has no
+// such check. Hooked by battle.EnableGuardModeToggle.
+#define SQUAD_MELEE_SHOULD_PURSUE_SIG "53 55 56 57 8B F1 E8 ? ? ? ? 8B CE 8B E8 E8 ? ? ? ? 80 7E 65 00 8B F8 75 ? 80 BF 34 07 00 00 00 75 ? 80 BD 2C 07 00 00 00"
+// EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MISSILE::should_intercept_target() (thiscall): true makes
+// the missile unit move to get a shot. Thrones of Britannia adds "fired already on this order and
+// in guard mode -> false". Hooked by battle.EnableGuardModeToggle.
+#define SQUAD_MISSILE_SHOULD_INTERCEPT_SIG "56 8B F1 80 7E 31 00 75 ? 80 7E 32 00 75 ? E8 ? ? ? ? 8B 80 10 05 00 00 83 B8 5C 1B 00 00 09 74 ? 8B CE E8 ? ? ? ? 84 C0 75 ? B0 01 5E C3"
 // UIDLL::BattleHealthBar value setter (thiscall, ret 8): SetValues(float current, float max). It
 // clamps current to max, stores both in the bar (+0x44 / +0x48) and refreshes the fill when either
 // changed. BattleHealthBar::OnUpdatePulse calls it with (men, full unit size) for the bar on a
@@ -145,6 +153,8 @@ uintptr_t          g_update_card_info_addr = 0;
 uintptr_t          g_battle_health_bar_set_values_addr = 0;
 uintptr_t          g_unit_behaviour_states_update_addr = 0;
 uintptr_t          g_unit_is_behaviour_allowed_addr = 0;
+uintptr_t          g_squad_melee_should_pursue_addr = 0;
+uintptr_t          g_squad_missile_should_intercept_addr = 0;
 uintptr_t          g_battle_health_bar_on_update_pulse_addr = 0;
 uintptr_t          g_unit_calc_engine_hit_points_addr = 0;
 uintptr_t          g_killzone_outline_index_addr = 0;
@@ -267,6 +277,8 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"UIDLL::BattleLandUnitCardStyle::update_information_changed", (void**)&g_update_card_info_addr, UPDATE_CARD_INFO_SIG},
     {"EMPIREBATTLE::UNIT::attack_behaviour_states_update", (void**)&g_unit_behaviour_states_update_addr, UNIT_BEHAVIOUR_STATES_UPDATE_SIG},
     {"EMPIREBATTLE::UNIT::is_behaviour_allowed",           (void**)&g_unit_is_behaviour_allowed_addr, UNIT_IS_BEHAVIOUR_ALLOWED_SIG},
+    {"EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MELEE::should_pursue_enemy",       (void**)&g_squad_melee_should_pursue_addr, SQUAD_MELEE_SHOULD_PURSUE_SIG},
+    {"EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MISSILE::should_intercept_target", (void**)&g_squad_missile_should_intercept_addr, SQUAD_MISSILE_SHOULD_INTERCEPT_SIG},
     {"UIDLL::BattleHealthBar value setter",                (void**)&g_battle_health_bar_set_values_addr, BATTLE_HEALTH_BAR_SET_VALUES_SIG},
     {"UIDLL::BattleHealthBar::OnUpdatePulse",              (void**)&g_battle_health_bar_on_update_pulse_addr, BATTLE_HEALTH_BAR_ON_UPDATE_PULSE_SIG},
     {"EMPIREBATTLE::UNIT::calculate_engine_hit_points",    (void**)&g_unit_calc_engine_hit_points_addr, UNIT_CALC_ENGINE_HIT_POINTS_SIG},
