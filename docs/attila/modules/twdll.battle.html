@@ -269,11 +269,12 @@ twdll.battle.<span class="function-name">EnableSmeHealthBars</span>(<span class=
     <dd>
     Makes the men killed around a destroyed wall or tower piece follow Thrones of Britannia instead
 of Attila.  When a piece is destroyed (by siege weapons, or a tower collapsing after its capture
-point is taken), the game kills men nearby. ToB changed two things in that code, and this applies
-them: men standing on a fort wall farther than 7 m from the piece only stumble (Attila: 10 m), and
-the kill area is the outline of the piece as it stood instead of the destruction level it falls
-to. Men on the piece itself (90 % chance) and men on the ground within 16.5 m still die, as in
-both games.</p>
+point is taken), the game kills men nearby. ToB changed three things in that code, and this
+applies them: a fort tower piece kills nobody when it collapses (on capture or under artillery);
+for wall pieces, men standing on a fort wall farther than 7 m from the piece only stumble
+(Attila: 10 m), and the kill area is the outline of the piece as it stood instead of the
+destruction level it falls to. Around wall pieces, men on the piece itself (90 % chance) and men
+on the ground within 16.5 m still die, as in both games.</p>
 
 <p>Changes the battle simulation: in multiplayer every player must use the same setting.
 Restored when the last Lua state using twdll closes.

@@ -107,6 +107,10 @@
 // Same function: the man-on-a-fort-wall test "distance > 10 m -> stumble, else 90 % death".
 // comiss xmm0, [10.0f] at +0x12; its m32 address at +0x15. ToB compares with 7.0.
 #define KILLZONE_WALL_RADIUS_SIG "83 7F 18 00 0F 85 ? ? ? ? 84 DB 0F 84 ? ? ? ? 0F 2F 05 ? ? ? ? 0F 86 ? ? ? ? 8B 44 24 18 85 C0 75"
+// EMPIREBATTLE::BUILDING_PIECE::set_destruction_level tail: "mov ecx, ebp; call
+// kill_all_entities_within_killzone" at +0xC. ToB skips that call when the piece's building is a
+// BBCT_FORT_TOWER (category 0x13).
+#define KILLZONE_CALL_SIG "8B 4D 64 85 C9 74 05 80 39 00 75 07 8B CD E8 ? ? ? ? 8B 54 24 10 5F 5D 8B C2 5B 83 C4 44 C3"
 // EMPIREBATTLE::BUILDING setup: the last store of the world matrix (movups [ebx+0xa4], xmm0),
 // then the piece loop's "cmp [eax+0x80], esi" (piece count of the building description) at +0x7.
 // EBX = the BUILDING. The matrix is complete here and no piece has been made from it yet.
@@ -167,6 +171,7 @@ uintptr_t          g_battle_health_bar_on_update_pulse_addr = 0;
 uintptr_t          g_unit_calc_engine_hit_points_addr = 0;
 uintptr_t          g_killzone_outline_index_addr = 0;
 uintptr_t          g_killzone_wall_radius_addr = 0;
+uintptr_t          g_killzone_call_addr = 0;
 uintptr_t          g_building_world_matrix_set_addr = 0;
 uintptr_t          g_building_lite_world_matrix_set_addr = 0;
 uintptr_t          g_shadow_near_far_update_addr = 0;
@@ -295,6 +300,7 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"EMPIREBATTLE::UNIT::calculate_engine_hit_points",    (void**)&g_unit_calc_engine_hit_points_addr, UNIT_CALC_ENGINE_HIT_POINTS_SIG},
     {"BUILDING_PIECE::kill_all_entities_within_killzone (outline index)", (void**)&g_killzone_outline_index_addr, KILLZONE_OUTLINE_INDEX_SIG},
     {"BUILDING_PIECE::kill_all_entities_within_killzone (wall radius)",   (void**)&g_killzone_wall_radius_addr, KILLZONE_WALL_RADIUS_SIG},
+    {"BUILDING_PIECE::set_destruction_level (kill zone call)", (void**)&g_killzone_call_addr, KILLZONE_CALL_SIG},
     {"campaign_key_to_content_flag (tail)",                (void**)&g_campaign_key_content_tail_addr, CAMPAIGN_KEY_CONTENT_TAIL_SIG},
     {"diplomacy gift_region availability",                 (void**)&g_gift_region_availability_addr, GIFT_REGION_AVAILABILITY_SIG},
     {"diplomacy gift_region list filter",                  (void**)&g_gift_region_list_filter_addr, GIFT_REGION_LIST_FILTER_SIG},

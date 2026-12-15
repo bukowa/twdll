@@ -276,7 +276,7 @@ static void uninstall_card_hook() {
 
 // Thrones of Britannia's version of BUILDING_PIECE::kill_all_entities_within_killzone. When a
 // wall or tower piece is destroyed (by siege weapons, or a tower collapsing on capture) the game
-// kills men around it. ToB runs the same code with two changes, copied here:
+// kills men around it. ToB runs the same code with three changes, copied here:
 //  1. Men standing on a fort wall farther than 7 m (Attila: 10 m) from the piece only stumble.
 //     The compare reads a 10.0 constant that 300+ other instructions share, so its address
 //     operand is pointed at a twdll float instead.
@@ -284,15 +284,33 @@ static void uninstall_card_hook() {
 //     i.e. the piece as it stood, not the outline of the level it is collapsing to. Attila's
 //     instructions are 6 bytes too short for ToB's, so the 7-byte index load jumps to a small
 //     code cave that does ToB's load and jumps back.
+//  3. BUILDING_PIECE::set_destruction_level does not call the kill zone at all when the piece's
+//     building is a fort tower (building -> record -> category == BBCT_FORT_TOWER), so a tower
+//     collapsing on capture or under artillery kills nobody. The 7-byte "mov ecx, ebp; call
+//     kill zone" jumps to a code cave that makes ToB's category test first.
 // The 16.5 m radius for men on the ground and the 90 % chance are the same in both games.
 namespace {
 constexpr uintptr_t kWallRadiusOperandOffset = 0x15;   // m32 of "comiss xmm0, [10.0]"
 constexpr size_t    kOutlineLoadSize = 7;              // movzx ecx, byte ptr [ebx+0x159]
+constexpr uintptr_t kKillzoneCallOffset = 0xC;         // mov ecx, ebp; call kill zone
+constexpr size_t    kKillzoneCallSize = 7;
+constexpr uint8_t   kFortTowerCategory = 0x13;         // BBCT_FORT_TOWER
 float     g_tob_wall_radius = 7.0f;
 uint32_t  g_wall_radius_original_operand = 0;
 uint8_t   g_outline_original_bytes[kOutlineLoadSize] = {};
+uint8_t   g_call_original_bytes[kKillzoneCallSize] = {};
 uint8_t*  g_outline_cave = nullptr;
 bool      g_tob_killzone_on = false;
+
+// Stores into buf the rel32 that, placed at address `at` (the operand of a jmp/call), reaches target.
+void set_rel32(uint8_t* buf, const uint8_t* at, const void* target) {
+    const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(target) -
+                                             reinterpret_cast<intptr_t>(at + 4));
+    memcpy(buf, &rel, 4);
+}
+
+// Same, for an operand written in place (the caves).
+void put_rel32(uint8_t* at, const void* target) { set_rel32(at, at, target); }
 
 bool write_code(void* dst, const void* src, size_t n) {
     DWORD old_protect = 0;
@@ -319,37 +337,68 @@ bool install_tob_killzone() {
         return false;
     }
 
-    // Cave: movzx ecx, byte ptr [ebx+0x159]; sub ecx, 1; adc ecx, 0; jmp back
-    // (sub sets CF when the index was 0, adc then brings -1 back to 0: ToB's clamp).
-    uint8_t* cave = static_cast<uint8_t*>(VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    // The kill zone call site must still be "mov ecx, ebp; call rel32".
+    uint8_t* call_site = reinterpret_cast<uint8_t*>(g_killzone_call_addr + kKillzoneCallOffset);
+    if (call_site[0] != 0x8B || call_site[1] != 0xCD || call_site[2] != 0xE8) {
+        Log("[twdll] EnableToBCollapseKillZone: kill zone call site does not match - not patched");
+        return false;
+    }
+    int32_t kill_rel = 0;
+    memcpy(&kill_rel, call_site + 3, 4);
+    const uint8_t* kill_fn = call_site + kKillzoneCallSize + kill_rel;
+
+    // Two caves in one page: the outline index load at +0, the tower test at +32.
+    uint8_t* cave = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     if (!cave) {
         Log("[twdll] EnableToBCollapseKillZone: VirtualAlloc failed (%lu)", GetLastError());
         return false;
     }
-    const uint8_t body[] = {0x0F, 0xB6, 0x8B, 0x59, 0x01, 0x00, 0x00,   // movzx ecx, byte ptr [ebx+0x159]
-                            0x83, 0xE9, 0x01,                           // sub ecx, 1
-                            0x83, 0xD1, 0x00};                          // adc ecx, 0
-    memcpy(cave, body, sizeof(body));
-    uint8_t* jmp_back = cave + sizeof(body);
-    jmp_back[0] = 0xE9;
-    const int32_t back_rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(load + kOutlineLoadSize) -
-                                                  reinterpret_cast<intptr_t>(jmp_back + 5));
-    memcpy(jmp_back + 1, &back_rel, 4);
-    FlushInstructionCache(GetCurrentProcess(), cave, 32);
 
-    uint8_t jump[kOutlineLoadSize] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
-    const int32_t cave_rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(cave) -
-                                                  reinterpret_cast<intptr_t>(load + 5));
-    memcpy(jump + 1, &cave_rel, 4);
+    // Outline cave: movzx ecx, byte ptr [ebx+0x159]; sub ecx, 1; adc ecx, 0; jmp back
+    // (sub sets CF when the index was 0, adc then brings -1 back to 0: ToB's clamp).
+    const uint8_t outline_body[] = {0x0F, 0xB6, 0x8B, 0x59, 0x01, 0x00, 0x00,   // movzx ecx, byte ptr [ebx+0x159]
+                                    0x83, 0xE9, 0x01,                           // sub ecx, 1
+                                    0x83, 0xD1, 0x00,                           // adc ecx, 0
+                                    0xE9, 0, 0, 0, 0};                          // jmp back
+    memcpy(cave, outline_body, sizeof(outline_body));
+    put_rel32(cave + sizeof(outline_body) - 4, load + kOutlineLoadSize);
+
+    // Tower cave (ebp = the BUILDING_PIECE): skip the kill zone for fort tower pieces.
+    uint8_t* tower_cave = cave + 32;
+    const uint8_t tower_body[] = {0x8B, 0x4D, 0x38,                       // mov ecx, [ebp+0x38]   piece -> building
+                                  0x8B, 0x49, 0x30,                       // mov ecx, [ecx+0x30]   -> building record
+                                  0x8B, 0x49, 0x10,                       // mov ecx, [ecx+0x10]   -> category
+                                  0x83, 0x39, kFortTowerCategory,         // cmp dword ptr [ecx], 0x13
+                                  0x74, 0x07,                             // je back
+                                  0x8B, 0xCD,                             // mov ecx, ebp
+                                  0xE8, 0, 0, 0, 0,                       // call kill zone
+                                  0xE9, 0, 0, 0, 0};                      // back: jmp after the call
+    memcpy(tower_cave, tower_body, sizeof(tower_body));
+    put_rel32(tower_cave + 17, kill_fn);
+    put_rel32(tower_cave + 22, call_site + kKillzoneCallSize);
+    FlushInstructionCache(GetCurrentProcess(), cave, 64);
+
+    // "jmp cave; nop; nop" written over the game's 7 bytes (rel32 relative to the game address).
+    uint8_t outline_jump[kOutlineLoadSize] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
+    set_rel32(outline_jump + 1, load + 1, cave);
+    uint8_t call_jump[kKillzoneCallSize] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
+    set_rel32(call_jump + 1, call_site + 1, tower_cave);
 
     memcpy(g_outline_original_bytes, load, kOutlineLoadSize);
+    memcpy(g_call_original_bytes, call_site, kKillzoneCallSize);
     g_wall_radius_original_operand = *operand;
     const uint32_t radius_ptr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&g_tob_wall_radius));
     if (!write_code(operand, &radius_ptr, 4)) {
         VirtualFree(cave, 0, MEM_RELEASE);
         return false;
     }
-    if (!write_code(load, jump, kOutlineLoadSize)) {
+    if (!write_code(load, outline_jump, kOutlineLoadSize)) {
+        write_code(operand, &g_wall_radius_original_operand, 4);
+        VirtualFree(cave, 0, MEM_RELEASE);
+        return false;
+    }
+    if (!write_code(call_site, call_jump, kKillzoneCallSize)) {
+        write_code(load, g_outline_original_bytes, kOutlineLoadSize);
         write_code(operand, &g_wall_radius_original_operand, 4);
         VirtualFree(cave, 0, MEM_RELEASE);
         return false;
@@ -361,6 +410,7 @@ bool install_tob_killzone() {
 
 void remove_tob_killzone() {
     if (!g_tob_killzone_on) return;
+    write_code(reinterpret_cast<void*>(g_killzone_call_addr + kKillzoneCallOffset), g_call_original_bytes, kKillzoneCallSize);
     write_code(reinterpret_cast<void*>(g_killzone_outline_index_addr), g_outline_original_bytes, kOutlineLoadSize);
     write_code(reinterpret_cast<void*>(g_killzone_wall_radius_addr + kWallRadiusOperandOffset),
                &g_wall_radius_original_operand, 4);
@@ -566,11 +616,12 @@ static int EnableUnitCardHitPoints(lua_State* L) {
 /***
 Makes the men killed around a destroyed wall or tower piece follow Thrones of Britannia instead
 of Attila. When a piece is destroyed (by siege weapons, or a tower collapsing after its capture
-point is taken), the game kills men nearby. ToB changed two things in that code, and this applies
-them: men standing on a fort wall farther than 7 m from the piece only stumble (Attila: 10 m), and
-the kill area is the outline of the piece as it stood instead of the destruction level it falls
-to. Men on the piece itself (90 % chance) and men on the ground within 16.5 m still die, as in
-both games.
+point is taken), the game kills men nearby. ToB changed three things in that code, and this
+applies them: a fort tower piece kills nobody when it collapses (on capture or under artillery);
+for wall pieces, men standing on a fort wall farther than 7 m from the piece only stumble
+(Attila: 10 m), and the kill area is the outline of the piece as it stood instead of the
+destruction level it falls to. Around wall pieces, men on the piece itself (90 % chance) and men
+on the ground within 16.5 m still die, as in both games.
 
 Changes the battle simulation: in multiplayer every player must use the same setting.
 Restored when the last Lua state using twdll closes.
@@ -587,7 +638,7 @@ static int EnableToBCollapseKillZone(lua_State* L) {
     if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) {
         enable = l_tobool(L, 1);
     }
-    if (!g_killzone_outline_index_addr || !g_killzone_wall_radius_addr) {
+    if (!g_killzone_outline_index_addr || !g_killzone_wall_radius_addr || !g_killzone_call_addr) {
         Log("[twdll] EnableToBCollapseKillZone: code not found - Attila kill zone kept");
         l_pushnil(L);
         return 1;
@@ -595,7 +646,7 @@ static int EnableToBCollapseKillZone(lua_State* L) {
     bool ok = true;
     if (enable) {
         ok = install_tob_killzone();
-        Log("[twdll] EnableToBCollapseKillZone: %s", ok ? "ToB rules (7 m wall radius, standing outline)" : "patch failed - Attila kill zone kept");
+        Log("[twdll] EnableToBCollapseKillZone: %s", ok ? "ToB rules (7 m wall radius, standing outline, towers do not kill)" : "patch failed - Attila kill zone kept");
     } else {
         remove_tob_killzone();
     }

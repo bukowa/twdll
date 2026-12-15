@@ -163,6 +163,8 @@ extern uintptr_t g_unit_calc_engine_hit_points_addr;
 // BUILDING_PIECE::kill_all_entities_within_killzone: outline index pick and wall radius compare
 extern uintptr_t g_killzone_outline_index_addr;
 extern uintptr_t g_killzone_wall_radius_addr;
+// BUILDING_PIECE::set_destruction_level: the call of kill_all_entities_within_killzone (+0xC)
+extern uintptr_t g_killzone_call_addr;
 // EMPIREBATTLE::BUILDING setup, after the world matrix is set (building_scale.cpp)
 extern uintptr_t g_building_world_matrix_set_addr;
 extern uintptr_t g_building_lite_world_matrix_set_addr;
