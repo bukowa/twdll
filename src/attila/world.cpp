@@ -1074,6 +1074,210 @@ static int EnableAiRecruitInArmyRegion(lua_State* L) {
     return 1;
 }
 
+// ---- Settlement battle tile follows the main building's culture ---------------------
+// The game picks a settlement's battle tile groups (level<N>_<subculture>, level<N>_<culture>,
+// <subculture>, <culture>) from the subculture of the settlement's OWNER, while the battle's
+// walls and siege equipment come from the main building, which keeps its culture when the
+// settlement changes hands. A culture whose tiles are walled differently from the building's
+// then fights on the wrong walls. While enabled, the tile builder gets the building's own
+// subculture when the main building is not one of the owner's culture variants
+// (building_culture_variants): a native building keeps the owner's tiles. Restored on Lua
+// teardown.
+namespace {
+constexpr uintptr_t kTileSubcultureCallOffset = 0x09;   // E8 rel32 "call faction-subculture"
+constexpr uintptr_t kOwnerPrimarySlotCallOffset = 0x0F; // E8 rel32 "call primary slot" in the owner lookup
+constexpr int       kMaxCultureSubs = 64;
+constexpr int       kMaxTileLogs = 32;
+using FnPrimarySlot = void*(__thiscall*)(void* slots);
+
+uintptr_t     g_tile_faction_subculture_fn = 0;  // original call target (thiscall, ecx = FACTION)
+int32_t       g_tile_subculture_original_rel = 0;
+FnPrimarySlot g_primary_slot_fn = nullptr;
+bool          g_building_culture_tiles_on = false;
+int           g_tile_logs = 0;
+
+// culture record -> its first subculture in the subcultures table, for variant rows that name a
+// culture only. Filled when enabled; DB records live as long as the game.
+struct CultureSubculture {
+    const void*                        culture;
+    const twdll::TW_SubcultureRecord*  subculture;
+};
+CultureSubculture g_culture_subs[kMaxCultureSubs];
+int               g_culture_sub_count = 0;
+
+void fill_culture_subcultures() {
+    g_culture_sub_count = 0;
+    auto* dbs = twdll::TW_Databases::get();
+    if (!dbs || !dbs->subcultures || !dbs->subcultures->m_elements) {
+        Log("[twdll] EnableSettlementTileByBuildingCulture: subcultures table not found - culture-only buildings keep the owner's tiles");
+        return;
+    }
+    const auto* table = dbs->subcultures;
+    for (uint32_t i = 0; i < table->m_size && g_culture_sub_count < kMaxCultureSubs; ++i) {
+        const auto* sub = static_cast<const twdll::TW_SubcultureRecord*>(table->m_elements[i]);
+        if (!sub || !sub->m_culture) continue;
+        bool known = false;
+        for (int k = 0; k < g_culture_sub_count; ++k) {
+            if (g_culture_subs[k].culture == sub->m_culture) { known = true; break; }
+        }
+        if (!known) g_culture_subs[g_culture_sub_count++] = {sub->m_culture, sub};
+    }
+}
+
+const twdll::TW_SubcultureRecord* first_subculture_of(const void* culture) {
+    for (int k = 0; k < g_culture_sub_count; ++k) {
+        if (g_culture_subs[k].culture == culture) return g_culture_subs[k].subculture;
+    }
+    return nullptr;
+}
+
+// The main building's level record, the way the engine's settlement lookups reach it.
+const twdll::TW_BuildingLevelRecord* main_building_level(const twdll::TW_Settlement* settlement) {
+    const auto* region = static_cast<const twdll::TW_Region*>(settlement->m_region);
+    if (!region || !region->m_slots) return nullptr;
+    const auto* slot = static_cast<const twdll::TW_RegionSlot*>(g_primary_slot_fn(region->m_slots));
+    if (!slot || !slot->m_building_link || !slot->m_building_link->m_building) return nullptr;
+    return slot->m_building_link->m_building->m_level_record;
+}
+
+const char* record_key(const twdll::TW_CAString& key) {
+    return key.m_data ? key.m_data : "?";
+}
+
+const twdll::TW_SubcultureRecord* __cdecl pick_tile_subculture(const twdll::TW_Settlement* settlement,
+                                                               const twdll::TW_Faction* owner,
+                                                               const twdll::TW_SubcultureRecord* owner_sub) {
+    if (!settlement || !owner || !owner_sub) return owner_sub;
+    __try {
+        const twdll::TW_BuildingLevelRecord* level = main_building_level(settlement);
+        if (!level) return owner_sub;
+        const auto& rows = level->m_permitted_culture_variants;
+        const twdll::TW_SubcultureRecord* building_sub = nullptr;
+        for (int i = 0; i < rows.size(); ++i) {
+            const twdll::TW_BuildingCultureVariantRecord* v = rows[i].m_variant;
+            if (!v) continue;
+            // the most specific field of a row says whom it is for
+            const bool owners = v->m_faction    ? v->m_faction == owner->m_faction_record
+                              : v->m_subculture ? v->m_subculture == owner_sub
+                              : !v->m_culture || v->m_culture == owner_sub->m_culture;
+            if (owners) return owner_sub;
+            if (!building_sub) {
+                building_sub = v->m_subculture ? v->m_subculture
+                             : v->m_faction    ? v->m_faction->m_subculture
+                             : first_subculture_of(v->m_culture);
+            }
+        }
+        if (!building_sub || building_sub == owner_sub) return owner_sub;
+        if (g_tile_logs < kMaxTileLogs) {
+            ++g_tile_logs;
+            Log("[twdll] settlement tile: %s owned by %s -> %s tiles",
+                record_key(level->m_key),
+                owner->m_faction_record ? record_key(owner->m_faction_record->m_key) : "?",
+                record_key(building_sub->m_key));
+        }
+        return building_sub;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return owner_sub;
+    }
+}
+
+// Replaces the call at the patch site (ecx = owner FACTION). The tile builder keeps the
+// settlement in ebp.
+__declspec(naked) void HookedTileSubculture() {
+    __asm {
+        push ecx                                       // owner faction
+        call dword ptr [g_tile_faction_subculture_fn]  // eax = owner subculture
+        pop ecx
+        push eax                                       // owner subculture
+        push ecx                                       // owner faction
+        push ebp                                       // settlement
+        call pick_tile_subculture
+        add esp, 12
+        ret
+    }
+}
+
+bool set_tile_subculture_call(int32_t rel) {
+    int32_t* p = reinterpret_cast<int32_t*>(g_settlement_tile_subculture_addr + kTileSubcultureCallOffset + 1);
+    DWORD old_protect = 0;
+    if (!VirtualProtect(p, 4, PAGE_EXECUTE_READWRITE, &old_protect)) {
+        Log("[twdll] EnableSettlementTileByBuildingCulture: VirtualProtect failed (%lu)", GetLastError());
+        return false;
+    }
+    *p = rel;
+    VirtualProtect(p, 4, old_protect, &old_protect);
+    FlushInstructionCache(GetCurrentProcess(), p, 4);
+    return true;
+}
+
+bool install_building_culture_tiles() {
+    if (g_building_culture_tiles_on) return true;
+    uint8_t* call = reinterpret_cast<uint8_t*>(g_settlement_tile_subculture_addr + kTileSubcultureCallOffset);
+    uint8_t* slot_call = reinterpret_cast<uint8_t*>(g_settlement_owner_addr + kOwnerPrimarySlotCallOffset);
+    if (call[0] != 0xE8 || slot_call[0] != 0xE8) {
+        Log("[twdll] EnableSettlementTileByBuildingCulture: calls not found at the patch sites - not patched");
+        return false;
+    }
+    g_primary_slot_fn = reinterpret_cast<FnPrimarySlot>(
+        reinterpret_cast<uintptr_t>(slot_call + 5) + *reinterpret_cast<int32_t*>(slot_call + 1));
+    fill_culture_subcultures();
+    g_tile_subculture_original_rel = *reinterpret_cast<int32_t*>(call + 1);
+    g_tile_faction_subculture_fn = reinterpret_cast<uintptr_t>(call + 5) + g_tile_subculture_original_rel;
+    const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(&HookedTileSubculture) -
+                                             reinterpret_cast<intptr_t>(call + 5));
+    if (!set_tile_subculture_call(rel)) return false;
+    g_tile_logs = 0;
+    g_building_culture_tiles_on = true;
+    return true;
+}
+
+void remove_building_culture_tiles() {
+    if (!g_building_culture_tiles_on) return;
+    set_tile_subculture_call(g_tile_subculture_original_rel);
+    g_building_culture_tiles_on = false;
+    Log("[twdll] EnableSettlementTileByBuildingCulture: owner-culture settlement tiles restored");
+}
+} // namespace
+
+/***
+Makes a settlement's battle map follow the culture of its main building instead of its owner's.
+The game picks the settlement tiles (and so the walls you see) from the owner's subculture and
+culture, while the battle's wall height and siege equipment come from the main building, which
+keeps its culture when the settlement is captured. When two cultures wall their settlements
+differently (one has 15 m walls at a level where the other has 8 m), a captured settlement then
+fights on walls that do not match its building. While this is on, a settlement whose main building
+is not one of the owner's culture variants (building_culture_variants: the faction, subculture or
+culture of a row) uses the building's subculture for its tiles; buildings that list the owner keep
+the owner's tiles, as in the game. A row that names only a culture uses that culture's first
+subculture in the subcultures table. Settlement battles are built from campaign data, so in
+multiplayer every player must have it on. Removed when the campaign's Lua state is torn down; call
+it again on every campaign load.
+@function EnableSettlementTileByBuildingCulture
+@tparam[opt=true] boolean enabled true for building-culture tiles, false for vanilla behaviour
+@treturn boolean|nil true if it is now on, false if it is off, nil if the code was not found in this game build
+@usage
+-- In the campaign script:
+twdll.world.EnableSettlementTileByBuildingCulture()
+*/
+static int EnableSettlementTileByBuildingCulture(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) == LUA_TBOOLEAN) enable = l_tobool(L, 1);
+    if (!g_settlement_tile_subculture_addr || !g_settlement_owner_addr) {
+        Log("[twdll] EnableSettlementTileByBuildingCulture: signatures not resolved");
+        l_pushnil(L);
+        return 1;
+    }
+    if (enable) {
+        const bool ok = install_building_culture_tiles();
+        Log("[twdll] EnableSettlementTileByBuildingCulture: %s (%d cultures mapped)",
+            ok ? "enabled" : "patch failed - vanilla behaviour kept", g_culture_sub_count);
+    } else {
+        remove_building_culture_tiles();
+    }
+    l_pushboolean(L, g_building_culture_tiles_on);
+    return 1;
+}
+
 // ---- Disbanding the units of immortal characters ------------------------------------
 // UNIT::can_disband refuses a unit whose commander is immortal, so the campaign units panel
 // greys out Disband and the disband step skips the unit. The disband itself is safe for such
@@ -1548,6 +1752,7 @@ extern const luaL_Reg world_functions[] = {
     {"EnableThirdSkillLevelPip",    EnableThirdSkillLevelPip},
     {"ProtectGovernorsOnRegionTrade", ProtectGovernorsOnRegionTrade},
     {"EnableAiRecruitInArmyRegion", EnableAiRecruitInArmyRegion},
+    {"EnableSettlementTileByBuildingCulture", EnableSettlementTileByBuildingCulture},
     {"AllowDisbandImmortalCharacters", AllowDisbandImmortalCharacters},
     {"SetCustomBattleDefaultMap",   SetCustomBattleDefaultMap},
     {"AllowGiftRegion",             AllowGiftRegion},
@@ -1598,6 +1803,7 @@ void uninstall_world_hook() {
     // custom battle default map: kept on purpose, see SetCustomBattleDefaultMap
     remove_governor_hooks();
     remove_army_region_recruit();
+    remove_building_culture_tiles();
     remove_disband_immortal_hooks();
     remove_skill_pip3();
     remove_script_event();

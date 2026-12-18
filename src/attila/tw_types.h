@@ -201,8 +201,18 @@ struct TW_CampaignPolitics {
     char                 m_political_event_data[0x18]; // 0x5C
 };
 
+struct TW_SubcultureRecord;
+
 struct TW_FactionRecord {
-    TW_CAString m_key; // 0x00
+    TW_CAString                m_key;        // 0x00
+    char                       pad_0C[0xC];
+    const TW_SubcultureRecord* m_subculture; // 0x18  (what FACTION::subculture() returns)
+};
+
+// EMPIREUTILITY::SUBCULTURE_RECORD (32-bit, start only)
+struct TW_SubcultureRecord {
+    TW_CAString m_key;     // 0x00
+    const void* m_culture; // 0x0C  const CULTURE_RECORD*
 };
 
 // EMPIRECAMPAIGN::FACTION_FLAG_AND_COLOURS (32-bit, size 0x30). Saved as the
@@ -762,13 +772,53 @@ struct TW_SettlementExpansionManager {
 };
 
 struct TW_Settlement {
-    char pad_00[0x1A8];
+    char  pad_00[0x134];
+    void* m_region;           // 0x134  (REGION*, as the engine's settlement owner lookup reads it)
+    char  pad_138[0x70];
     TW_SettlementExpansionManager* m_settlement_expansion_manager; // 0x1A8
 };
 
+// EMPIREUTILITY::BUILDING_CULTURE_VARIANT_RECORD (32-bit, start only). A null culture,
+// subculture or faction means "any".
+struct TW_BuildingCultureVariantRecord {
+    TW_CAString                m_key;            // 0x00
+    TW_CAString                m_building_level; // 0x0C
+    const void*                m_culture;        // 0x18  const CULTURE_RECORD*
+    const TW_SubcultureRecord* m_subculture;     // 0x1C
+    const TW_FactionRecord*    m_faction;        // 0x20
+};
+
+// One entry of BUILDING_LEVEL_RECORD::m_permitted_culture_variants
+struct TW_PermittedCultureVariant {
+    int32_t                                m_key;     // 0x00
+    const TW_BuildingCultureVariantRecord* m_variant; // 0x04
+};
+
+// EMPIREUTILITY::BUILDING_LEVEL_RECORD (32-bit, partial)
+struct TW_BuildingLevelRecord {
+    TW_CAString m_key;   // 0x00
+    void*       m_chain; // 0x0C  const BUILDING_CHAIN_RECORD*
+    int32_t     m_level; // 0x10
+    char        pad_14[0x110];
+    TW_VectorNcc<TW_PermittedCultureVariant> m_permitted_culture_variants; // 0x124 (m_size @0x128, m_elements @0x12C)
+};
+
+// A building in a region slot (partial)
+struct TW_SlotBuilding {
+    char                          pad_00[0x10];
+    const TW_BuildingLevelRecord* m_level_record; // 0x10
+};
+
+// Link from a region slot to its building (partial)
+struct TW_SlotBuildingLink {
+    char             pad_00[0x10];
+    TW_SlotBuilding* m_building; // 0x10
+};
+
 struct TW_RegionSlot {
-    char  pad_00[0x1C8];
-    void* m_slot_manager;     // 0x1C8
+    char                 pad_00[0x1C8];
+    void*                m_slot_manager;  // 0x1C8
+    TW_SlotBuildingLink* m_building_link; // 0x1CC
 };
 
 // EMPIREUTILITY::RELIGION_RECORD
@@ -792,6 +842,8 @@ struct TW_Region {
     TW_RegionData*                      m_region_data;        // 0x50
     char                                pad_54[0x88];
     TW_VectorNcc<TW_ReligionProportion> m_religion_breakdown; // 0xDC (m_size @0xE0, m_elements @0xE4)
+    char                                pad_E8[0x5C];
+    void*                               m_slots;              // 0x144 (slot list; the engine's primary-slot finder takes it as this)
 };
 
 // EMPIRECAMPAIGN::CAMPAIGN_MODEL
@@ -933,7 +985,9 @@ struct TW_Databases {
     TW_DatabaseTable* main_units;        // 0x1000 (MAIN_UNITS_TABLE)
     char              pad_1004[0x164];
     TW_DatabaseTable* loyalty_factors;   // 0x1168 (LOYALTY_FACTORS_TABLE)
-    char              pad_116C[0x3C0];
+    char              pad_116C[0x260];
+    TW_DatabaseTable* subcultures;       // 0x13CC (SUBCULTURES_TABLE; elements are SUBCULTURE_RECORD*)
+    char              pad_13D0[0x15C];
     TW_DatabaseTable* agents;            // 0x152C (AGENTS_TABLE)
     char              pad_1530[0xD4];
     TW_DatabaseTable* technologies;      // 0x1604 (TECHNOLOGIES_TABLE)
@@ -1158,6 +1212,20 @@ TW_ASSERT_OFFSET(TW_Databases,     political_parties,        0xF18);
 TW_ASSERT_OFFSET(TW_Databases,     main_units,               0x1000);
 TW_ASSERT_OFFSET(TW_Databases,     loyalty_factors,          0x1168);
 TW_ASSERT_OFFSET(TW_Databases,     technologies,             0x1604);
+TW_ASSERT_OFFSET(TW_Databases,     subcultures,              0x13CC);
+TW_ASSERT_OFFSET(TW_FactionRecord, m_subculture,             0x18);
+TW_ASSERT_OFFSET(TW_SubcultureRecord, m_culture,             0x0C);
+TW_ASSERT_OFFSET(TW_BuildingCultureVariantRecord, m_culture,    0x18);
+TW_ASSERT_OFFSET(TW_BuildingCultureVariantRecord, m_subculture, 0x1C);
+TW_ASSERT_OFFSET(TW_BuildingCultureVariantRecord, m_faction,    0x20);
+TW_ASSERT_OFFSET(TW_PermittedCultureVariant, m_variant,      0x04);
+TW_ASSERT_OFFSET(TW_BuildingLevelRecord, m_level,            0x10);
+TW_ASSERT_OFFSET(TW_BuildingLevelRecord, m_permitted_culture_variants, 0x124);
+TW_ASSERT_OFFSET(TW_SlotBuilding,  m_level_record,           0x10);
+TW_ASSERT_OFFSET(TW_SlotBuildingLink, m_building,            0x10);
+TW_ASSERT_OFFSET(TW_RegionSlot,    m_building_link,          0x1CC);
+TW_ASSERT_OFFSET(TW_Settlement,    m_region,                 0x134);
+TW_ASSERT_OFFSET(TW_Region,        m_slots,                  0x144);
 TW_ASSERT_OFFSET(TW_PoliticalPartyRecord, m_key,            0x0);
 TW_ASSERT_OFFSET(TW_PoliticalPartyRecord, m_initial_power,   0x44);
 TW_ASSERT_OFFSET(TW_CampaignPoliticalParty, m_politics,      0x0);

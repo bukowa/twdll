@@ -135,6 +135,16 @@
 // the card state. The setter looks up the component "level<n>" and activates it when the skill
 // level is >= n. The second call (+0x0D) is redirected by world.EnableThirdSkillLevelPip.
 #define SKILL_PIP_SIG "6A 01 8B CF E8 ? ? ? ? 6A 02 8B CF E8 ? ? ? ? 80 7B 08 00 74 3F"
+// Settlement battle tile groups (fn +b7dcc0): mov ecx,ebp / call settlement-owner / mov ecx,eax /
+// call faction-subculture / mov [esp+0x54],eax / test eax,eax / je / mov ecx,ebp / call
+// main-building-level / ... ebp holds the settlement. The names level<N>_<subculture>,
+// level<N>_<culture>, <subculture> and <culture> are built from the subculture this call returns.
+// The subculture call (+0x09) is redirected by world.EnableSettlementTileByBuildingCulture.
+#define SETTLEMENT_TILE_SUBCULTURE_SIG "8B CD E8 ? ? ? ? 8B C8 E8 ? ? ? ? 89 44 24 54 85 C0 0F 84 ? ? ? ? 8B CD E8 ? ? ? ? 8B 55 00 8B CD 8B F8 FF 52 14"
+// SETTLEMENT owner lookup (thiscall, ecx = settlement): region [+0x134], primary slot of the
+// region's slot list [+0x144] (call at +0x0F: the primary-slot finder, thiscall, ecx = slot list),
+// the slot's building [+0x1CC]->[+0x10], the building's owner.
+#define SETTLEMENT_OWNER_SIG "56 8B F1 8B 86 34 01 00 00 8B 88 44 01 00 00 E8 ? ? ? ? 85 C0 74 ? 8B 88 CC 01 00 00 E8 ? ? ? ? 85 C0 74 ? 8B C8 5E E9"
 #define AI_RECRUIT_REGION_PICK_SIG "FF 74 24 44 FF 36 E8 ? ? ? ? 83 C4 08 8B C8 E8 ? ? ? ? 8B 4E 04 89 4C 24 18 8B 4E 0C 89 4C 24 4C 8B 4E 08 89 4C 24 48 8B 8C 24 88 00 00 00"
 // EMPIREBATTLE::UNIT::calculate_engine_hit_points(card32& current, card32& max) (thiscall):
 // current = surviving artillery pieces' hit points, max = initial pieces x full hit points.
@@ -189,6 +199,8 @@ uintptr_t          g_region_trade_apply_addr = 0;
 uintptr_t          g_settlement_pre_change_hands_addr = 0;
 uintptr_t          g_character_kill_instant_addr = 0;
 uintptr_t          g_ai_recruit_region_pick_addr = 0;
+uintptr_t          g_settlement_tile_subculture_addr = 0;
+uintptr_t          g_settlement_owner_addr = 0;
 uintptr_t          g_unit_can_disband_addr = 0;
 uintptr_t          g_ccq_disband_unit_addr = 0;
 uintptr_t          g_units_panel_can_disband_addr = 0;
@@ -314,6 +326,8 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"SETTLEMENT::handle_garrison_army_and_navy_pre_change_hands", (void**)&g_settlement_pre_change_hands_addr, SETTLEMENT_PRE_CHANGE_HANDS_SIG},
     {"CHARACTER::kill_instant",                            (void**)&g_character_kill_instant_addr, CHARACTER_KILL_INSTANT_SIG},
     {"CAI recruitment location: province to region",      (void**)&g_ai_recruit_region_pick_addr, AI_RECRUIT_REGION_PICK_SIG},
+    {"settlement battle tile groups: owner subculture",   (void**)&g_settlement_tile_subculture_addr, SETTLEMENT_TILE_SUBCULTURE_SIG},
+    {"SETTLEMENT owner lookup",                            (void**)&g_settlement_owner_addr, SETTLEMENT_OWNER_SIG},
     {"UNIT::can_disband",                                  (void**)&g_unit_can_disband_addr, UNIT_CAN_DISBAND_SIG},
     {"CCQ_DISBAND_UNIT command handler",                   (void**)&g_ccq_disband_unit_addr, CCQ_DISBAND_UNIT_SIG},
     {"units panel can-disband-selection check",            (void**)&g_units_panel_can_disband_addr, UNITS_PANEL_CAN_DISBAND_SIG},

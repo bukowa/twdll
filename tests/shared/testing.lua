@@ -464,6 +464,15 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7b2: twdll.world EnableSettlementTileByBuildingCulture on / off
+        -- ======================================================
+        test("Test 7b2: EnableSettlementTileByBuildingCulture", function(t)
+            t:assert_eq(twdll.world.EnableSettlementTileByBuildingCulture(true), true, "EnableSettlementTileByBuildingCulture(true) -> true")
+            t:assert_eq(twdll.world.EnableSettlementTileByBuildingCulture(true), true, "EnableSettlementTileByBuildingCulture(true) twice -> true")
+            t:assert_eq(twdll.world.EnableSettlementTileByBuildingCulture(false), false, "EnableSettlementTileByBuildingCulture(false) -> false")
+        end)
+
+        -- ======================================================
         -- TEST 7c: twdll.world EnableThirdSkillLevelPip on / off
         -- ======================================================
         test("Test 7c: EnableThirdSkillLevelPip", function(t)

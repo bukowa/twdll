@@ -207,6 +207,10 @@ extern uintptr_t g_settlement_pre_change_hands_addr;
 extern uintptr_t g_character_kill_instant_addr;
 // CAI recruitment location search: province -> region step (world.EnableAiRecruitInArmyRegion)
 extern uintptr_t g_ai_recruit_region_pick_addr;
+// Settlement battle tile groups: owner-subculture call site, and the settlement owner lookup whose
+// primary-slot call the hook reuses (world.EnableSettlementTileByBuildingCulture)
+extern uintptr_t g_settlement_tile_subculture_addr;
+extern uintptr_t g_settlement_owner_addr;
 // UNIT::can_disband, CCQ_DISBAND_UNIT handler and the units panel check (world.AllowDisbandImmortalCharacters)
 extern uintptr_t g_unit_can_disband_addr;
 extern uintptr_t g_ccq_disband_unit_addr;
