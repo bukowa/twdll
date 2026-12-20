@@ -745,10 +745,15 @@ bool __fastcall HookedIsBehaviourAllowed(void* self, void* /*edx*/, int behaviou
 
 typedef bool(__thiscall* t_should_pursue_enemy)(void* self, bool initial_pursuit);
 typedef bool(__thiscall* t_should_intercept_target)(void* self);
+typedef void*(__thiscall* t_missile_fire_eval)(void* state, void* fsm);
 t_should_pursue_enemy     orig_should_pursue_enemy = nullptr;
 t_should_intercept_target orig_should_intercept_target = nullptr;
+t_missile_fire_eval       orig_missile_fire_eval = nullptr;
 uintptr_t                 g_guard_pursue_hook_addr = 0;
 uintptr_t                 g_guard_intercept_hook_addr = 0;
+uintptr_t                 g_guard_fire_eval_hook_addr = 0;
+void*                     g_fsm_end_state = nullptr;   // &UTILITYLIB::FSM::m_end_state
+constexpr uintptr_t       kMissileTaskFsmOffset = 0x18; // SQUAD_TASK_ATTACK_UNIT_MISSILE's FSM base
 
 bool squad_task_unit_guarded(const TW_BattleSquadTask* task) {
     const TW_BattleUnit* unit = task->m_squad ? task->m_squad->m_unit : nullptr;
@@ -767,6 +772,36 @@ bool __fastcall HookedShouldInterceptTarget(void* self, void* /*edx*/) {
     const auto* task = static_cast<const TW_SquadTaskAttackUnitMissile*>(self);
     if (task->m_fired_since_last_reform && squad_task_unit_guarded(&task->base)) return false;
     return orig_should_intercept_target(self);
+}
+
+// A guarded missile unit whose target has gone out of reach after it fired ends its attack order.
+// Without this, the order stays in FIRE_STATE (the intercept check above keeps the unit in place) and
+// the men keep loosing at the target they can no longer reach, as units on walls (which cannot
+// intercept) already did in vanilla. When the order ends the unit is idle: with fire at will it picks
+// a target it can reach, otherwise it holds fire until the player orders a new attack. A new order
+// starts with "not fired", so it still closes in for the first volley.
+void* __fastcall HookedMissileFireEval(void* state, void* /*edx*/, void* fsm) {
+    if (fsm && g_fsm_end_state) {
+        const auto* task = reinterpret_cast<const TW_SquadTaskAttackUnitMissile*>(
+            static_cast<uint8_t*>(fsm) - kMissileTaskFsmOffset);
+        const bool out_of_reach = task->m_los_blocked ||
+                                  (task->m_can_shoot_target_performed && !task->m_can_shoot_target);
+        if (out_of_reach && task->m_fired_since_last_reform && squad_task_unit_guarded(&task->base)) {
+            return g_fsm_end_state;
+        }
+    }
+    return orig_missile_fire_eval(state, fsm);
+}
+
+// FIRE_STATE::eval_edges starts with "jne end" (0F 85 rel32 at +0x17); the target is
+// "mov eax, &FSM::m_end_state" (B8 imm32). Returns that address, or nullptr if the code differs.
+void* find_fsm_end_state(uintptr_t fire_eval) {
+    const uint8_t* code = reinterpret_cast<const uint8_t*>(fire_eval);
+    if (code[0x17] != 0x0F || code[0x18] != 0x85) return nullptr;
+    const int32_t rel = *reinterpret_cast<const int32_t*>(code + 0x19);
+    const uint8_t* target = code + 0x1D + rel;
+    if (target[0] != 0xB8) return nullptr;
+    return *reinterpret_cast<void* const*>(target + 1);
 }
 
 void remove_one_guard_hook(uintptr_t& addr) {
@@ -796,8 +831,10 @@ bool create_guard_hook(uintptr_t target, void* detour, void** original, const ch
 void remove_guard_hooks() {
     remove_one_guard_hook(g_guard_pursue_hook_addr);
     remove_one_guard_hook(g_guard_intercept_hook_addr);
+    remove_one_guard_hook(g_guard_fire_eval_hook_addr);
     orig_should_pursue_enemy = nullptr;
     orig_should_intercept_target = nullptr;
+    orig_missile_fire_eval = nullptr;
     if (g_guard_states_hook_addr) {
         MH_DisableHook(reinterpret_cast<void*>(g_guard_states_hook_addr));
         MH_RemoveHook(reinterpret_cast<void*>(g_guard_states_hook_addr));
@@ -847,6 +884,17 @@ bool install_guard_hooks() {
     } else {
         Log("[twdll] EnableGuardModeToggle: should_intercept_target not found - guarded missile units still advance");
     }
+    g_fsm_end_state = g_squad_missile_fire_eval_addr ? find_fsm_end_state(g_squad_missile_fire_eval_addr) : nullptr;
+    if (g_fsm_end_state) {
+        if (!create_guard_hook(g_squad_missile_fire_eval_addr, reinterpret_cast<void*>(HookedMissileFireEval),
+                               reinterpret_cast<void**>(&orig_missile_fire_eval), "missile FIRE_STATE")) {
+            remove_guard_hooks();
+            return false;
+        }
+        g_guard_fire_eval_hook_addr = g_squad_missile_fire_eval_addr;
+    } else {
+        Log("[twdll] EnableGuardModeToggle: missile FIRE_STATE not found - guarded missile units keep firing at targets out of reach");
+    }
     return true;
 }
 } // namespace
@@ -862,7 +910,10 @@ update).
 Attila's own guard check only stops a unit attacking routing enemies near it that are not its
 target. While enabled, guard mode also does what it does in Thrones of Britannia: a guarded unit
 does not pursue an enemy that routs, and a guarded missile unit that has fired on its current order
-no longer moves to get a shot (it still closes in for the first volley).
+no longer moves to get a shot (it still closes in for the first volley). Instead, when that target
+goes out of range or out of sight, the guarded missile unit ends the order rather than shooting on
+at a target it cannot reach (Attila kept units that cannot move, such as units on walls, firing);
+with fire at will it then picks a target in range, otherwise it holds fire until ordered again.
 
 The default state of a new unit is on, as in vanilla Attila; pass `default_on = false` for
 Thrones of Britannia's default (off).

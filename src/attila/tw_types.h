@@ -599,6 +599,10 @@ struct TW_SquadTaskAttackUnitMissile {
     TW_BattleSquadTask base;                // 0x0
     char               pad_08[0x15C];
     bool               m_fired_since_last_reform;  // 0x164  set by fire_enter, cleared only by the ctor
+    char               pad_165[0xF];
+    bool               m_can_shoot_target_performed; // 0x174  the range/arc test ran this tick
+    bool               m_can_shoot_target;           // 0x175  result of SQUAD::can_shoot on the target
+    bool               m_los_blocked;                // 0x176  no clear shot: FIRE_STATE goes to INTERCEPT
 };
 
 // EMPIREBATTLE::BATTLE_SCRIPT_UNIT — Lua-facing wrapper
@@ -1125,6 +1129,9 @@ TW_ASSERT_OFFSET(TW_BattleUnit,             m_current_behaviour_states, 0x1FE4);
 TW_ASSERT_OFFSET(TW_BattleSquad,            m_unit,                  0x510);
 TW_ASSERT_OFFSET(TW_BattleSquadTask,        m_squad,                 0x4);
 TW_ASSERT_OFFSET(TW_SquadTaskAttackUnitMissile, m_fired_since_last_reform, 0x164);
+TW_ASSERT_OFFSET(TW_SquadTaskAttackUnitMissile, m_can_shoot_target_performed, 0x174);
+TW_ASSERT_OFFSET(TW_SquadTaskAttackUnitMissile, m_can_shoot_target, 0x175);
+TW_ASSERT_OFFSET(TW_SquadTaskAttackUnitMissile, m_los_blocked, 0x176);
 TW_ASSERT_OFFSET(TW_BattleScriptUnit,       m_unit,                  0x4);
 TW_ASSERT_OFFSET(TW_BattleUIUnit,           m_num_men_initial,       0xC0);
 TW_ASSERT_OFFSET(TW_BattleUIUnit,           m_num_men,               0xDC);
