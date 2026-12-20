@@ -172,6 +172,8 @@ extern uintptr_t g_squad_melee_should_pursue_addr;
 extern uintptr_t g_squad_missile_should_intercept_addr;
 // SQUAD_TASK_ATTACK_UNIT_MISSILE::FIRE_STATE::eval_edges (battle.EnableGuardModeToggle)
 extern uintptr_t g_squad_missile_fire_eval_addr;
+extern uintptr_t g_squad_missile_wait_eval_addr;
+extern uintptr_t g_squad_missile_perform_eval_addr;
 
 // UIDLL::BattleHealthBar value setter (current, max)
 extern uintptr_t g_battle_health_bar_set_values_addr;

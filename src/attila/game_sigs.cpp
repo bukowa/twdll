@@ -64,6 +64,8 @@
 // ret 4; the task is fsm - 0x18). Its first jne (rel32 at +0x19) jumps to "mov eax, &FSM::m_end_state".
 // Hooked by battle.EnableGuardModeToggle so a guarded missile unit ends its order when its target is
 // out of reach instead of firing on.
+#define SQUAD_MISSILE_WAIT_STATE_EVAL_SIG "56 8B 74 24 08 8D 46 E8 F7 DE 1B F6 23 F0 8B CE E8 ? ? ? ? 84 C0 74 ? B8 ? ? ? ? 5E C2 04 00 8B CE E8 ? ? ? ? 84 C0 74 ? 8B 06 8B CE FF 50 74 5E C2 04 00 33 C0 5E C2 04 00"
+#define SQUAD_MISSILE_PERFORM_STATE_EVAL_SIG "56 8B 74 24 08 8D 46 E8 F7 DE 1B F6 23 F0 8B CE E8 ? ? ? ? 84 C0 0F 85 ? ? ? ? 8B CE E8 ? ? ? ? 84 C0 0F 85 ? ? ? ? 8B CE E8 ? ? ? ? 8B CE 84 C0 74 ? 8B 06 FF 50 58 5E C2 04 00 E8 ? ? ? ? 8B CE 84 C0 74 ? 8B 06 FF 50 6C"
 #define SQUAD_MISSILE_FIRE_STATE_EVAL_SIG "56 8B 74 24 08 8D 46 E8 F7 DE 1B F6 23 F0 8B CE E8 ? ? ? ? 84 C0 0F 85 ? ? ? ? 8B CE E8 ? ? ? ? 84 C0 0F 85 ? ? ? ? 8B CE E8 ? ? ? ? 84 C0 74 ? 8B 06 8B CE FF 50 58 5E C2 04 00 80 BE 74 01 00 00 00 74 ? 8B CE E8 ? ? ? ? 8B CE 84 C0 74 ? 8B 06 FF 50 58"
 // UIDLL::BattleHealthBar value setter (thiscall, ret 8): SetValues(float current, float max). It
 // clamps current to max, stores both in the bar (+0x44 / +0x48) and refreshes the fill when either
@@ -186,6 +188,8 @@ uintptr_t          g_unit_is_behaviour_allowed_addr = 0;
 uintptr_t          g_squad_melee_should_pursue_addr = 0;
 uintptr_t          g_squad_missile_should_intercept_addr = 0;
 uintptr_t          g_squad_missile_fire_eval_addr = 0;
+uintptr_t          g_squad_missile_wait_eval_addr = 0;
+uintptr_t          g_squad_missile_perform_eval_addr = 0;
 uintptr_t          g_battle_health_bar_on_update_pulse_addr = 0;
 uintptr_t          g_unit_calc_engine_hit_points_addr = 0;
 uintptr_t          g_killzone_outline_index_addr = 0;
@@ -317,6 +321,8 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MELEE::should_pursue_enemy",       (void**)&g_squad_melee_should_pursue_addr, SQUAD_MELEE_SHOULD_PURSUE_SIG},
     {"EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MISSILE::should_intercept_target", (void**)&g_squad_missile_should_intercept_addr, SQUAD_MISSILE_SHOULD_INTERCEPT_SIG},
     {"EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MISSILE::FIRE_STATE::eval_edges", (void**)&g_squad_missile_fire_eval_addr, SQUAD_MISSILE_FIRE_STATE_EVAL_SIG},
+    {"EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MISSILE::WAIT_FOR_CAN_SHOOT_TEST_STATE::eval_edges", (void**)&g_squad_missile_wait_eval_addr, SQUAD_MISSILE_WAIT_STATE_EVAL_SIG},
+    {"EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MISSILE::PERFORM_CAN_SHOOT_TEST_STATE::eval_edges", (void**)&g_squad_missile_perform_eval_addr, SQUAD_MISSILE_PERFORM_STATE_EVAL_SIG},
     {"UIDLL::BattleHealthBar value setter",                (void**)&g_battle_health_bar_set_values_addr, BATTLE_HEALTH_BAR_SET_VALUES_SIG},
     {"UIDLL::BattleHealthBar::OnUpdatePulse",              (void**)&g_battle_health_bar_on_update_pulse_addr, BATTLE_HEALTH_BAR_ON_UPDATE_PULSE_SIG},
     {"EMPIREBATTLE::UNIT::calculate_engine_hit_points",    (void**)&g_unit_calc_engine_hit_points_addr, UNIT_CALC_ENGINE_HIT_POINTS_SIG},

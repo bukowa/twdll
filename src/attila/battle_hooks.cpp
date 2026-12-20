@@ -745,19 +745,46 @@ bool __fastcall HookedIsBehaviourAllowed(void* self, void* /*edx*/, int behaviou
 
 typedef bool(__thiscall* t_should_pursue_enemy)(void* self, bool initial_pursuit);
 typedef bool(__thiscall* t_should_intercept_target)(void* self);
-typedef void*(__thiscall* t_missile_fire_eval)(void* state, void* fsm);
+typedef void*(__thiscall* t_missile_state_eval)(void* state, void* fsm);
 t_should_pursue_enemy     orig_should_pursue_enemy = nullptr;
 t_should_intercept_target orig_should_intercept_target = nullptr;
-t_missile_fire_eval       orig_missile_fire_eval = nullptr;
+t_missile_state_eval      orig_missile_fire_eval = nullptr;
+t_missile_state_eval      orig_missile_wait_eval = nullptr;
+t_missile_state_eval      orig_missile_perform_eval = nullptr;
 uintptr_t                 g_guard_pursue_hook_addr = 0;
 uintptr_t                 g_guard_intercept_hook_addr = 0;
 uintptr_t                 g_guard_fire_eval_hook_addr = 0;
+uintptr_t                 g_guard_wait_eval_hook_addr = 0;
+uintptr_t                 g_guard_perform_eval_hook_addr = 0;
 void*                     g_fsm_end_state = nullptr;   // &UTILITYLIB::FSM::m_end_state
+const void*               g_guard_waiting_task = nullptr; // sent back to WAIT by the PERFORM hook this update
 constexpr uintptr_t       kMissileTaskFsmOffset = 0x18; // SQUAD_TASK_ATTACK_UNIT_MISSILE's FSM base
+constexpr uint32_t        kFireAtWillBehaviourBit = 1u << 6; // SETUP_UNIT::UNIT_BEHAVIOURS::FIRE_AT_WILL
+// SQUAD_TASK_ATTACK_UNIT_MISSILE vtable slots of goto_wait_for_can_shoot_test_state (+0x70) and
+// goto_cannot_shoot_state (+0x7c); both are "mov eax, &static_state; ret".
+constexpr size_t          kTaskGotoWaitSlot = 0x70 / 4;
+constexpr size_t          kTaskGotoCannotSlot = 0x7c / 4;
 
 bool squad_task_unit_guarded(const TW_BattleSquadTask* task) {
     const TW_BattleUnit* unit = task->m_squad ? task->m_squad->m_unit : nullptr;
     return unit && (unit->m_current_behaviour_states & 1u) != 0;
+}
+
+bool squad_task_unit_fire_at_will(const TW_BattleSquadTask* task) {
+    const TW_BattleUnit* unit = task->m_squad ? task->m_squad->m_unit : nullptr;
+    return unit && (unit->m_current_behaviour_states & kFireAtWillBehaviourBit) != 0;
+}
+
+const TW_SquadTaskAttackUnitMissile* missile_task_from_fsm(void* fsm) {
+    return reinterpret_cast<const TW_SquadTaskAttackUnitMissile*>(static_cast<uint8_t*>(fsm) - kMissileTaskFsmOffset);
+}
+
+// Reads the static state a goto_*_state virtual of the task returns, or nullptr if its code differs.
+void* missile_task_goto_state(const void* task, size_t slot) {
+    void* const* vtable = *reinterpret_cast<void* const* const*>(task);
+    const uint8_t* code = static_cast<const uint8_t*>(vtable[slot]);
+    if (code[0] != 0xB8 || code[5] != 0xC3) return nullptr;
+    return *reinterpret_cast<void* const*>(code + 1);
 }
 
 // Thrones of Britannia: a unit in guard mode never pursues (Attila pursued regardless).
@@ -766,31 +793,61 @@ bool __fastcall HookedShouldPursueEnemy(void* self, void* /*edx*/, bool initial_
     return orig_should_pursue_enemy(self, initial_pursuit);
 }
 
-// Thrones of Britannia: once a guarded missile unit has fired on this order it no longer moves to
-// get a shot (it still closes in for the first volley).
+// A guarded missile unit never moves to get a shot (Medieval II). Thrones of Britannia only stopped
+// it once it had fired on the order; Attila never stopped it.
 bool __fastcall HookedShouldInterceptTarget(void* self, void* /*edx*/) {
     const auto* task = static_cast<const TW_SquadTaskAttackUnitMissile*>(self);
-    if (task->m_fired_since_last_reform && squad_task_unit_guarded(&task->base)) return false;
+    if (squad_task_unit_guarded(&task->base)) return false;
     return orig_should_intercept_target(self);
 }
 
-// A guarded missile unit whose target has gone out of reach after it fired ends its attack order.
-// Without this, the order stays in FIRE_STATE (the intercept check above keeps the unit in place) and
-// the men keep loosing at the target they can no longer reach, as units on walls (which cannot
-// intercept) already did in vanilla. When the order ends the unit is idle: with fire at will it picks
-// a target it can reach, otherwise it holds fire until the player orders a new attack. A new order
-// starts with "not fired", so it still closes in for the first volley.
+// A guarded missile unit whose target goes out of reach stops shooting at it. Without this, the order
+// stays in FIRE_STATE (the intercept check above keeps the unit in place) and the men keep loosing at
+// a target they can no longer reach, as units on walls (which cannot intercept) already did in
+// vanilla. With fire at will off the unit goes back to waiting for a can-shoot test, which keeps it
+// in place and resumes firing when the target is back in reach (see the PERFORM hook); with fire at
+// will on the order ends and the unit picks a target it can reach.
 void* __fastcall HookedMissileFireEval(void* state, void* /*edx*/, void* fsm) {
     if (fsm && g_fsm_end_state) {
-        const auto* task = reinterpret_cast<const TW_SquadTaskAttackUnitMissile*>(
-            static_cast<uint8_t*>(fsm) - kMissileTaskFsmOffset);
+        const auto* task = missile_task_from_fsm(fsm);
         const bool out_of_reach = task->m_los_blocked ||
                                   (task->m_can_shoot_target_performed && !task->m_can_shoot_target);
-        if (out_of_reach && task->m_fired_since_last_reform && squad_task_unit_guarded(&task->base)) {
+        if (out_of_reach && squad_task_unit_guarded(&task->base)) {
+            if (g_guard_perform_eval_hook_addr && !squad_task_unit_fire_at_will(&task->base)) {
+                if (void* wait = missile_task_goto_state(task, kTaskGotoWaitSlot)) return wait;
+            }
             return g_fsm_end_state;
         }
     }
     return orig_missile_fire_eval(state, fsm);
+}
+
+// PERFORM_CAN_SHOOT_TEST_STATE ends the order (CANNOT_SHOOT_STATE) when the target cannot be shot and
+// the unit does not intercept. A guarded unit keeps the order and waits in place instead, re-testing
+// at the game's own can-shoot rate, when fire at will is off, or when it has not fired on this order
+// yet (an order on a target out of range is kept until the target comes into range).
+void* __fastcall HookedMissilePerformEval(void* state, void* /*edx*/, void* fsm) {
+    void* next = orig_missile_perform_eval(state, fsm);
+    if (!fsm || !next) return next;
+    const auto* task = missile_task_from_fsm(fsm);
+    if (!squad_task_unit_guarded(&task->base)) return next;
+    if (next != missile_task_goto_state(task, kTaskGotoCannotSlot)) return next;
+    if (squad_task_unit_fire_at_will(&task->base) && task->m_fired_since_last_reform) return next;
+    void* wait = missile_task_goto_state(task, kTaskGotoWaitSlot);
+    if (!wait) return next;
+    g_guard_waiting_task = task;
+    return wait;
+}
+
+// WAIT_FOR_CAN_SHOOT_TEST_STATE goes straight back to PERFORM while the unit may run its expensive
+// update, so a task the PERFORM hook just sent back would test again and again within one FSM update.
+// Hold it in WAIT until the next update.
+void* __fastcall HookedMissileWaitEval(void* state, void* /*edx*/, void* fsm) {
+    if (fsm && g_guard_waiting_task == missile_task_from_fsm(fsm)) {
+        g_guard_waiting_task = nullptr;
+        return nullptr;
+    }
+    return orig_missile_wait_eval(state, fsm);
 }
 
 // FIRE_STATE::eval_edges starts with "jne end" (0F 85 rel32 at +0x17); the target is
@@ -832,9 +889,14 @@ void remove_guard_hooks() {
     remove_one_guard_hook(g_guard_pursue_hook_addr);
     remove_one_guard_hook(g_guard_intercept_hook_addr);
     remove_one_guard_hook(g_guard_fire_eval_hook_addr);
+    remove_one_guard_hook(g_guard_perform_eval_hook_addr);
+    remove_one_guard_hook(g_guard_wait_eval_hook_addr);
     orig_should_pursue_enemy = nullptr;
     orig_should_intercept_target = nullptr;
     orig_missile_fire_eval = nullptr;
+    orig_missile_perform_eval = nullptr;
+    orig_missile_wait_eval = nullptr;
+    g_guard_waiting_task = nullptr;
     if (g_guard_states_hook_addr) {
         MH_DisableHook(reinterpret_cast<void*>(g_guard_states_hook_addr));
         MH_RemoveHook(reinterpret_cast<void*>(g_guard_states_hook_addr));
@@ -884,6 +946,23 @@ bool install_guard_hooks() {
     } else {
         Log("[twdll] EnableGuardModeToggle: should_intercept_target not found - guarded missile units still advance");
     }
+    // Waiting in place for an out-of-reach target needs both the WAIT and the PERFORM hook.
+    if (g_squad_missile_wait_eval_addr && g_squad_missile_perform_eval_addr) {
+        if (!create_guard_hook(g_squad_missile_wait_eval_addr, reinterpret_cast<void*>(HookedMissileWaitEval),
+                               reinterpret_cast<void**>(&orig_missile_wait_eval), "missile WAIT_FOR_CAN_SHOOT_TEST_STATE")) {
+            remove_guard_hooks();
+            return false;
+        }
+        g_guard_wait_eval_hook_addr = g_squad_missile_wait_eval_addr;
+        if (!create_guard_hook(g_squad_missile_perform_eval_addr, reinterpret_cast<void*>(HookedMissilePerformEval),
+                               reinterpret_cast<void**>(&orig_missile_perform_eval), "missile PERFORM_CAN_SHOOT_TEST_STATE")) {
+            remove_guard_hooks();
+            return false;
+        }
+        g_guard_perform_eval_hook_addr = g_squad_missile_perform_eval_addr;
+    } else {
+        Log("[twdll] EnableGuardModeToggle: missile can-shoot test states not found - guarded missile units drop targets out of reach");
+    }
     g_fsm_end_state = g_squad_missile_fire_eval_addr ? find_fsm_end_state(g_squad_missile_fire_eval_addr) : nullptr;
     if (g_fsm_end_state) {
         if (!create_guard_hook(g_squad_missile_fire_eval_addr, reinterpret_cast<void*>(HookedMissileFireEval),
@@ -909,11 +988,14 @@ update).
 
 Attila's own guard check only stops a unit attacking routing enemies near it that are not its
 target. While enabled, guard mode also does what it does in Thrones of Britannia: a guarded unit
-does not pursue an enemy that routs, and a guarded missile unit that has fired on its current order
-no longer moves to get a shot (it still closes in for the first volley). Instead, when that target
-goes out of range or out of sight, the guarded missile unit ends the order rather than shooting on
-at a target it cannot reach (Attila kept units that cannot move, such as units on walls, firing);
-with fire at will it then picks a target in range, otherwise it holds fire until ordered again.
+does not pursue an enemy that routs. A guarded missile unit goes further than Thrones of Britannia
+(which only stopped it moving once it had fired on the order) and behaves as in Medieval II: it never
+moves to get a shot, and it never shoots on at a target out of range or out of sight (Attila kept
+units that cannot move, such as units on walls, firing). With fire at will off it keeps the target,
+waits in place and fires again when the target comes back into reach; an attack order on a target
+out of range is kept the same way. With fire at will on it waits for a target ordered out of range
+until it has fired on it; when the target then goes out of reach the order ends and the unit picks
+a target in range.
 
 The default state of a new unit is on, as in vanilla Attila; pass `default_on = false` for
 Thrones of Britannia's default (off).
