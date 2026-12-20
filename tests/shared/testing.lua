@@ -581,6 +581,24 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7i: twdll.tweakers campaign UI null-check fixes on / off
+        -- ======================================================
+        test("Test 7i: EnableRecruitCardEncyclopediaFix / EnableRegionlessCharacterPanelFix", function(t)
+            local card = twdll.tweakers.EnableRecruitCardEncyclopediaFix(true)
+            local panel = twdll.tweakers.EnableRegionlessCharacterPanelFix(true)
+            if card == nil or panel == nil then
+                return t:skip("campaign UI code not found in this build")
+            end
+            t:assert_eq(card, true, "EnableRecruitCardEncyclopediaFix(true) -> true")
+            t:assert_eq(panel, true, "EnableRegionlessCharacterPanelFix(true) -> true")
+            t:assert_eq(twdll.tweakers.EnableRecruitCardEncyclopediaFix(true), true, "second enable keeps card fix on")
+            t:assert_eq(twdll.tweakers.EnableRegionlessCharacterPanelFix(true), true, "second enable keeps panel fix on")
+            t:assert_eq(twdll.tweakers.EnableRecruitCardEncyclopediaFix(false), true, "EnableRecruitCardEncyclopediaFix(false) -> true")
+            t:assert_eq(twdll.tweakers.EnableRegionlessCharacterPanelFix(false), true, "EnableRegionlessCharacterPanelFix(false) -> true")
+            t:assert_eq(twdll.core.GetApiVersion() >= 21, true, "API version is at least 21")
+        end)
+
+        -- ======================================================
         -- TEST 8: game:add_unit_to_force — add 80 units to every army
         -- ======================================================
         test("Test 8: game:add_unit_to_force (add 80 to our armies)", function(t)

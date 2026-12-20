@@ -441,6 +441,14 @@ struct TW_Character {
     TW_CharacterDetails                   details;                       // 0x204  CHARACTER_DETAILS embedded sub-struct
 };
 
+// The advice/encyclopedia component (AdviceInterfaceComponentCallback family). m_character is the
+// character whose encyclopedia page the component opens; null for a recruitment card, which has no
+// character yet.
+struct TW_AdviceComponent {
+    char          pad_00[0x40];
+    TW_Character* m_character;   // 0x40
+};
+
 struct TW_World {
     char pad_00[0x50];
     int  faction_count;    // 0x50
@@ -1273,6 +1281,7 @@ TW_ASSERT_OFFSET(TW_LoyaltyFactorRecord, m_key,                       0x0);
 TW_ASSERT_OFFSET(TW_MainUnitRecord, m_key,                            0x0);
 TW_ASSERT_OFFSET(TW_MainUnitRecord, m_num_men,                        0x28);
 TW_ASSERT_OFFSET(TW_Unit, m_commander,                                0x110);
+TW_ASSERT_OFFSET(TW_AdviceComponent, m_character,                     0x40);
 TW_ASSERT_OFFSET(TW_DatabaseTable, m_size,                            0x8);
 TW_ASSERT_OFFSET(TW_DatabaseTable, m_elements,                        0xC);
 

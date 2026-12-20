@@ -149,10 +149,14 @@ void push_tweaker(lua_State* L, twdll::TW_ITweaker* tweaker) {
 
 void remove_shadow_depth_clamp();
 void remove_shadow_split_fix();
+void remove_recruit_card_encyclopedia_fix();
+void remove_regionless_character_panel_fix();
 
 void uninstall_tweakers() {
     remove_shadow_split_fix();
     remove_shadow_depth_clamp();
+    remove_recruit_card_encyclopedia_fix();
+    remove_regionless_character_panel_fix();
 
     if (!g_tweaker_snapshots.empty()) {
         Log("[twdll] Restoring %zu tweakers to vanilla defaults...", g_tweaker_snapshots.size());
@@ -995,6 +999,80 @@ static int EnableShadowDepthClamp(lua_State* L) {
     return 1;
 }
 
+bool recruit_card_encyclopedia_fix_available();
+bool install_recruit_card_encyclopedia_fix();
+bool regionless_character_panel_fix_available();
+bool install_regionless_character_panel_fix();
+
+/***
+Fixes the game crashing when a recruitment card is right-clicked to open its encyclopedia page.
+
+Right-clicking a card of the campaign's agent recruitment list (for example "Recruit Agent - Priest") asks
+the encyclopedia for the page of the card's character, but a card has no character yet and the game
+crashes. With the fix the right-click on such a card opens nothing; every other encyclopedia right-click is
+unchanged. Display only, safe in multiplayer. Restored when the last Lua state using twdll closes.
+@function EnableRecruitCardEncyclopediaFix
+@tparam[opt=true] boolean enabled true to apply the fix, false for the game's behaviour
+@treturn boolean|nil true when the requested state is in place, false if hooking failed, nil if
+the code was not found in this game build
+@usage
+twdll.tweakers.EnableRecruitCardEncyclopediaFix(true)
+*/
+static int EnableRecruitCardEncyclopediaFix(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!recruit_card_encyclopedia_fix_available()) {
+        Log("[twdll] EnableRecruitCardEncyclopediaFix: code not found - the game's behaviour");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_recruit_card_encyclopedia_fix();
+        Log("[twdll] EnableRecruitCardEncyclopediaFix: %s", ok ? "on" : "hook failed - the game's behaviour");
+    } else {
+        remove_recruit_card_encyclopedia_fix();
+        Log("[twdll] EnableRecruitCardEncyclopediaFix: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+/***
+Fixes the game crashing when the pointer hovers over a general standing in a region without a settlement.
+
+The character panel and the general's hover tooltip show the character's location as the name of the
+province of the region he stands in. A character in a region without a settlement has no region there and
+the game crashes. With the fix such a character shows an empty location text, as a character without a
+location does; every other character is unchanged. Display only, safe in multiplayer. Restored when the
+last Lua state using twdll closes.
+@function EnableRegionlessCharacterPanelFix
+@tparam[opt=true] boolean enabled true to apply the fix, false for the game's behaviour
+@treturn boolean|nil true when the requested state is in place, false if patching failed, nil if
+the code was not found in this game build
+@usage
+twdll.tweakers.EnableRegionlessCharacterPanelFix(true)
+*/
+static int EnableRegionlessCharacterPanelFix(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!regionless_character_panel_fix_available()) {
+        Log("[twdll] EnableRegionlessCharacterPanelFix: code not found - the game's behaviour");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_regionless_character_panel_fix();
+        Log("[twdll] EnableRegionlessCharacterPanelFix: %s", ok ? "on" : "patch failed - the game's behaviour");
+    } else {
+        remove_regionless_character_panel_fix();
+        Log("[twdll] EnableRegionlessCharacterPanelFix: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
 extern const luaL_Reg tweaker_functions[] = {
     {"Find",     Find},
     {"GetList",  GetList},
@@ -1007,6 +1085,8 @@ extern const luaL_Reg tweaker_functions[] = {
     {"SetBool",  Mod_SetBool},
     {"EnableShadowSplitFix", EnableShadowSplitFix},
     {"EnableShadowDepthClamp", EnableShadowDepthClamp},
+    {"EnableRecruitCardEncyclopediaFix", EnableRecruitCardEncyclopediaFix},
+    {"EnableRegionlessCharacterPanelFix", EnableRegionlessCharacterPanelFix},
     {nullptr,    nullptr}
 };
 

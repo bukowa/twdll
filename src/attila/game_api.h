@@ -196,6 +196,10 @@ extern uintptr_t g_building_lite_world_matrix_set_addr;
 extern uintptr_t g_shadow_near_far_update_addr;
 // The shadow rasterizers' bias setter, fn 0x117846d0 (shadow_depth_clamp.cpp)
 extern uintptr_t g_shadow_rasterizer_bias_addr;
+// Advice component callback that builds the character's encyclopedia address, and the unguarded
+// region -> province location read of the campaign character info panel (campaign_ui_null_fixes.cpp)
+extern uintptr_t g_advice_character_page_addr;
+extern uintptr_t g_char_panel_region_name_addr;
 extern uintptr_t g_campaign_key_content_tail_addr;
 extern uintptr_t g_gift_region_availability_addr;
 extern uintptr_t g_gift_region_list_filter_addr;
