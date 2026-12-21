@@ -49,8 +49,8 @@ void __fastcall hooked_advice_page(twdll::TW_AdviceComponent* self, void* edx, v
 
 // ---- Character panel location cave ----------------------------------------------------------------
 // Layout of the game's code at the signature (site):
-//   +00 push 1                      +07 lea ecx,[eax+0x350]       +14 mov ecx,eax
-//   +02 call region_of_character    +0D call handle_get           +16 call province_name
+//   +00 push 1                      +07 lea ecx,[eax+0x350]       +12 mov ecx,eax
+//   +02 call region_of_character    +0D call handle_get           +14 call province_name
 //   +19 mov ecx,[esp+0x14]; or ecx,4    the game's code after the sequence
 //   +30 mov ecx,[esp+0x14]; or ecx,8    the game's "no location text" branch
 constexpr size_t kSiteSize = 0x19;
@@ -131,9 +131,14 @@ bool install_regionless_character_panel_fix() {
         Log("[twdll] EnableRegionlessCharacterPanelFix: the no-location-text branch does not match - not patched");
         return false;
     }
+    // The three calls the cave repeats must be where the layout puts them.
+    if (site[0x02] != 0xE8 || site[0x0D] != 0xE8 || site[0x14] != 0xE8) {
+        Log("[twdll] EnableRegionlessCharacterPanelFix: the call sites do not match - not patched");
+        return false;
+    }
     const uint8_t* region_of_character = call_target(site + 0x02);
     const uint8_t* handle_get          = call_target(site + 0x0D);
-    const uint8_t* province_name       = call_target(site + 0x16);
+    const uint8_t* province_name       = call_target(site + 0x14);
 
     if (!g_cave) {
         g_cave = static_cast<uint8_t*>(VirtualAlloc(nullptr, kCaveSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
