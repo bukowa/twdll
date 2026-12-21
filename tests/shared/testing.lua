@@ -599,6 +599,20 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7j: twdll.tweakers.EnableLegacyTraditionsLoadFix on / off
+        -- ======================================================
+        test("Test 7j: EnableLegacyTraditionsLoadFix", function(t)
+            local on = twdll.tweakers.EnableLegacyTraditionsLoadFix(true)
+            if on == nil then
+                return t:skip("faction loader code not found in this build")
+            end
+            t:assert_eq(on, true, "EnableLegacyTraditionsLoadFix(true) -> true")
+            t:assert_eq(twdll.tweakers.EnableLegacyTraditionsLoadFix(true), true, "second enable keeps it on")
+            t:assert_eq(twdll.tweakers.EnableLegacyTraditionsLoadFix(false), true, "EnableLegacyTraditionsLoadFix(false) -> true")
+            t:assert_eq(twdll.core.GetApiVersion() >= 22, true, "API version is at least 22")
+        end)
+
+        -- ======================================================
         -- TEST 8: game:add_unit_to_force — add 80 units to every army
         -- ======================================================
         test("Test 8: game:add_unit_to_force (add 80 to our armies)", function(t)

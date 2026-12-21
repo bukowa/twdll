@@ -200,6 +200,11 @@ extern uintptr_t g_shadow_rasterizer_bias_addr;
 // region -> province location read of the campaign character info panel (campaign_ui_null_fixes.cpp)
 extern uintptr_t g_advice_character_page_addr;
 extern uintptr_t g_char_panel_region_name_addr;
+// Faction loader: the reader-values call before the legacy pools, and the faction key read; legacy
+// loader: the call of the skill loader (legacy_traditions_load_fix.cpp)
+extern uintptr_t g_faction_load_legacy_pools_addr;
+extern uintptr_t g_faction_load_key_read_addr;
+extern uintptr_t g_legacy_load_skills_addr;
 extern uintptr_t g_campaign_key_content_tail_addr;
 extern uintptr_t g_gift_region_availability_addr;
 extern uintptr_t g_gift_region_list_filter_addr;

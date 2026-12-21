@@ -142,6 +142,16 @@
 // character / lea ecx,[eax+0x350] / call handle get / mov ecx,eax / call province name), followed by
 // the game's own continuation (mov ecx,[esp+0x14]; or ecx,4) (campaign_ui_null_fixes.cpp).
 #define CHAR_PANEL_REGION_NAME_SIG "6A 01 E8 ? ? ? ? 8D 88 50 03 00 00 E8 ? ? ? ? 8B C8 E8 ? ? ? ? 8B 4C 24 14 83 C9 04"
+// Faction loader (fn 0x106ca3c0): the army and navy legacy pools are loaded here (reader values at
+// +0x1A, army pool at +0x27, navy pool at +0x40), before the faction key is read
+// (legacy_traditions_load_fix.cpp). One match in 1.6.0.
+#define FACTION_LOAD_LEGACY_POOLS_SIG "8B 8C 24 F4 04 00 00 8D 87 7C 0D 00 00 89 84 24 A0 04 00 00 C7 00 00 00 00 00 E8 ? ? ? ? 50 57 8D 8F 80 0D 00 00 E8 ? ? ? ? 8B 8C 24 F4 04 00 00 E8 ? ? ? ? 50 57 8D 8F 94 0D 00 00 E8"
+// Faction loader: reads the faction key (+0x2B), looks its database record up (+0x4B, +0x52, +0x61)
+// and stores it in FACTION +0x800 (legacy_traditions_load_fix.cpp). One match in 1.6.0.
+#define FACTION_LOAD_KEY_READ_SIG "8B 8C 24 F4 04 00 00 E8 ? ? ? ? 8B F8 8D 8C 24 18 04 00 00 89 BC 24 D0 04 00 00 E8 ? ? ? ? 8D 84 24 18 04 00 00 8B CF 50 E8 ? ? ? ? 8D 8C 24 18 04 00 00 E8 ? ? ? ? 85 C0 0F 84 ? ? ? ? 8B 8C 24 F0 04 00 00 E8 ? ? ? ? 8B C8 E8 ? ? ? ? 8D 8C 24 18 04 00 00 51 8B C8 E8 ? ? ? ? 8B B4 24 E8 04 00 00 89 84 24 FC 04 00 00 89 86 00 08 00 00"
+// Military force legacy loader (fn 0x10b5b1c0): stores its owner at +0x148 and calls the skill loader
+// for its traditions at +0x1A (legacy_traditions_load_fix.cpp). One match in 1.6.0.
+#define LEGACY_LOAD_SKILLS_SIG "8B 4C 24 4C 89 BB 48 01 00 00 E8 ? ? ? ? 8B F8 8D 4B 0C 8B 44 24 48 50 57 E8"
 // CAI recruitment location search: turns the chosen province into the region the army must
 // stand in (push [esp+0x44] / push [esi] / call first-owned-region / add esp,8 / mov ecx,eax /
 // call region-of / ...). The army is at [esp+0x88] in this frame (read again at +0x2A).
@@ -210,6 +220,9 @@ uintptr_t          g_shadow_near_far_update_addr = 0;
 uintptr_t          g_shadow_rasterizer_bias_addr = 0;
 uintptr_t          g_advice_character_page_addr = 0;
 uintptr_t          g_char_panel_region_name_addr = 0;
+uintptr_t          g_faction_load_legacy_pools_addr = 0;
+uintptr_t          g_faction_load_key_read_addr = 0;
+uintptr_t          g_legacy_load_skills_addr = 0;
 uintptr_t          g_campaign_key_content_tail_addr = 0;
 uintptr_t          g_gift_region_availability_addr = 0;
 uintptr_t          g_gift_region_list_filter_addr = 0;
@@ -361,6 +374,9 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"Shadow rasterizer bias setter",                       (void**)&g_shadow_rasterizer_bias_addr, SHADOW_RASTERIZER_BIAS_SIG},
     {"Advice component: character encyclopedia page",       (void**)&g_advice_character_page_addr, ADVICE_CHARACTER_PAGE_SIG},
     {"Character info panel: location through region",       (void**)&g_char_panel_region_name_addr, CHAR_PANEL_REGION_NAME_SIG},
+    {"Faction loader: legacy pools",                         (void**)&g_faction_load_legacy_pools_addr, FACTION_LOAD_LEGACY_POOLS_SIG},
+    {"Faction loader: faction key read",                     (void**)&g_faction_load_key_read_addr, FACTION_LOAD_KEY_READ_SIG},
+    {"Military force legacy loader: traditions",             (void**)&g_legacy_load_skills_addr, LEGACY_LOAD_SKILLS_SIG},
     {"UIDLL::SkillTreeEntry level pip calls",              (void**)&g_skill_pip_site_addr, SKILL_PIP_SIG},
     {"UIDLL::HudClanButton::Initialise",                   (void**)&g_hud_clan_button_init_addr, HUD_CLAN_BUTTON_INIT_SIG},
     {"UIDLL::HudClanButton faction flag set image",        (void**)&g_hud_faction_flag_set_image, HUD_FACTION_FLAG_SET_IMAGE_SIG},

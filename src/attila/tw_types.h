@@ -244,6 +244,16 @@ struct TW_Faction {
     TW_CampaignPolitics m_politics;      // 0x112C
 };
 
+// Stack frame of the faction loader (fn 0x106ca3c0: sub esp,0x4e4; push esi; push edi) as seen by a function
+// it calls with no argument pushed: offset 0 is the loader's esp (legacy_traditions_load_fix.cpp).
+struct TW_FactionLoadFrame {
+    char        pad_000[0x4E8];
+    TW_Faction* m_faction;        // 0x4E8  this, stored at entry
+    void*       m_return_address; // 0x4EC
+    void*       m_model_source;   // 0x4F0  first argument (the loader's model lookups start from it)
+    void*       m_reader;         // 0x4F4  second argument: the FACTION record's reader
+};
+
 // EMPIRECAMPAIGN::TECHNOLOGY_STATUS (32-bit / 64-bit enum)
 enum class TW_TechnologyStatus : uint32_t {
     RESEARCHED                  = 0,  // Completed / researched
@@ -1050,6 +1060,9 @@ TW_ASSERT_OFFSET(TW_Faction,       m_alt_flag_and_colours,   0x9D4);
 TW_ASSERT_OFFSET(TW_Faction,       m_character_recruitment_pool, 0xEE0);
 TW_ASSERT_OFFSET(TW_HudClanButton, m_component,              0x04);
 TW_ASSERT_OFFSET(TW_Faction,       m_politics,               0x112C);
+TW_ASSERT_OFFSET(TW_FactionLoadFrame, m_faction,             0x4E8);
+TW_ASSERT_OFFSET(TW_FactionLoadFrame, m_model_source,        0x4F0);
+TW_ASSERT_OFFSET(TW_FactionLoadFrame, m_reader,              0x4F4);
 
 TW_ASSERT_OFFSET(TW_CampaignTechnology, m_technology_node_record, 0x00);
 TW_ASSERT_OFFSET(TW_CampaignTechnology, m_technology_status, 0x04);

@@ -151,12 +151,14 @@ void remove_shadow_depth_clamp();
 void remove_shadow_split_fix();
 void remove_recruit_card_encyclopedia_fix();
 void remove_regionless_character_panel_fix();
+void remove_legacy_traditions_load_fix();
 
 void uninstall_tweakers() {
     remove_shadow_split_fix();
     remove_shadow_depth_clamp();
     remove_recruit_card_encyclopedia_fix();
     remove_regionless_character_panel_fix();
+    remove_legacy_traditions_load_fix();
 
     if (!g_tweaker_snapshots.empty()) {
         Log("[twdll] Restoring %zu tweakers to vanilla defaults...", g_tweaker_snapshots.size());
@@ -1073,6 +1075,46 @@ static int EnableRegionlessCharacterPanelFix(lua_State* L) {
     return 1;
 }
 
+bool legacy_traditions_load_fix_available();
+bool install_legacy_traditions_load_fix();
+
+/***
+Fixes destroyed armies and navies losing traditions when a save is loaded.
+
+A destroyed army keeps its legacy, with its traditions, until a new general reinstates it. When a save is
+loaded, the game drops the legacy's traditions that only some factions have (for example the eastern
+desert factions' Self-Sufficiency), so the reinstated army comes back without them. With the fix such
+legacies load with all their traditions; nothing else that is loaded changes, and armies that are alive
+were never affected. It must be on while the save loads (enable it at the top of the campaign script).
+It changes what a loaded save contains, so in multiplayer every player must enable it. Restored when the
+last Lua state using twdll closes.
+@function EnableLegacyTraditionsLoadFix
+@tparam[opt=true] boolean enabled true to apply the fix, false for the game's behaviour
+@treturn boolean|nil true when the requested state is in place, false if patching failed, nil if
+the code was not found in this game build
+@usage
+twdll.tweakers.EnableLegacyTraditionsLoadFix(true)
+*/
+static int EnableLegacyTraditionsLoadFix(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!legacy_traditions_load_fix_available()) {
+        Log("[twdll] EnableLegacyTraditionsLoadFix: code not found - the game's behaviour");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_legacy_traditions_load_fix();
+        Log("[twdll] EnableLegacyTraditionsLoadFix: %s", ok ? "on" : "patch failed - the game's behaviour");
+    } else {
+        remove_legacy_traditions_load_fix();
+        Log("[twdll] EnableLegacyTraditionsLoadFix: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
 extern const luaL_Reg tweaker_functions[] = {
     {"Find",     Find},
     {"GetList",  GetList},
@@ -1087,6 +1129,7 @@ extern const luaL_Reg tweaker_functions[] = {
     {"EnableShadowDepthClamp", EnableShadowDepthClamp},
     {"EnableRecruitCardEncyclopediaFix", EnableRecruitCardEncyclopediaFix},
     {"EnableRegionlessCharacterPanelFix", EnableRegionlessCharacterPanelFix},
+    {"EnableLegacyTraditionsLoadFix", EnableLegacyTraditionsLoadFix},
     {nullptr,    nullptr}
 };
 
