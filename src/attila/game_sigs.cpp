@@ -152,6 +152,12 @@
 // Military force legacy loader (fn 0x10b5b1c0): stores its owner at +0x148 and calls the skill loader
 // for its traditions at +0x1A (legacy_traditions_load_fix.cpp). One match in 1.6.0.
 #define LEGACY_LOAD_SKILLS_SIG "8B 4C 24 4C 89 BB 48 01 00 00 E8 ? ? ? ? 8B F8 8D 4B 0C 8B 44 24 48 50 57 E8"
+// Imposter generator (fn 0x119137e0): the end of the measured-box branch; at +0x0B (cmp [esp+0x78], 0) all
+// branches meet with the sprite's box in the frame (imposter_boxes.cpp). One match in 1.6.0.
+#define IMPOSTER_BOX_CHOSEN_SIG "F3 0F 10 40 14 F3 0F 11 44 24 74 83 7C 24 78 00 74 59 8B 46 1C 8B 4C 24 34 8B 4C 01 04 85 C9 74"
+// Imposter generator: sets the sprite camera's depth range, 1/1005 at +0x07 and 5/1005 at +0x33
+// (imposter_boxes.cpp). One match in 1.6.0.
+#define IMPOSTER_DEPTH_RANGE_SIG "C7 84 24 E8 01 00 00 ? ? ? ? C7 84 24 F8 01 00 00 00 00 00 00 C7 84 24 CC 01 00 00 00 00 00 00 C7 84 24 DC 01 00 00 00 00 00 00 C7 84 24 EC 01 00 00 ? ? ? ? C7 84 24 FC 01 00 00 00 00 80 3F"
 // CAI recruitment location search: turns the chosen province into the region the army must
 // stand in (push [esp+0x44] / push [esi] / call first-owned-region / add esp,8 / mov ecx,eax /
 // call region-of / ...). The army is at [esp+0x88] in this frame (read again at +0x2A).
@@ -223,6 +229,8 @@ uintptr_t          g_char_panel_region_name_addr = 0;
 uintptr_t          g_faction_load_legacy_pools_addr = 0;
 uintptr_t          g_faction_load_key_read_addr = 0;
 uintptr_t          g_legacy_load_skills_addr = 0;
+uintptr_t          g_imposter_box_chosen_addr = 0;
+uintptr_t          g_imposter_depth_range_addr = 0;
 uintptr_t          g_campaign_key_content_tail_addr = 0;
 uintptr_t          g_gift_region_availability_addr = 0;
 uintptr_t          g_gift_region_list_filter_addr = 0;
@@ -377,6 +385,8 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"Faction loader: legacy pools",                         (void**)&g_faction_load_legacy_pools_addr, FACTION_LOAD_LEGACY_POOLS_SIG},
     {"Faction loader: faction key read",                     (void**)&g_faction_load_key_read_addr, FACTION_LOAD_KEY_READ_SIG},
     {"Military force legacy loader: traditions",             (void**)&g_legacy_load_skills_addr, LEGACY_LOAD_SKILLS_SIG},
+    {"Imposter generator: box chosen",                       (void**)&g_imposter_box_chosen_addr, IMPOSTER_BOX_CHOSEN_SIG},
+    {"Imposter generator: depth range",                      (void**)&g_imposter_depth_range_addr, IMPOSTER_DEPTH_RANGE_SIG},
     {"UIDLL::SkillTreeEntry level pip calls",              (void**)&g_skill_pip_site_addr, SKILL_PIP_SIG},
     {"UIDLL::HudClanButton::Initialise",                   (void**)&g_hud_clan_button_init_addr, HUD_CLAN_BUTTON_INIT_SIG},
     {"UIDLL::HudClanButton faction flag set image",        (void**)&g_hud_faction_flag_set_image, HUD_FACTION_FLAG_SET_IMAGE_SIG},

@@ -205,6 +205,9 @@ extern uintptr_t g_char_panel_region_name_addr;
 extern uintptr_t g_faction_load_legacy_pools_addr;
 extern uintptr_t g_faction_load_key_read_addr;
 extern uintptr_t g_legacy_load_skills_addr;
+// Imposter generator: where the sprite's box has been chosen, and the sprite camera's depth range (imposter_boxes.cpp)
+extern uintptr_t g_imposter_box_chosen_addr;
+extern uintptr_t g_imposter_depth_range_addr;
 extern uintptr_t g_campaign_key_content_tail_addr;
 extern uintptr_t g_gift_region_availability_addr;
 extern uintptr_t g_gift_region_list_filter_addr;

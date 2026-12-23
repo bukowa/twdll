@@ -613,6 +613,21 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7k: twdll.battle.SetImposterBox set / replace / remove
+        -- ======================================================
+        test("Test 7k: SetImposterBox", function(t)
+            local on = twdll.battle.SetImposterBox("wolf01_s13", 2.0, -0.1, 2.9)
+            if on == nil then
+                return t:skip("imposter generator code not found in this build")
+            end
+            t:assert_eq(on, true, "SetImposterBox(skeleton, ...) -> true")
+            t:assert_eq(twdll.battle.SetImposterBox("wolf01_s13", 2.5, nil, 3.0), true, "a second call replaces the box")
+            t:assert_eq(twdll.battle.SetImposterBox("wolf01_s13", 2.0, 3.0, 1.0), false, "top below bottom -> false")
+            t:assert_eq(twdll.battle.SetImposterBox("wolf01_s13", nil), true, "nil size removes the box")
+            t:assert_eq(twdll.core.GetApiVersion() >= 23, true, "API version is at least 23")
+        end)
+
+        -- ======================================================
         -- TEST 8: game:add_unit_to_force — add 80 units to every army
         -- ======================================================
         test("Test 8: game:add_unit_to_force (add 80 to our armies)", function(t)

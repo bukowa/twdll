@@ -244,6 +244,50 @@ struct TW_Faction {
     TW_CampaignPolitics m_politics;      // 0x112C
 };
 
+// UTILITYLIB::ANIMATION_KEY_FRAME (partial)
+struct TW_AnimationKeyFrame {
+    char  pad_00[0x14];
+    float m_root_translation[3];   // 0x14  first bone, x y z
+};
+
+// UTILITYLIB::ANIMATION_REFERENCE_POSE (partial): a skeleton's rest pose
+struct TW_AnimationReferencePose {
+    void*                 m_allocator;       // 0x00
+    TW_CAString           m_skeleton_name;   // 0x04
+    char                  pad_10[0x30];
+    TW_AnimationKeyFrame* m_key_frame;       // 0x40
+};
+
+// UTILITYLIB::ANIMATION (partial)
+struct TW_Animation {
+    char                       pad_00[0x10];
+    TW_AnimationReferencePose* m_reference_pose;   // 0x10
+};
+
+// WARSCAPE::IMPOSTER_ENTRY (partial): one model of the imposter manager
+struct TW_ImposterEntry {
+    char    pad_00[0x0C];
+    void*   m_variant;   // 0x0C  the variant mesh, null for a plain rigid model
+    char    pad_10[0x1C];
+    int32_t m_type;      // 0x2C  SCENE_NODE_IMPOSTER_TYPE: 0 unit, 1 mount, 2 elephant
+};
+
+// Stack frame of the imposter generator (fn 0x119137e0) at 0x11914adf: the box of the sprite being laid
+// out, relative to the skeleton's first bone (imposter_boxes.cpp)
+struct TW_ImposterGeneratorFrame {
+    char  pad_00[0x1C];
+    float m_min_y;       // 0x1C
+    float m_min_z;       // 0x20
+    char  pad_24[0x34];
+    float m_max_x;       // 0x58
+    char  pad_5c[0x04];
+    float m_max_y;       // 0x60
+    char  pad_64[0x10];
+    float m_max_z;       // 0x74
+    char  pad_78[0x08];
+    float m_min_x;       // 0x80
+};
+
 // Stack frame of the faction loader (fn 0x106ca3c0: sub esp,0x4e4; push esi; push edi) as seen by a function
 // it calls with no argument pushed: offset 0 is the loader's esp (legacy_traditions_load_fix.cpp).
 struct TW_FactionLoadFrame {
@@ -1063,6 +1107,18 @@ TW_ASSERT_OFFSET(TW_Faction,       m_politics,               0x112C);
 TW_ASSERT_OFFSET(TW_FactionLoadFrame, m_faction,             0x4E8);
 TW_ASSERT_OFFSET(TW_FactionLoadFrame, m_model_source,        0x4F0);
 TW_ASSERT_OFFSET(TW_FactionLoadFrame, m_reader,              0x4F4);
+TW_ASSERT_OFFSET(TW_AnimationKeyFrame, m_root_translation,    0x14);
+TW_ASSERT_OFFSET(TW_AnimationReferencePose, m_skeleton_name,       0x04);
+TW_ASSERT_OFFSET(TW_AnimationReferencePose, m_key_frame,           0x40);
+TW_ASSERT_OFFSET(TW_Animation, m_reference_pose,      0x10);
+TW_ASSERT_OFFSET(TW_ImposterEntry, m_variant,             0x0C);
+TW_ASSERT_OFFSET(TW_ImposterEntry, m_type,                0x2C);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_min_y,               0x1C);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_min_z,               0x20);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_max_x,               0x58);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_max_y,               0x60);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_max_z,               0x74);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_min_x,               0x80);
 
 TW_ASSERT_OFFSET(TW_CampaignTechnology, m_technology_node_record, 0x00);
 TW_ASSERT_OFFSET(TW_CampaignTechnology, m_technology_status, 0x04);
