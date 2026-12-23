@@ -38,6 +38,10 @@ _MAX_DETERMINATE_TOTAL = 100_000_000
 _GIB = 1024 * 1024 * 1024
 _LOW_RAM_THRESHOLD_BYTES = 16 * _GIB
 MAX_DECOMPILE_WORKERS = 8
+# The analysis leaves out a function that is not decompiled in time and does not report it. The
+# slowest function known needs 7 minutes on a busy Ryzen 9 5900X: the limit only stops one that
+# would never end, so the result does not depend on how fast or how busy the computer is.
+ANALYSIS_DECOMPILE_TIMEOUT_SECONDS = 1800
 
 _PROGRAM_DWARF_TYPES: dict[int, tuple[dict[int, Any], dict[int, DwarfTypeRow]]] = {}
 

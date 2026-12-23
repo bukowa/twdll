@@ -13,7 +13,7 @@ from twdll.domain import BinaryName
 class AnalyzerProfile:
     description: str
     loader_args: tuple[tuple[str, str], ...] = ()
-    analyzer_options: tuple[tuple[str, bool], ...] = ()
+    analyzer_options: tuple[tuple[str, bool | int], ...] = ()
 
 
 _ATTILA_LINUX_64_PROFILE = AnalyzerProfile(
@@ -39,6 +39,15 @@ _WINDOWS_32_PROFILE = AnalyzerProfile(
         # It describes printf-style calls without a calling convention: the decompiler then
         # misreads the stack in the rest of the calling function.
         ("Variadic Function Signature Override", False),
+        # Without its switches a giant function falls apart into pieces.
+        (
+            "Decompiler Switch Analysis.Analysis Decompiler Timeout (sec)",
+            runtime.ANALYSIS_DECOMPILE_TIMEOUT_SECONDS,
+        ),
+        (
+            "Call Convention ID.Analysis Decompiler Timeout (sec)",
+            runtime.ANALYSIS_DECOMPILE_TIMEOUT_SECONDS,
+        ),
     ),
 )
 
@@ -78,8 +87,11 @@ def apply_analyzer_profile(program: Any, profile: AnalyzerProfile) -> None:
             joined = ", ".join(missing)
             msg = f"Unknown Ghidra analyzer option(s) for {profile.description!r}: {joined}"
             raise ValueError(msg)
-        for opt_name, enabled in profile.analyzer_options:
-            options.setBoolean(opt_name, enabled)
+        for opt_name, value in profile.analyzer_options:
+            if isinstance(value, bool):
+                options.setBoolean(opt_name, value)
+            else:
+                options.setInt(opt_name, value)
         committed = True
     finally:
         program.endTransaction(tx_id, committed)

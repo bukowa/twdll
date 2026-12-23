@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 from iced_x86 import Decoder
@@ -42,6 +42,7 @@ from twdll._ghidra.analyze_passes.pe32_signatures import (
     DecompiledParameter,
     StoredSignature,
     _describe_indirect_calls,
+    _high_function,
     _indirect_calls,
     _prove_functions,
     _settle_known_targets,
@@ -248,7 +249,7 @@ def test_analyze_fresh_and_skip_when_analyzed(
 
 
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
-def test_analyze_pe32_turns_off_only_the_printf_overrides(
+def test_analyze_pe32_changes_only_the_printf_overrides_and_the_time_limits(
     tmp_path: Path,
     host_os: HostOS,
     monkeypatch: pytest.MonkeyPatch,
@@ -268,9 +269,12 @@ def test_analyze_pe32_turns_off_only_the_printf_overrides(
     assert result.targets[0].binary == BinaryName.ATTILA_WINDOWS_32
     assert len(programs) == 1
     loader_builder.addLoaderArg.assert_not_called()
-    programs[0].getOptions.return_value.setBoolean.assert_called_once_with(
-        "Variadic Function Signature Override", False
-    )
+    options = programs[0].getOptions.return_value
+    options.setBoolean.assert_called_once_with("Variadic Function Signature Override", False)
+    assert options.setInt.call_args_list == [
+        call("Decompiler Switch Analysis.Analysis Decompiler Timeout (sec)", 1800),
+        call("Call Convention ID.Analysis Decompiler Timeout (sec)", 1800),
+    ]
 
 
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
@@ -1620,3 +1624,31 @@ def test_find_float_signatures(
     caller = call + bytes.fromhex(after_call) + b"\xc3"
     found = find_float_signatures({0x1000: [(0x1000, code)], 0x1100: [(0x1100, caller)]})
     assert found == ({} if expected is None else {0x1000: expected})
+
+
+@pytest.mark.parametrize(
+    ("outcomes", "expected"),
+    [
+        (["function"], "function"),
+        (["error", "function"], "function"),
+        (["error", "error"], None),
+        # Another half hour would end the same way.
+        (["timeout"], None),
+    ],
+)
+def test_high_function_tries_an_error_once_more_but_not_a_timeout(
+    outcomes: list[str], expected: str | None
+) -> None:
+    decompiler = MagicMock()
+    decompiler.decompileFunction.side_effect = [
+        MagicMock(
+            getHighFunction=MagicMock(return_value=outcome if outcome == "function" else None),
+            isTimedOut=MagicMock(return_value=outcome == "timeout"),
+        )
+        for outcome in outcomes
+    ]
+
+    assert _high_function(decompiler, "FUN_101af790", "monitor") == expected
+    assert decompiler.decompileFunction.call_args_list == [
+        call("FUN_101af790", 1800, "monitor")
+    ] * len(outcomes)

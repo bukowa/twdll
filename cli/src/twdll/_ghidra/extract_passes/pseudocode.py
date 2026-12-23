@@ -102,13 +102,6 @@ def _result_to_row(addr: Address, res: Any, elapsed_ms: int) -> tuple[Pseudocode
     return row, False
 
 
-def _is_worth_retrying(row: PseudocodeRow) -> bool:
-    """A dead native decompiler says nothing about the function: a new process often succeeds."""
-    return row.status == DecompileStatus.TIMEOUT or (
-        row.status == DecompileStatus.ERROR and "process died" in (row.error_message or "")
-    )
-
-
 class _WorkerPoolState:
     """Thread-local worker manager with global cancellation and disposal registry."""
 
@@ -182,13 +175,12 @@ class _WorkerPoolState:
     ) -> PseudocodeRow:
         elapsed_ms = int((time.monotonic() - started) * 1000)
         self._recycle_worker()
-        msg = f"{type(exc).__name__}: {exc}"
-        is_timeout = "timeout" in msg.lower()
-        if is_timeout and gh_func is not None:
+        if gh_func is not None:
             retried = self._execute_retry(gh_func, addr, started)
             if retried is not None:
                 return retried
-        status = DecompileStatus.TIMEOUT if is_timeout else DecompileStatus.ERROR
+        msg = f"{type(exc).__name__}: {exc}"
+        status = DecompileStatus.TIMEOUT if "timeout" in msg.lower() else DecompileStatus.ERROR
         return PseudocodeRow(addr, status, None, msg, 0, elapsed_ms)
 
     def decompile_one(self, addr: Address) -> PseudocodeRow:
@@ -210,7 +202,9 @@ class _WorkerPoolState:
             if failed or worker.count >= self._options.recycle_every:
                 self._recycle_worker()
 
-            if _is_worth_retrying(row):
+            # One failure says little about the function: the native decompiler dies, and two
+            # threads that read the same string at the same moment make Ghidra throw an exception.
+            if failed:
                 retried = self._execute_retry(gh_func, addr, started)
                 if retried is not None:
                     return retried

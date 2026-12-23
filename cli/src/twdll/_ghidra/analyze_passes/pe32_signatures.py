@@ -36,7 +36,6 @@ from twdll._ghidra.analyze_passes.pe32_reloc_recovery import (
 )
 from twdll.domain import AnalyzePassName, HostOS, PassStats
 
-_DECOMPILE_TIMEOUT_SECONDS = 60
 _MAX_PAYLOAD_MB = 512
 # Name of the fixup in Ghidra's `x86win.cspec` for `__alloca_probe` and `__chkstk`.
 _STACK_PROBE_FIXUP = "alloca_probe"
@@ -488,9 +487,7 @@ class _CallSiteStore:
 
     def resolved_by_ghidra(self, function: Any, addresses: Iterable[int]) -> dict[int, Any]:
         """Return the indirect calls that Ghidra turns into calls of a function, with its entry."""
-        high_function = self._decompiler.decompileFunction(
-            function, _DECOMPILE_TIMEOUT_SECONDS, self._monitor
-        ).getHighFunction()
+        high_function = _high_function(self._decompiler, function, self._monitor)
         if high_function is None:
             return {}
         return {
@@ -656,6 +653,19 @@ def _open_decompiler(program: Any) -> Any:
     return decompiler
 
 
+def _high_function(decompiler: Any, function: Any, monitor: Any) -> Any:
+    """Return Ghidra's `HighFunction` of `function`, or `None` if it cannot be decompiled.
+
+    An error gets a second attempt: two threads that read the same string at the same moment make
+    Ghidra throw an exception for a function that is fine.
+    """
+    limit = runtime.ANALYSIS_DECOMPILE_TIMEOUT_SECONDS
+    result = decompiler.decompileFunction(function, limit, monitor)
+    if result.getHighFunction() is None and not bool(result.isTimedOut()):
+        result = decompiler.decompileFunction(function, limit, monitor)
+    return result.getHighFunction()
+
+
 class _SignatureStore:
     """Decompiles functions on pooled native decompilers and stores the chosen signatures."""
 
@@ -693,10 +703,7 @@ class _SignatureStore:
     def _decompile(self, function: Any) -> DecompiledSignature | None:
         decompiler = self._decompilers.get()
         try:
-            result = decompiler.decompileFunction(
-                function, _DECOMPILE_TIMEOUT_SECONDS, self._monitor
-            )
-            high_function = result.getHighFunction()
+            high_function = _high_function(decompiler, function, self._monitor)
         finally:
             self._decompilers.put(decompiler)
         if high_function is None:

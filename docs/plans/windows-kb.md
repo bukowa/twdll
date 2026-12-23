@@ -2,7 +2,7 @@
 
 * **Status:** The new databases are installed (2026-12-23). An independent audit confirms the arguments and found other
   errors. The code for returned values (step 7) and `twdll asm` (step 8) is ready; the installed databases do not have
-  step 7 yet, that needs a new run (step 9). Steps 9 to 11 are proposals and need the user's "ok".
+  step 7 yet, that needs a new run (step 9, in progress). Steps 10 and 11 are proposals and need the user's "ok".
 * **Scope:** pseudocode of `attila_windows_32`, `rome2_windows_32`, `tob_windows_32`.
 * **Evidence:** `.twdll/research/2026-12-22-windows-kb/` (local): `reports/` the research, `review/` the review of this
   plan, `step1/` and `step2/` the measurements, `step2/ida/` the comparison with IDA Pro, `fromzero/` the runs of all
@@ -179,10 +179,21 @@ number, or makes any category worse, is taken out again.
   - *Proof:* the instructions it finds have the size that Ghidra knows for the function in 5,998 of 6,000 random
     functions of Attila and 5,989 of 6,000 of `attila_linux_64`. The two others in Attila share code with another
     function, which Ghidra counts only once.
-- [ ] **9. All four databases from a fresh clone (proposal).** Clone, `twdll init`, `analyze`, `extract` on the remote
-  PC in a new directory, compare with the installed ones, then replace them. The three Windows databases were built
-  from a copy of the files before the commit, and their commit number was added by hand afterwards. `attila_linux_64`
-  comes from code with changes that were never committed (`b024c43…-dirty`).
+- [ ] **9. All four databases from a fresh clone (agreed 2026-12-23).** Clone, `twdll init`, `analyze`, `extract` on
+  the remote PC in a new directory, compare with the installed ones, then replace them. The three Windows databases were
+  built from a copy of the files before the commit, and their commit number was added by hand afterwards.
+  `attila_linux_64` comes from code with changes that were never committed (`b024c43…-dirty`).
+  - *First build* (commit `1369ab3`, all three games analyzed at the same time): in Attila only the types of step 7 differ.
+    It has the same functions, calls and imports, the check of the arguments gives 0.18% as before, and the results are as
+    good as in the test. Two mistakes showed up, because the result depended on how busy the computer was:
+    - *Rome II:* Ghidra gives a function 60 seconds, and `0x10ec27d0` needs 70 on a busy computer. Without its `switch`
+      it fell apart: 48 pieces became functions of their own, and 3 pieces of `0x10fe4e90`. Ghidra does not report a
+      function that is late.
+    - *Thrones:* `0x101af790` had no text. Two threads read the same string at the same moment and Ghidra threw an
+      exception. Decompiled again, it was fine three times out of three.
+  - *Fix:* the three steps that decompile during the analysis (Ghidra's `Decompiler Switch Analysis` and
+    `Call Convention ID`, and our signatures) wait up to 30 minutes for a function; the slowest known needs 7. A function
+    that fails gets a second attempt, in the analysis and in the extraction.
 - [ ] **10. Misleading names (proposal).** The linker keeps one copy of functions with the same code, so a tiny exported
   function stands for many others. It loses the exported name and types in `functions` and in the text; `symbols` keeps
   the export.
@@ -244,8 +255,6 @@ the pass before.
   the function never reads, and it broke at least 157 right signatures to fix at most 28.
 - A register that keeps its value across a call shows as `extraout_ECX` or `extraout_EAX`, and a `float` result that is
   used after other code as `extraout_ST0`. The names say so; the value is not wrong.
-- Three functions per game take a minute or more to decompile. The pass gives up after 60 seconds, so they may be
-  stored without a signature, and which ones can differ between runs (`0x11847610`). Each has at most one caller.
 - A function without a stack proof keeps Ghidra's guess for its virtual calls. After such a call its variables can be
   shifted: `0x103e3090` shows a wrong formula for the distance between two points.
 - An object passed by value shows as `extraout_ECX` or `in_stack_ffff...` in 1,089 / 704 / 1,112 functions. It is the

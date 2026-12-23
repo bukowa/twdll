@@ -756,27 +756,33 @@ def test_collect_effective_members_resolves_tail_padding_secondary_vptr_without_
 
 
 @pytest.mark.parametrize(
-    ("first_error", "expected_status", "expected_calls"),
+    ("error", "fails_again", "expected_status"),
     [
-        ("java.io.IOException: Decompiler process died", DecompileStatus.OK, 2),
-        ("Low-level Error: Overlapping input varnodes", DecompileStatus.ERROR, 1),
+        ("java.io.IOException: Decompiler process died", False, DecompileStatus.OK),
+        (
+            "Exception while decompiling 101af790: java.lang.IllegalArgumentException: "
+            "Start address must be less than or equal to end address",
+            False,
+            DecompileStatus.OK,
+        ),
+        ("Low-level Error: Overlapping input varnodes", True, DecompileStatus.ERROR),
     ],
 )
-def test_decompile_one_retries_only_when_the_decompiler_died(
+def test_decompile_one_tries_a_failed_function_once_more(
     monkeypatch: pytest.MonkeyPatch,
-    first_error: str,
+    error: str,
+    fails_again: bool,
     expected_status: DecompileStatus,
-    expected_calls: int,
 ) -> None:
     failed = MagicMock()
     failed.isTimedOut.return_value = False
     failed.decompileCompleted.return_value = False
-    failed.getErrorMessage.return_value = first_error
+    failed.getErrorMessage.return_value = error
     completed = MagicMock()
     completed.isTimedOut.return_value = False
     completed.decompileCompleted.return_value = True
     completed.getDecompiledFunction.return_value.getC.return_value = "goto override_prt_10a0_2cef;"
-    results = [failed, completed]
+    results = [failed, failed if fails_again else completed]
     calls: list[int] = []
 
     def _decompile(_self: object, _func: object, timeout_seconds: int) -> object:
@@ -791,7 +797,7 @@ def test_decompile_one_retries_only_when_the_decompiler_died(
 
     assert row.status is expected_status
     assert row.c_code == ("goto LAB_10a0;" if expected_status is DecompileStatus.OK else None)
-    assert len(calls) == expected_calls
+    assert len(calls) == 2
 
 
 def test_iter_symbols_shows_default_labels_instead_of_call_overrides() -> None:
