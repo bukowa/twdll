@@ -45,7 +45,7 @@ from twdll._ghidra.analyze_passes.pe32_signatures import (
     _indirect_calls,
     _prove_functions,
     _settle_known_targets,
-    choose_result_type,
+    choose_result_size,
     choose_signature,
     decode_exits,
     packed_stack_offsets,
@@ -1111,7 +1111,7 @@ def _proven(
     *, reads_ecx: bool = False, argument_bytes: int = 0, only_pointed_at: Iterable[int] = ()
 ) -> ProvenFunction:
     pointed_at = frozenset(only_pointed_at)
-    return ProvenFunction({}, {}, frozenset(), reads_ecx, argument_bytes, pointed_at, {})
+    return ProvenFunction({}, {}, frozenset(), reads_ecx, argument_bytes, pointed_at, {}, 0)
 
 
 @pytest.mark.parametrize(
@@ -1425,6 +1425,29 @@ def test_a_function_returns_the_result_of_the_function_it_jumps_to() -> None:
     assert facts.results == {_POPS_NOTHING: ResultUse(0, True, True)}
 
 
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("b800020000c3", 4),  # mov eax,200h; ret
+        ("b001c3", 1),  # mov al,1; ret
+        ("66b80100c3", 2),  # mov ax,1; ret
+        # mov eax,[ecx+4]; test eax,eax; je; mov al,1; ret; ret: AL is 0 already on the other path
+        ("8b410485c07403b001c3c3", 1),
+        ("33c085c90f95c0c3", 4),  # xor eax,eax; test ecx,ecx; setne al; ret: no garbage in EAX
+        ("32c085c90f95c0c3", 1),  # xor al,al; test ecx,ecx; setne al; ret
+        # test ecx,ecx; je; xor eax,eax; ret; test dl,dl; setne al; ret: zero on the other path
+        ("85c9740333c0c384d20f95c0c3", 1),
+        ("e8fb3f0000c3", 0),  # call 0x5000; ret: the result of another function
+        ("b001e8f93f0000c3", 0),  # mov al,1; call 0x5000; ret
+        ("b001e9f93f0000", 0),  # mov al,1; jmp 0x5000
+    ],
+)
+def test_prove_function_reports_how_much_of_eax_it_returns(code: str, expected: int) -> None:
+    facts = _prove(code)
+    assert facts is not None
+    assert facts.returned_bytes == expected
+
+
 def test_result_sizes_follow_functions_that_hand_on_a_result() -> None:
     def calls(results: dict[int, ResultUse]) -> ProvenFunction:
         return replace(_proven(), results=results)
@@ -1441,23 +1464,29 @@ def test_result_sizes_follow_functions_that_hand_on_a_result() -> None:
 
 
 @pytest.mark.parametrize(
-    ("decompiled_bytes", "read_bytes", "expected"),
+    ("decompiled_bytes", "read_bytes", "returned_bytes", "expected"),
     [
-        (0, None, None),  # void, and no caller reads a result
-        (0, 1, "undefined1"),
-        (0, 4, "undefined4"),
-        (0, 10, "double"),
-        (4, 1, "undefined1"),  # a bool shown as 4 bytes
-        (1, 1, None),  # the decompiler's `bool` says more than undefined1
-        (4, 4, None),
-        (4, 8, None),
-        (10, 1, None),  # a float result: what the caller read of EAX is a leftover
+        (0, 0, 1, None),  # void, and no caller reads a result: AL holds a leftover
+        (0, 1, 0, 1),
+        (0, 1, 4, 4),
+        (0, 4, 0, 4),
+        (0, 10, 4, 10),
+        (4, 1, 0, 1),  # a bool shown as 4 bytes
+        (4, 0, 1, 1),  # the same, but only called through a pointer
+        (4, 0, 2, None),  # copying 16-bit numbers leaves one in AX
+        (4, 1, 4, None),  # `_fpclass` returns 200h, and its callers test one byte
+        (4, 4, 1, None),
+        (4, 0, 0, None),
+        (1, 1, 1, 1),  # right now, but the decompiler can change its mind
+        (4, 4, 4, None),
+        (4, 8, 4, None),
+        (10, 1, 1, None),  # a float result: EAX holds a leftover
     ],
 )
-def test_choose_result_type_corrects_only_what_callers_prove(
-    decompiled_bytes: int, read_bytes: int | None, expected: str | None
+def test_choose_result_size_needs_a_proof_in_machine_code(
+    decompiled_bytes: int, read_bytes: int, returned_bytes: int, expected: int | None
 ) -> None:
-    assert choose_result_type(decompiled_bytes, read_bytes) == expected
+    assert choose_result_size(decompiled_bytes, read_bytes, returned_bytes) == expected
 
 
 def test_a_single_reader_among_very_many_callers_is_a_mistake() -> None:

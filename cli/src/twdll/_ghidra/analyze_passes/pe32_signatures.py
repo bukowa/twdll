@@ -71,6 +71,7 @@ class DecompiledSignature:
     """What the decompiler makes of a function on its own."""
 
     parameters: tuple[DecompiledParameter, ...]
+    result_type: Any
     # 0 for `void`.
     result_bytes: int
 
@@ -320,19 +321,22 @@ def result_sizes(proven: Mapping[int, ProvenFunction]) -> dict[int, int]:
     return sizes
 
 
-def choose_result_type(decompiled_bytes: int, read_bytes: int | None) -> str | None:
-    """Return the type of a result that the decompiler gets wrong, or `None` to leave it open.
+def choose_result_size(decompiled_bytes: int, read_bytes: int, returned_bytes: int) -> int | None:
+    """Return the size of a result whose type has to be stored, or `None` to leave it open.
 
-    It says `void` when the result comes straight from another function, and shows a `bool` as
-    4 bytes, of which three are garbage: `return CONCAT31((int3)(x >> 8), 1)`. Without a caller
-    that reads the result, a type is not stored: a wrong `char` would turn every use of the whole
-    EAX into `CONCAT31(extraout_var, ...)`.
+    The decompiler says `void` when the result comes straight from another function, and shows a
+    `bool` as 4 bytes, of which three are garbage: `return CONCAT31((int3)(x >> 8), 1)`. The
+    result has at least the bytes that callers read and those that the function itself sets:
+    `_fpclass` returns 200h, but its callers test a single byte.
     """
-    if read_bytes is None:
+    if not read_bytes and (returned_bytes != 1 or decompiled_bytes == 0):
+        # Without a caller only AL proves a result: `void` functions leave numbers in EAX and AX.
         return None
-    is_missing = decompiled_bytes == 0
-    is_too_large = read_bytes < decompiled_bytes <= SLOT_BYTES
-    return _RESULT_TYPES[read_bytes] if is_missing or is_too_large else None
+    size = max(read_bytes, returned_bytes)
+    # A small result is stored even when the decompiler shows it already. It would turn into
+    # 4 bytes again once a parameter that shares its stack slot has a type.
+    is_small = size < SLOT_BYTES and size <= decompiled_bytes <= SLOT_BYTES
+    return size if decompiled_bytes == 0 or is_small else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -713,9 +717,9 @@ class _SignatureStore:
                     data_type=symbol.getDataType(),
                 )
             )
-        return_type = high_function.getFunctionPrototype().getReturnType()
-        result_bytes = 0 if self._void.isEquivalent(return_type) else int(return_type.getLength())
-        return DecompiledSignature(tuple(parameters), result_bytes)
+        result_type = high_function.getFunctionPrototype().getReturnType()
+        result_bytes = 0 if self._void.isEquivalent(result_type) else int(result_type.getLength())
+        return DecompiledSignature(tuple(parameters), result_type, result_bytes)
 
     def pack_stack_parameters(self, function: Any) -> None:
         """Undo the padding that Ghidra puts in front of an 8-byte stack parameter.
@@ -778,23 +782,32 @@ class _SignatureStore:
         decompiled = self._decompile(function)
         if decompiled is None:
             return "not_decompiled"
+        proven = self._evidence.proven.get(address)
         signature = choose_signature(
             decompiled.parameters,
             self._evidence.callee_pops.get(address),
             self._evidence.pushed_bytes.get(address, frozenset()),
-            self._evidence.proven.get(address),
+            proven,
         )
         if signature is None:
             return "left_to_call_sites"
         formal = self._array_list_cls()
         for data_type in signature.parameter_types:
             formal.add(self._parameter_cls(None, data_type or self._undefined4, self._program))
-        result_type = choose_result_type(
-            decompiled.result_bytes, self._evidence.result_sizes.get(address)
+        result_bytes = choose_result_size(
+            decompiled.result_bytes,
+            self._evidence.result_sizes.get(address, 0),
+            # Without a proof it may set the whole register, so its result is not cut.
+            SLOT_BYTES if proven is None else proven.returned_bytes,
         )
         result = None
-        if result_type is not None:
-            result = self._return_cls(self._types[result_type], self._program)
+        if result_bytes is not None:
+            # The decompiler's `bool` says more than `undefined1`.
+            is_shown = result_bytes == decompiled.result_bytes
+            result_type = (
+                decompiled.result_type if is_shown else self._types[_RESULT_TYPES[result_bytes]]
+            )
+            result = self._return_cls(result_type, self._program)
         function.updateFunction(
             signature.convention,
             result,

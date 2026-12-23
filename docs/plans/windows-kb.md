@@ -134,31 +134,44 @@ number, or makes any category worse, is taken out again.
 - [x] **7. Returned values** (2026-12-23, tested on a copy of the Attila project; not in the installed databases yet).
   - *Cause:* the decompiler decides the return type of each function alone. A function that ends with the result of
     another one looks like `void`, and a `bool` looks like 4 bytes, of which three are garbage.
-  - *Rule:* the walk of step 1 also follows the code behind every direct call and notes which bytes of EAX, EDX:EAX or
-    ST0 it reads before anything writes them. The function that was called gets a result of that size, and so does every
-    function whose result it hands on. The type is stored only where the decompiler says `void` or shows more bytes than
-    any caller reads.
+  - *Rule:* two proofs in the machine code; the larger one is the size of the result.
+    1. What the callers read. The walk of step 1 also follows the code behind every direct call and notes which bytes of
+       EAX, EDX:EAX or ST0 it reads before anything writes them. The function that was called gets a result of that size,
+       and so does every function whose result it hands on.
+    2. What the function itself sets before it returns. One exit that sets only AL proves a `bool`, also for a virtual
+       method that nobody calls directly. A function that sets the whole EAX keeps its 4 bytes.
+
+    The type is stored where the decompiler says `void` (only with a caller that reads the result) or shows too many
+    bytes. A type of 1 or 2 bytes is stored even when the decompiler agrees: in about 250 functions it went back to
+    4 bytes once a parameter that shares its stack slot had a type.
+  - *The first version (`d582b26`) had only the first proof and was wrong.* `_fpclass` (`0x119ffb20`) returns 200h, but its
+    callers test one byte, so the text said `return 0`. 63 functions lost bytes that they set on purpose. A check that
+    looks for every returned number above 0xff in the text found it.
   - *At least one in a hundred:* at least 1% of the calling functions must read the result. `push eax` before `fld` only makes
     room for a `float` argument and looks like a read: `CA::custom_free` (`0x100e98c0`) has 1 such call among 29,384.
-  - *Result*, judged by the return types of the original source. The test stored the types with the real pass and
-    decompiled the changed functions and a third of their callers again:
+  - *Result*, judged by the return types of the original source. The test stored the types with the real pass, in its real
+    order, and decompiled the changed functions and all their callers again (38,979 functions):
 
     | Attila, functions matched with Linux | installed | test |
     |---|---|---|
-    | returns a value in the source, the text says `void` | 1,132 of 13,994 | 422 of 13,994 |
-    | `void` in the source, the text shows a value | 1,166 of 16,326 | 1,186 of 16,326 |
-    | size of the result as in the source | 83.3% of 30,320 | 91.3% |
-    | `return CONCAT31(...)` or `& 0xffffff00` in the 6,701 functions whose type changed | 2,222 | 0 |
+    | returns a value in the source, the text says `void` | 1,132 of 13,994 | 421 of 13,994 |
+    | `void` in the source, the text shows a value | 1,166 of 16,326 | 1,188 of 16,326 |
+    | size of the result as in the source | 83.3% of 30,320 | 94.1% |
+    | one byte in the source, shown as one byte | 1,245 of 4,268 | 4,055 of 4,268 |
+    | functions with `return CONCAT31(...)` or `& 0xffffff00`, whole game | 2,507 | 290 |
 
-    The types of 6,701 functions change in Attila. In Rome II and Thrones 1,375 and 3,132 functions that show `void`
-    get a result.
-  - *Worse in 41 functions, better in 2,454.* 20 of the 41 are `void` only in the source: about half of them return a
-    value in the Windows code. 7 return more than their callers read, for example an `enum`. The other 14 come from the
-    test, which did not set them again; set in the order of the real pass, all 14 are right.
-  - *Limits:* 422 of the lost ones stay. 320 are never called directly, and for 100 no caller reads the result. A rule
+    The types of 12,406 functions change in Attila. The rule without Ghidra gives a result to 1,329 functions of Rome II
+    and 3,029 of Thrones that show `void`, and a smaller type to 4,814 and 6,912.
+  - *Nothing was lost.* Every one of the 38,979 functions has the same calls as before (504,797 by name, 38,246 through
+    pointers), the check of the arguments gives the same numbers, and all 105 returned numbers above 0xff are still there.
+    In Rome II and Thrones no returned number is too large for the type that the rule chooses. Five functions show fewer
+    writes, because two equal branches became one.
+  - *Worse in 31 functions, better in 3,286.* 22 of the 31 are `void` only in the source: a caller reads a result in the
+    Windows code. In most of the others the pair of functions is wrong, for example one that returns a pointer in the
+    source and only sets AL here.
+  - *Limits:* 421 of the lost ones stay. 320 are never called directly, and for 100 no caller reads the result. A rule
     without such a caller ("the result of the last call is still in EAX") was right in 2% to 48% of the cases, so these
-    wait for the types from Linux. About 230 functions that hand on a `bool`, and whose own result nobody reads, now show
-    `return CONCAT31(extraout_var, ...)`; the meaning is right.
+    wait for the types from Linux. `_isindst_nolock` (`0x11a19447`) returns 0 or 1 as an `int` and shows `bool`.
 - [x] **8. `twdll asm`** (2026-12-23): `twdll asm attila_windows_32 0x1090de80`, and the MCP tool `asm`. It shows the
   machine code of the function that contains an address, read from the game file, with the names, strings and `switch`
   cases that the database knows. For the errors that remain: agents confirm arguments, offsets and results there.

@@ -106,6 +106,9 @@ class ProvenFunction:
     only_pointed_at: frozenset[int]
     # Every direct callee.
     results: Mapping[int, ResultUse]
+    # Bytes of EAX that the function itself sets last before it returns: 1 for a `bool`, which
+    # leaves garbage in the rest, and 0 when EAX still holds the result of another function.
+    returned_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,6 +280,7 @@ class _FunctionWalk:
             argument_bytes=self._argument_bytes,
             only_pointed_at=frozenset(self._pointed_at - self._used_arguments),
             results=self._results,
+            returned_bytes=self._returned_bytes(),
         )
 
     def _note_inputs(self, path: _Path, insn: Instruction, used: Sequence[UsedRegister]) -> None:
@@ -440,9 +444,9 @@ class _FunctionWalk:
                 seen.add(address)
                 address = int(insn.next_ip32)
                 flow = insn.flow_control
-                read_bytes, is_written = self._access(register, insn)
+                read_bytes, written_bytes = self._access(register, insn)
                 size = max(size, read_bytes)
-                if is_written or flow in (FlowControl.CALL, FlowControl.INDIRECT_CALL):
+                if written_bytes or flow in (FlowControl.CALL, FlowControl.INDIRECT_CALL):
                     break
                 reaches_exit = reaches_exit or flow == FlowControl.RETURN
                 pending.extend(
@@ -452,21 +456,40 @@ class _FunctionWalk:
                     break
         return size, reaches_exit
 
-    def _access(self, register: int, insn: Instruction) -> tuple[int, bool]:
-        """Return how many bytes of a register an instruction reads, and whether it writes it."""
+    def _returned_bytes(self) -> int:
+        """Return how much of EAX the function itself sets last before it returns.
+
+        One exit that sets only AL is enough for a `bool`. Another one can still hold a whole
+        number, such as a pointer that was just found to be null.
+        """
+        sizes: list[int] = []
+        is_zero = False
+        for insn in self._code.values():
+            read_bytes, written_bytes = self._access(Register.EAX, insn)
+            if written_bytes and self._bytes_read(Register.EAX, int(insn.next_ip32))[1]:
+                # `xor eax,eax; cmp ecx,edx; sete al` returns an `int`.
+                sizes.append(SLOT_BYTES if is_zero else written_bytes)
+            if written_bytes or insn.flow_control != FlowControl.NEXT:
+                is_whole = written_bytes == SLOT_BYTES
+                is_zero = is_whole and insn.mnemonic == Mnemonic.XOR and not read_bytes
+        return min(sizes, default=0)
+
+    def _access(self, register: int, insn: Instruction) -> tuple[int, int]:
+        """Return how many bytes of a register an instruction reads, and how many it writes."""
         if register == Register.ST0:
             is_x87 = insn.mnemonic in _X87
             is_read = is_x87 and insn.mnemonic not in _X87_LOADS
-            return X87_RESULT_BYTES if is_read else 0, is_x87
+            return X87_RESULT_BYTES * is_read, X87_RESULT_BYTES * is_x87
         used = [
             u
             for u in self._info.info(insn).used_registers()
             if RegisterExt.full_register32(u.register) == register
         ]
         reads = [RegisterExt.size(u.register) for u in used if u.access in _READS]
+        writes = [RegisterExt.size(u.register) for u in used if u.access in _WRITES]
         if insn.mnemonic in _SETS_WITHOUT_READING:
             reads = []
-        return max(reads, default=0), any(u.access in _WRITES for u in used)
+        return max(reads, default=0), max(writes, default=0)
 
     @staticmethod
     def _reserve_stack(path: _Path) -> None:
