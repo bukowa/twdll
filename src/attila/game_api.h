@@ -208,6 +208,9 @@ extern uintptr_t g_legacy_load_skills_addr;
 // Imposter generator: where the sprite's box has been chosen, and the sprite camera's depth range (imposter_boxes.cpp)
 extern uintptr_t g_imposter_box_chosen_addr;
 extern uintptr_t g_imposter_depth_range_addr;
+// Sprite draw: where a sprite's ground height is loaded; ENTITY_TRACKER: where a unit's sprite animation is chosen
+extern uintptr_t g_imposter_draw_ground_addr;
+extern uintptr_t g_imposter_animation_type_addr;
 extern uintptr_t g_campaign_key_content_tail_addr;
 extern uintptr_t g_gift_region_availability_addr;
 extern uintptr_t g_gift_region_list_filter_addr;

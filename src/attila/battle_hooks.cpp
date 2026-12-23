@@ -34,6 +34,9 @@ bool imposter_boxes_available();
 bool set_imposter_box(const char* skeleton, float half_size, float bottom, float top);
 void clear_imposter_box(const char* skeleton);
 void remove_imposter_boxes();
+bool mount_attack_sprites_available();
+bool install_mount_attack_sprites();
+void remove_mount_attack_sprites();
 
 static TW_Battle* g_battle = nullptr;
 static void*      orig_battle_ctor = nullptr;
@@ -472,6 +475,7 @@ void uninstall_battle_hook() {
     remove_tob_killzone();
     remove_building_scale();
     remove_imposter_boxes();
+    remove_mount_attack_sprites();
     remove_guard_hooks();
 
     if (battle_ctor_addr) {
@@ -709,7 +713,10 @@ Far away the game draws models as flat sprites it renders when a battle starts. 
 the models: it uses one fixed size each for men, mounts and elephants, and expects the skeleton's first
 bone to be at the hips. A custom skeleton whose first bone is on the ground gets sprites that float, and a
 model larger than the fixed size gets sprites with pieces of other sprites in them. Give such a skeleton
-a box that holds the whole model, with its rider if it has one, in its battle animations.
+a box that holds the whole model, with its rider if it has one, when it stands, walks, runs, charges and
+lies dead (the only animations sprites have). Leave about 1.5 sprite pixels free below the lowest point
+(a sprite is 32 pixels high), or the feet show at the top of other sprites. The ground stays at height 0:
+a lower bottom does not lift the sprite.
 
 Only skeletons set here change. The sprite's resolution does not: a larger box means a coarser sprite.
 Set the boxes when battle_scripted.lua loads, before the sprites are made. Display only, safe in
@@ -718,14 +725,14 @@ multiplayer. Cleared when the last Lua state using twdll closes.
 @tparam string skeleton skeleton name as in the animation fragment's skeleton_type, in lower case
 @tparam ?number half_size half the box's width and length in metres (centred on the first bone); nil
 removes the skeleton's box
-@tparam[opt=-0.1] number bottom bottom of the box in metres above the ground (it is drawn at ground level)
+@tparam[opt=-0.1] number bottom bottom of the box in metres above the ground, usually negative
 @tparam number top top of the box in metres above the ground
 @treturn boolean|nil true when the box is set or removed, false if the values are wrong, there is no
 room (32 skeletons) or hooking failed, nil if the code was not found in this game build
 @usage
 -- In battle_scripted.lua: a 16 m tall, 17 m long war beast, and a wolf with a rider
-twdll.battle.SetImposterBox("heavyquadruped03", 10.2, -0.25, 16.3)
-twdll.battle.SetImposterBox("wolf01_s13", 2.0, -0.1, 2.9)
+twdll.battle.SetImposterBox("heavyquadruped03", 11.7, -3.2, 16.7)
+twdll.battle.SetImposterBox("wolf01_s13", 2.35, -0.3, 3.0)
 */
 static int SetImposterBox(lua_State* L) {
     const char* skeleton = l_checkstring(L, 1);
@@ -749,6 +756,34 @@ static int SetImposterBox(lua_State* L) {
         return 1;
     }
     l_pushboolean(L, set_imposter_box(skeleton, half_size, bottom, top) ? 1 : 0);
+    return 1;
+}
+
+/***
+Keeps elephants and other mounts visible at a distance while they attack.
+
+Far away the game draws units as flat sprites, which exist only for standing, moving, charging and dead
+units. It shows a unit in most other animations as standing, but forgets the attack animations only
+elephant-like mounts have (MOUNT_ATTACK_1 to 5, and ATTACK_OBSTACLE_1 to 5): the mount disappeared until the
+animation ended. While enabled it is shown standing. Display only, safe in multiplayer. Removed when the
+last Lua state using twdll closes.
+@function EnableMountAttackSprites
+@tparam[opt=true] boolean enabled false to go back to the game's behaviour
+@treturn boolean|nil true on success, false if hooking failed, nil if the code was not found in this game build
+@usage twdll.battle.EnableMountAttackSprites()
+*/
+static int EnableMountAttackSprites(lua_State* L) {
+    const int t = l_type(L, 1);
+    const bool enabled = t == LUA_TNONE || t == LUA_TNIL || l_tobool(L, 1);
+    if (!mount_attack_sprites_available()) {
+        Log("[twdll] EnableMountAttackSprites: code not found - attacking elephants have no sprite");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enabled) ok = install_mount_attack_sprites();
+    else remove_mount_attack_sprites();
+    l_pushboolean(L, ok ? 1 : 0);
     return 1;
 }
 
@@ -1096,5 +1131,6 @@ extern const luaL_Reg battle_functions[] = {
     {"EnableToBCollapseKillZone", EnableToBCollapseKillZone},
     {"EnableBuildingScale",       EnableBuildingScale},
     {"SetImposterBox",            SetImposterBox},
+    {"EnableMountAttackSprites",  EnableMountAttackSprites},
     {nullptr, nullptr}
 };

@@ -628,6 +628,20 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7l: twdll.battle.EnableMountAttackSprites on / off
+        -- ======================================================
+        test("Test 7l: EnableMountAttackSprites", function(t)
+            local on = twdll.battle.EnableMountAttackSprites()
+            if on == nil then
+                return t:skip("sprite animation code not found in this build")
+            end
+            t:assert_eq(on, true, "EnableMountAttackSprites() -> true")
+            t:assert_eq(twdll.battle.EnableMountAttackSprites(true), true, "a second call changes nothing")
+            t:assert_eq(twdll.battle.EnableMountAttackSprites(false), true, "EnableMountAttackSprites(false) removed")
+            t:assert_eq(twdll.core.GetApiVersion() >= 24, true, "API version is at least 24")
+        end)
+
+        -- ======================================================
         -- TEST 8: game:add_unit_to_force — add 80 units to every army
         -- ======================================================
         test("Test 8: game:add_unit_to_force (add 80 to our armies)", function(t)

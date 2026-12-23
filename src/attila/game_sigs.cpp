@@ -158,6 +158,12 @@
 // Imposter generator: sets the sprite camera's depth range, 1/1005 at +0x07 and 5/1005 at +0x33
 // (imposter_boxes.cpp). One match in 1.6.0.
 #define IMPOSTER_DEPTH_RANGE_SIG "C7 84 24 E8 01 00 00 ? ? ? ? C7 84 24 F8 01 00 00 00 00 00 00 C7 84 24 CC 01 00 00 00 00 00 00 C7 84 24 DC 01 00 00 00 00 00 00 C7 84 24 EC 01 00 00 ? ? ? ? C7 84 24 FC 01 00 00 00 00 80 3F"
+// Sprite draw (fn 0x11906fa0): loads the queued sprite's position and its IMPOSTER_ENTRY; at +0x1A
+// (mov ecx, [esi+0x20]) the ground height is in xmm0 and the entry in edx (imposter_boxes.cpp). One match in 1.6.0.
+#define IMPOSTER_DRAW_GROUND_SIG "8B 0E 8B 87 34 01 00 00 F3 0F 10 5E 04 F3 0F 10 46 08 F3 0F 10 66 0C 8B 14 88 8B 4E 20 C1 E1 04 2B 4E 20 83 7A 2C 03"
+// ENTITY_TRACKER update (fn 0x104567e0): calls the unit's animation type function; at +0x08
+// (mov [esp+0x15c], eax) it has returned (imposter_boxes.cpp). One match in 1.6.0.
+#define IMPOSTER_ANIMATION_TYPE_SIG "8B 80 F0 00 00 00 FF D0 89 84 24 5C 01 00 00 3D 07 08 00 00 74 68 8B 96 CC 00 00 00 3B 42 28"
 // CAI recruitment location search: turns the chosen province into the region the army must
 // stand in (push [esp+0x44] / push [esi] / call first-owned-region / add esp,8 / mov ecx,eax /
 // call region-of / ...). The army is at [esp+0x88] in this frame (read again at +0x2A).
@@ -231,6 +237,8 @@ uintptr_t          g_faction_load_key_read_addr = 0;
 uintptr_t          g_legacy_load_skills_addr = 0;
 uintptr_t          g_imposter_box_chosen_addr = 0;
 uintptr_t          g_imposter_depth_range_addr = 0;
+uintptr_t          g_imposter_draw_ground_addr = 0;
+uintptr_t          g_imposter_animation_type_addr = 0;
 uintptr_t          g_campaign_key_content_tail_addr = 0;
 uintptr_t          g_gift_region_availability_addr = 0;
 uintptr_t          g_gift_region_list_filter_addr = 0;
@@ -387,6 +395,8 @@ const TW_GameSigInfo g_game_signatures[] = {
     {"Military force legacy loader: traditions",             (void**)&g_legacy_load_skills_addr, LEGACY_LOAD_SKILLS_SIG},
     {"Imposter generator: box chosen",                       (void**)&g_imposter_box_chosen_addr, IMPOSTER_BOX_CHOSEN_SIG},
     {"Imposter generator: depth range",                      (void**)&g_imposter_depth_range_addr, IMPOSTER_DEPTH_RANGE_SIG},
+    {"Imposter draw: ground height",                        (void**)&g_imposter_draw_ground_addr, IMPOSTER_DRAW_GROUND_SIG},
+    {"ENTITY_TRACKER: sprite animation type",               (void**)&g_imposter_animation_type_addr, IMPOSTER_ANIMATION_TYPE_SIG},
     {"UIDLL::SkillTreeEntry level pip calls",              (void**)&g_skill_pip_site_addr, SKILL_PIP_SIG},
     {"UIDLL::HudClanButton::Initialise",                   (void**)&g_hud_clan_button_init_addr, HUD_CLAN_BUTTON_INIT_SIG},
     {"UIDLL::HudClanButton faction flag set image",        (void**)&g_hud_faction_flag_set_image, HUD_FACTION_FLAG_SET_IMAGE_SIG},
