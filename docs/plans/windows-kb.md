@@ -1,10 +1,13 @@
 # True Call Arguments in the Windows Databases — Plan
 
-* **Status:** Done and measured, the new databases are installed (2026-12-23). An independent audit comes next.
+* **Status:** The new databases are installed (2026-12-23). An independent audit confirms the arguments and found other
+  errors. The code for returned values (step 7) and `twdll asm` (step 8) is ready; the installed databases do not have
+  step 7 yet, that needs a new run (step 9). Steps 9 to 11 are proposals and need the user's "ok".
 * **Scope:** pseudocode of `attila_windows_32`, `rome2_windows_32`, `tob_windows_32`.
 * **Evidence:** `.twdll/research/2026-12-22-windows-kb/` (local): `reports/` the research, `review/` the review of this
   plan, `step1/` and `step2/` the measurements, `step2/ida/` the comparison with IDA Pro, `fromzero/` the runs of all
-  three games.
+  three games. The audit: `.twdll/research/2026-12-23-audit/report.md`. The tests of step 7:
+  `.twdll/research/2026-12-23-results/`.
 
 ## Goal
 
@@ -103,7 +106,75 @@ number, or makes any category worse, is taken out again.
 - [x] **5. Install the databases** (2026-12-23) on the laptop and the remote PC, together with the Ghidra projects. They
   are the ones measured in step 4: every file in `cli/` and `tools/` of that run equals this commit, so nothing had to
   be analyzed again.
-- [ ] **6. Independent audit.** Somebody who does not know these numbers looks for errors in the installed databases.
+- [x] **6. Independent audit** (2026-12-23), by an agent that did not know these numbers and wrote its own disassembly
+  checks. The session that made the databases then checked its findings again.
+  - *Arguments:* right at all 90 random call sites that it read by hand. Of the parameters in 1,261 Attila functions
+    matched with Linux, the number is equal in 93.6%; in most others the Windows code does not use `this`.
+  - *Whole functions:* 53 of 60 random ones have no critical error. The other 7: a misleading name (4), a lost return
+    value (2), an object passed by value (1, see the known limits).
+  - *Tables:* imports, exports, relocated pointers and strings are right. Strings of four characters or fewer are mostly
+    missing.
+
+  | What it found | Attila | Rome II | Thrones | Example |
+  |---|---|---|---|---|
+  | The text says `void`, but a caller uses the result (functions, our count) | 2,582 | 1,360 | 2,872 | `0x1090de80` |
+  | A tiny function carries the name and types of an unrelated library class (functions that call one) | 220 | 4,538 | 4,308 | Rome II `0x10106910`, Thrones `0x100f1b70` |
+  | A first parameter that does not exist: `push ecx` only makes room (functions, mostly initializers) | 847 | 633 | 921 | `0x100391e0` |
+  | One stack parameter too many (functions) | 10 | 3 | 17 | `0x1070ef90` |
+  | Methods in virtual tables without a row in `functions` | 3 | 1 | 5 | Attila `0x1017eff0`, Thrones `0x117d0e90` |
+
+  The return types of the original source (Linux) judge the first row. Where a function is matched, our script is right
+  in 819 of 839 cases; the script of the audit, which counted 2,967 / 1,686 / 3,202, in 803 of 1,007. Our script only
+  sees direct callers: of 13,996 matched functions that return a plain value in the source, 1,134 show `void` (8.1%),
+  and it finds 630 of them.
+
+  Our own count of the second and third row, with stricter rules: 4,830 and 4,354 (Rome II, Thrones), 440 / 362 / 456.
+  The first, third and fifth kind were in the old Attila database too. The fourth is new: our step 2 caused it. The
+  comparison in step 4 could not see the first two, because it only looks at arguments.
+- [x] **7. Returned values** (2026-12-23, tested on a copy of the Attila project; not in the installed databases yet).
+  - *Cause:* the decompiler decides the return type of each function alone. A function that ends with the result of
+    another one looks like `void`, and a `bool` looks like 4 bytes, of which three are garbage.
+  - *Rule:* the walk of step 1 also follows the code behind every direct call and notes which bytes of EAX, EDX:EAX or
+    ST0 it reads before anything writes them. The function that was called gets a result of that size, and so does every
+    function whose result it hands on. The type is stored only where the decompiler says `void` or shows more bytes than
+    any caller reads.
+  - *At least one in a hundred:* at least 1% of the calling functions must read the result. `push eax` before `fld` only makes
+    room for a `float` argument and looks like a read: `CA::custom_free` (`0x100e98c0`) has 1 such call among 29,384.
+  - *Result*, judged by the return types of the original source. The test stored the types with the real pass and
+    decompiled the changed functions and a third of their callers again:
+
+    | Attila, functions matched with Linux | installed | test |
+    |---|---|---|
+    | returns a value in the source, the text says `void` | 1,132 of 13,994 | 422 of 13,994 |
+    | `void` in the source, the text shows a value | 1,166 of 16,326 | 1,186 of 16,326 |
+    | size of the result as in the source | 83.3% of 30,320 | 91.3% |
+    | `return CONCAT31(...)` or `& 0xffffff00` in the 6,701 functions whose type changed | 2,222 | 0 |
+
+    The types of 6,701 functions change in Attila. In Rome II and Thrones 1,375 and 3,132 functions that show `void`
+    get a result.
+  - *Worse in 41 functions, better in 2,454.* 20 of the 41 are `void` only in the source: about half of them return a
+    value in the Windows code. 7 return more than their callers read, for example an `enum`. The other 14 come from the
+    test, which did not set them again; set in the order of the real pass, all 14 are right.
+  - *Limits:* 422 of the lost ones stay. 320 are never called directly, and for 100 no caller reads the result. A rule
+    without such a caller ("the result of the last call is still in EAX") was right in 2% to 48% of the cases, so these
+    wait for the types from Linux. About 230 functions that hand on a `bool`, and whose own result nobody reads, now show
+    `return CONCAT31(extraout_var, ...)`; the meaning is right.
+- [x] **8. `twdll asm`** (2026-12-23): `twdll asm attila_windows_32 0x1090de80`, and the MCP tool `asm`. It shows the
+  machine code of the function that contains an address, read from the game file, with the names, strings and `switch`
+  cases that the database knows. For the errors that remain: agents confirm arguments, offsets and results there.
+  - *Why:* of 287 earlier attempts to look at machine code (`objdump` or an own script) about one in five failed.
+  - *Proof:* the instructions it finds have the size that Ghidra knows for the function in 5,998 of 6,000 random
+    functions of Attila and 5,989 of 6,000 of `attila_linux_64`. The two others in Attila share code with another
+    function, which Ghidra counts only once.
+- [ ] **9. All four databases from a fresh clone (proposal).** Clone, `twdll init`, `analyze`, `extract` on the remote
+  PC in a new directory, compare with the installed ones, then replace them. The three Windows databases were built
+  from a copy of the files before the commit, and their commit number was added by hand afterwards. `attila_linux_64`
+  comes from code with changes that were never committed (`b024c43…-dirty`).
+- [ ] **10. Misleading names (proposal).** The linker keeps one copy of functions with the same code, so a tiny exported
+  function stands for many others. It loses the exported name and types in `functions` and in the text; `symbols` keeps
+  the export.
+- [ ] **11. Parameters that do not exist (proposal).** `push ecx` that only makes room counts neither as a parameter nor
+  as an argument.
 
 ### How each step is checked
 
@@ -149,9 +220,9 @@ the pass before.
   structure passed by value (563 / 557 / 820 functions). The number of arguments is right; before, such a call showed
   none (`0x10177f80`). `register0x00000010` is a pointer that walks over local objects (`0x106c9510`).
 - The linker merges tiny functions with the same code. Callers of a merged `mov al, 1` / `ret` show an argument only
-  where one was prepared (`0x10a257a0`). In Thrones four of them (`mov eax, 4` / `ret` and similar) carry the name and
-  type of one Wwise function, and their callers show invented arguments: `GetPoolName(unaff_EDI)` in about 900 calls.
-  The functions do nothing with them, and the stack stays right.
+  where one was prepared (`0x10a257a0`). When one of them is exported, all uses carry its name and types (step 10). In
+  Thrones, callers of `mov eax, 4` / `ret` and similar ones show invented arguments: `GetPoolName(unaff_EDI)` in about
+  900 calls. The functions do nothing with them, and the stack stays right.
 - 16 functions in Attila and 39 in Rome II have a type from Ghidra's library that contradicts their `RET`, mostly
   because a returned structure needs a hidden pointer (26 and 299 calls). The stack stays right.
 - Ghidra's conventions have room for 500 bytes of stack arguments. A function that receives a larger structure keeps its
@@ -162,9 +233,28 @@ the pass before.
   used after other code as `extraout_ST0`. The names say so; the value is not wrong.
 - Three functions per game take a minute or more to decompile. The pass gives up after 60 seconds, so they may be
   stored without a signature, and which ones can differ between runs (`0x11847610`). Each has at most one caller.
-- Functions with a `switch` that Ghidra does not recover (12), other custom register conventions (about two small
-  library functions per game), functions absorbed into others, data-to-data xrefs, short strings.
+- A function without a stack proof keeps Ghidra's guess for its virtual calls. After such a call its variables can be
+  shifted: `0x103e3090` shows a wrong formula for the distance between two points.
+- An object passed by value shows as `extraout_ECX` or `in_stack_ffff...` in 1,089 / 704 / 1,112 functions. It is the
+  object that the call just before built.
+- About 34 small math functions per game take their arguments on the x87 stack; about 250 calls per game show none
+  (`0x11936030`).
+- At least 12 / 12 / 29 calls like `printf` show fewer values than their format asks for (`0x112b4900`); the audit, with
+  another method, counts 36 / 45 / 39. By the first count it was 26 in the old Attila database.
+- A conditional jump to another function shows the code of that function without its name (245 / 137 / 249 functions).
+  `xrefs` has the jump.
+- Functions with a `switch` that Ghidra does not recover (5 / 3 / 6), other custom register conventions (about two small
+  library functions per game), data-to-data xrefs, short strings.
 - Parameters of one method are numbered from `param_1` or from `param_2`, depending on whether `this` counts.
+
+## For the next topic: Linux names and types
+
+From the audit, for whoever applies them:
+
+- Take the return type from Linux, never from the Windows text.
+- Do not match parameters by position alone. First check whether `this` is there, whether a hidden pointer receives the
+  result, and whether an object is passed by value.
+- Never give a tiny merged function the name or type of one class: hundreds of classes share it.
 
 ## Found on the way, not fixed
 

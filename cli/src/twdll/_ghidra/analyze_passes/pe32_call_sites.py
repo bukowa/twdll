@@ -26,19 +26,27 @@ from iced_x86 import (
 SLOT_BYTES = 4
 # Offset of the first stack argument from the entry ESP, which points at the return address.
 FIRST_ARGUMENT_OFFSET = 4
+# Size of ST0, the x87 register that returns a `float` or `double`.
+X87_RESULT_BYTES = 10
 _FRAME_REGISTERS = (Register.ESP, Register.EBP)
 _CALLEE_SAVED = (Register.EBX, Register.ESI, Register.EDI, Register.EBP)
 _CALL_CLOBBERED = (Register.EAX, Register.ECX, Register.EDX)
 _IMMEDIATES = (OpKind.IMMEDIATE8, OpKind.IMMEDIATE8TO32, OpKind.IMMEDIATE32)
 _READS = (OpAccess.READ, OpAccess.READ_WRITE, OpAccess.COND_READ, OpAccess.READ_COND_WRITE)
 _WRITES = (OpAccess.WRITE, OpAccess.READ_WRITE, OpAccess.COND_WRITE, OpAccess.READ_COND_WRITE)
-# These also read a register whose value does not matter: `push ecx` reserves a stack slot, and
-# `or ecx,-1`, `and ecx,0` and `sbb ecx,ecx` set a constant or the carry flag.
-_READS_WITHOUT_MEANING = (Mnemonic.PUSH, Mnemonic.OR, Mnemonic.AND, Mnemonic.SBB)
+# These also read a register whose value does not matter: `or ecx,-1`, `and ecx,0` and `sbb ecx,ecx`
+# set a constant or the carry flag, and `push ecx` reserves a stack slot.
+_SETS_WITHOUT_READING = (Mnemonic.OR, Mnemonic.AND, Mnemonic.SBB)
+_READS_WITHOUT_MEANING = (Mnemonic.PUSH, *_SETS_WITHOUT_READING)
 # `push ecx` as the first instructions of a function reserves a local variable.
 _PROLOGUE_PUSH_BYTES = 4
 _PROLOGUE_BYTES = 24
-_X87 = frozenset(code for name, code in vars(Mnemonic).items() if name.startswith("F"))
+# `fldcw` and `fnstcw` move the control word, not the numbers.
+_X87 = frozenset(
+    code
+    for name, code in vars(Mnemonic).items()
+    if name.startswith("F") and not name.endswith("CW")
+)
 _X87_LOADS = frozenset(
     code for name, code in vars(Mnemonic).items() if name.startswith(("FLD", "FILD"))
 )
@@ -70,6 +78,17 @@ class IndirectCall:
 
 
 @dataclass(frozen=True, slots=True)
+class ResultUse:
+    """What a function does with the results of one function that it calls directly."""
+
+    # 1, 2 or 4 bytes of EAX, 8 for EDX:EAX, 10 for ST0, and 0 when the result is not read.
+    bytes_read: int = 0
+    # The register is still untouched where the calling function returns.
+    eax_is_returned: bool = False
+    st0_is_returned: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class ProvenFunction:
     """What the machine code of a function proves about its calls and its own arguments."""
 
@@ -85,6 +104,8 @@ class ProvenFunction:
     # Stack offsets of arguments the code does not use itself, only takes the address of: the first
     # variadic argument, a structure passed by value, a parameter handed on by reference.
     only_pointed_at: frozenset[int]
+    # Every direct callee.
+    results: Mapping[int, ResultUse]
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +210,7 @@ class _FunctionWalk:
         self._argument_bytes = 0
         self._used_arguments: set[int] = set()
         self._pointed_at: set[int] = set()
+        self._results: dict[int, ResultUse] = {}
 
     def run(self) -> ProvenFunction:
         """Return the facts; raise when the stack is not balanced on every path."""
@@ -225,6 +247,7 @@ class _FunctionWalk:
                 for target in self._branch_targets(insn):
                     if target in self._known.entries and target != self._entry:
                         self._check_exit(path)
+                        self._note_result(target, ResultUse(0, True, True))
                         returns = True
                     else:
                         inside.append(target)
@@ -253,6 +276,7 @@ class _FunctionWalk:
             reads_ecx=self._reads_ecx,
             argument_bytes=self._argument_bytes,
             only_pointed_at=frozenset(self._pointed_at - self._used_arguments),
+            results=self._results,
         )
 
     def _note_inputs(self, path: _Path, insn: Instruction, used: Sequence[UsedRegister]) -> None:
@@ -384,7 +408,65 @@ class _FunctionWalk:
         for register in _CALL_CLOBBERED:
             path.registers[register] = self._new_value()
         path.x87_result_of = address
+        if target is not None:
+            self._note_result(target, self._use_of_result(path.address))
         return True
+
+    def _note_result(self, callee: int, use: ResultUse) -> None:
+        earlier = self._results.get(callee, ResultUse())
+        self._results[callee] = ResultUse(
+            max(earlier.bytes_read, use.bytes_read),
+            earlier.eax_is_returned or use.eax_is_returned,
+            earlier.st0_is_returned or use.st0_is_returned,
+        )
+
+    def _use_of_result(self, address: int) -> ResultUse:
+        """Return what the code at `address`, right behind a call, does with the result."""
+        eax_bytes, eax_is_returned = self._bytes_read(Register.EAX, address)
+        edx_bytes, _ = self._bytes_read(Register.EDX, address)
+        st0_bytes, st0_is_returned = self._bytes_read(Register.ST0, address)
+        if eax_bytes and edx_bytes:
+            eax_bytes = 2 * SLOT_BYTES
+        return ResultUse(max(eax_bytes, st0_bytes), eax_is_returned, st0_is_returned)
+
+    def _bytes_read(self, register: int, address: int) -> tuple[int, bool]:
+        """Return how much of a register is read before it changes, and if it can reach a `RET`."""
+        size, reaches_exit = 0, False
+        seen: set[int] = set()
+        pending = [address]
+        while pending:
+            address = pending.pop()
+            while address not in seen and (insn := self._code.get(address)) is not None:
+                seen.add(address)
+                address = int(insn.next_ip32)
+                flow = insn.flow_control
+                read_bytes, is_written = self._access(register, insn)
+                size = max(size, read_bytes)
+                if is_written or flow in (FlowControl.CALL, FlowControl.INDIRECT_CALL):
+                    break
+                reaches_exit = reaches_exit or flow == FlowControl.RETURN
+                pending.extend(
+                    t for t in self._branch_targets(insn) if t not in self._known.entries
+                )
+                if flow not in (FlowControl.NEXT, FlowControl.CONDITIONAL_BRANCH):
+                    break
+        return size, reaches_exit
+
+    def _access(self, register: int, insn: Instruction) -> tuple[int, bool]:
+        """Return how many bytes of a register an instruction reads, and whether it writes it."""
+        if register == Register.ST0:
+            is_x87 = insn.mnemonic in _X87
+            is_read = is_x87 and insn.mnemonic not in _X87_LOADS
+            return X87_RESULT_BYTES if is_read else 0, is_x87
+        used = [
+            u
+            for u in self._info.info(insn).used_registers()
+            if RegisterExt.full_register32(u.register) == register
+        ]
+        reads = [RegisterExt.size(u.register) for u in used if u.access in _READS]
+        if insn.mnemonic in _SETS_WITHOUT_READING:
+            reads = []
+        return max(reads, default=0), any(u.access in _WRITES for u in used)
 
     @staticmethod
     def _reserve_stack(path: _Path) -> None:

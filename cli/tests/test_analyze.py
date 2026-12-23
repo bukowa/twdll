@@ -28,6 +28,7 @@ from twdll._ghidra.analyze_passes.pe32_call_sites import (
     IndirectCall,
     KnownCode,
     ProvenFunction,
+    ResultUse,
     prove_function,
 )
 from twdll._ghidra.analyze_passes.pe32_float_registers import (
@@ -37,18 +38,20 @@ from twdll._ghidra.analyze_passes.pe32_float_registers import (
 )
 from twdll._ghidra.analyze_passes.pe32_reloc_recovery import run_pe32_reloc_recovery
 from twdll._ghidra.analyze_passes.pe32_signatures import (
-    ArgumentEvidence,
+    CodeEvidence,
     DecompiledParameter,
     StoredSignature,
     _describe_indirect_calls,
     _indirect_calls,
     _prove_functions,
     _settle_known_targets,
+    choose_result_type,
     choose_signature,
     decode_exits,
     packed_stack_offsets,
     proven_argument_sizes,
     resolve_callee_pops,
+    result_sizes,
     run_pe32_signatures,
 )
 from twdll._ghidra.runtime import StatsCollector
@@ -1108,7 +1111,7 @@ def _proven(
     *, reads_ecx: bool = False, argument_bytes: int = 0, only_pointed_at: Iterable[int] = ()
 ) -> ProvenFunction:
     pointed_at = frozenset(only_pointed_at)
-    return ProvenFunction({}, {}, frozenset(), reads_ecx, argument_bytes, pointed_at)
+    return ProvenFunction({}, {}, frozenset(), reads_ecx, argument_bytes, pointed_at, {})
 
 
 @pytest.mark.parametrize(
@@ -1395,6 +1398,75 @@ def test_prove_function_reports_what_it_receives(
     )
 
 
+@pytest.mark.parametrize(
+    ("after_call", "expected"),
+    [
+        ("84c0c3", ResultUse(1, True, True)),  # test al,al; ret: also returned, if the caller does
+        ("894424048bc1c3", ResultUse(4, False, True)),  # mov [esp+4],eax; mov eax,ecx; ret
+        ("894424048954240833c0c3", ResultUse(8, False, True)),  # ...; mov [esp+8],edx; xor eax,eax
+        ("d95c2404c3", ResultUse(10, True, False)),  # fstp [esp+4]; ret
+        ("d9442404c3", ResultUse(0, True, False)),  # fld [esp+4]; ret: ST0 holds another number
+        ("83c8ffc3", ResultUse(0, False, True)),  # or eax,-1; ret
+        ("7402eb0184c0c3", ResultUse(1, True, True)),  # je; jmp; test al,al; ret: read on one path
+        ("e8f63f000084c0c3", ResultUse(1, True, True)),  # call 0x5000 again; test al,al; ret
+    ],
+)
+def test_prove_function_reports_what_happens_to_a_result(
+    after_call: str, expected: ResultUse
+) -> None:
+    facts = _prove("e8fb3f0000" + after_call)  # call 0x5000
+    assert facts is not None
+    assert facts.results == {_POPS_NOTHING: expected}
+
+
+def test_a_function_returns_the_result_of_the_function_it_jumps_to() -> None:
+    facts = _prove("e9fb3f0000")  # jmp 0x5000
+    assert facts is not None
+    assert facts.results == {_POPS_NOTHING: ResultUse(0, True, True)}
+
+
+def test_result_sizes_follow_functions_that_hand_on_a_result() -> None:
+    def calls(results: dict[int, ResultUse]) -> ProvenFunction:
+        return replace(_proven(), results=results)
+
+    handed_on = ResultUse(0, eax_is_returned=True, st0_is_returned=False)
+    proven = {
+        # The callers read one byte of 0x2000 and ST0 of 0x3000. Nobody reads 0x6000.
+        0x1000: calls({0x2000: ResultUse(1), 0x3000: ResultUse(10), 0x6000: ResultUse()}),
+        # 0x2000 ends with the result of 0x4000. 0x3000 returns another number than 0x5000 did.
+        0x2000: calls({0x4000: handed_on}),
+        0x3000: calls({0x5000: handed_on}),
+    }
+    assert result_sizes(proven) == {0x2000: 1, 0x3000: 10, 0x4000: 1}
+
+
+@pytest.mark.parametrize(
+    ("decompiled_bytes", "read_bytes", "expected"),
+    [
+        (0, None, None),  # void, and no caller reads a result
+        (0, 1, "undefined1"),
+        (0, 4, "undefined4"),
+        (0, 10, "double"),
+        (4, 1, "undefined1"),  # a bool shown as 4 bytes
+        (1, 1, None),  # the decompiler's `bool` says more than undefined1
+        (4, 4, None),
+        (4, 8, None),
+        (10, 1, None),  # a float result: what the caller read of EAX is a leftover
+    ],
+)
+def test_choose_result_type_corrects_only_what_callers_prove(
+    decompiled_bytes: int, read_bytes: int | None, expected: str | None
+) -> None:
+    assert choose_result_type(decompiled_bytes, read_bytes) == expected
+
+
+def test_a_single_reader_among_very_many_callers_is_a_mistake() -> None:
+    ignores = replace(_proven(), results={0x2000: ResultUse()})
+    reads = replace(_proven(), results={0x2000: ResultUse(4)})
+    assert result_sizes({0: reads} | dict.fromkeys(range(1, 100), ignores)) == {0x2000: 4}
+    assert result_sizes({0: reads} | dict.fromkeys(range(1, 101), ignores)) == {}
+
+
 def test_prove_function_shows_what_a_callee_without_ret_pops() -> None:
     # push 1; call 0x6000; ret
     facts = _prove("6a01e8f94f0000c3")
@@ -1427,7 +1499,7 @@ def test_a_jump_to_a_method_passes_the_arguments_of_the_function() -> None:
     program, function = MagicMock(), MagicMock()
     function.getEntryPoint().getOffset.return_value = 0x1000
     program.getFunctionManager().getFunctions.return_value = [function]
-    evidence = ArgumentEvidence({0x1000: 8}, {}, {0x1000: facts}, {})
+    evidence = CodeEvidence({0x1000: 8}, {}, {0x1000: facts}, {}, {})
     assert list(_indirect_calls(program, evidence)) == [
         (function, {0x1005: IndirectCall(True, 8), 0x1015: IndirectCall(False, 8)})
     ]

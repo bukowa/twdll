@@ -6,7 +6,7 @@ import itertools
 import os
 import queue
 import struct
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -18,6 +18,7 @@ from twdll._ghidra import runtime
 from twdll._ghidra.analyze_passes.pe32_call_sites import (
     FIRST_ARGUMENT_OFFSET,
     SLOT_BYTES,
+    X87_RESULT_BYTES,
     IndirectCall,
     KnownCode,
     ProvenFunction,
@@ -42,6 +43,17 @@ _STACK_PROBE_FIXUP = "alloca_probe"
 # Room for stack arguments in the conventions of `x86win.cspec`. A call of a function that declares
 # more shows no arguments at all.
 _MAX_ARGUMENT_BYTES = 500
+# Of the functions that call a `void` function, very few seem to read a result: there `push eax`
+# only makes room for a `float` argument.
+_MIN_SHARE_OF_READERS = 0.01
+# Ghidra models ST0 as 10 bytes, but a 10-byte return is a hidden pointer argument.
+_RESULT_TYPES = {
+    1: "undefined1",
+    2: "undefined2",
+    4: "undefined4",
+    8: "undefined8",
+    X87_RESULT_BYTES: "double",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +64,15 @@ class DecompiledParameter:
     stack_offset: int | None
     byte_size: int
     data_type: Any
+
+
+@dataclass(frozen=True, slots=True)
+class DecompiledSignature:
+    """What the decompiler makes of a function on its own."""
+
+    parameters: tuple[DecompiledParameter, ...]
+    # 0 for `void`.
+    result_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,14 +293,57 @@ def resolve_callee_pops(
     return resolved
 
 
+def result_sizes(proven: Mapping[int, ProvenFunction]) -> dict[int, int]:
+    """Return the size of the result of every function whose callers read one.
+
+    When such a function ends with the result of another function, that one has a result as well.
+    """
+    callers = Counter(callee for facts in proven.values() for callee in facts.results)
+    readers: defaultdict[int, dict[int, int]] = defaultdict(dict)
+    for caller, facts in proven.items():
+        for callee, use in facts.results.items():
+            if use.bytes_read:
+                readers[callee][caller] = use.bytes_read
+    sizes: dict[int, int] = {}
+    pending = list(readers)
+    while pending:
+        address = pending.pop()
+        size = max(readers[address].values())
+        is_mistake = len(readers[address]) < callers[address] * _MIN_SHARE_OF_READERS
+        if is_mistake or sizes.get(address) == size:
+            continue
+        sizes[address] = size
+        for callee, use in proven[address].results.items() if address in proven else ():
+            if use.st0_is_returned if size == X87_RESULT_BYTES else use.eax_is_returned:
+                readers[callee][address] = max(size, readers[callee].get(address, 0))
+                pending.append(callee)
+    return sizes
+
+
+def choose_result_type(decompiled_bytes: int, read_bytes: int | None) -> str | None:
+    """Return the type of a result that the decompiler gets wrong, or `None` to leave it open.
+
+    It says `void` when the result comes straight from another function, and shows a `bool` as
+    4 bytes, of which three are garbage: `return CONCAT31((int3)(x >> 8), 1)`. Without a caller
+    that reads the result, a type is not stored: a wrong `char` would turn every use of the whole
+    EAX into `CONCAT31(extraout_var, ...)`.
+    """
+    if read_bytes is None:
+        return None
+    is_missing = decompiled_bytes == 0
+    is_too_large = read_bytes < decompiled_bytes <= SLOT_BYTES
+    return _RESULT_TYPES[read_bytes] if is_missing or is_too_large else None
+
+
 @dataclass(frozen=True, slots=True)
-class ArgumentEvidence:
-    """What machine code proves about arguments, per function address."""
+class CodeEvidence:
+    """What machine code proves about arguments and results, per function address."""
 
     callee_pops: Mapping[int, int]
     pushed_bytes: Mapping[int, frozenset[int]]
     proven: Mapping[int, ProvenFunction]
     float_signatures: Mapping[int, FloatSignature]
+    result_sizes: Mapping[int, int]
 
 
 def _reached_code(
@@ -306,7 +370,7 @@ def _reached_code(
     return reached
 
 
-def _collect_evidence(program: Any, stats: runtime.StatsCollector) -> ArgumentEvidence:
+def _collect_evidence(program: Any, stats: runtime.StatsCollector) -> CodeEvidence:
     """Collect what machine code proves, and give Ghidra the stack purge it leaves unknown."""
     blocks = load_exec_block_bytes(program)
     functions = {int(f.getEntryPoint().getOffset()): f for f in _memory_functions(program)}
@@ -332,7 +396,7 @@ def _collect_evidence(program: Any, stats: runtime.StatsCollector) -> ArgumentEv
         if not bool(function.isThunk()) and int(function.getStackPurgeSize()) != size:
             function.setStackPurgeSize(size)
             stats.inc("stack_purge_corrected")
-    return ArgumentEvidence(
+    return CodeEvidence(
         callee_pops=pops,
         pushed_bytes={a: frozenset(sizes) for a, sizes in pushed_bytes.items()},
         proven=proven,
@@ -342,6 +406,7 @@ def _collect_evidence(program: Any, stats: runtime.StatsCollector) -> ArgumentEv
             # With stack arguments too it is a part of another function, not one of the helpers.
             if address in proven and not proven[address].argument_bytes
         },
+        result_sizes=result_sizes(proven),
     )
 
 
@@ -453,7 +518,6 @@ class _CallSiteStore:
                 [self._argument_cls(None, self._undefined4, None) for _ in range(arguments)],
             )
         )
-        # Ghidra models ST0 as 10 bytes, but a 10-byte return is a hidden pointer argument.
         definition.setReturnType(self._double if call.returns_float else self._undefined4)
         self._database.writeOverride(function, self._space.getAddress(address), definition)
 
@@ -515,7 +579,7 @@ def _prove_functions(
 
 
 def _indirect_calls(
-    program: Any, evidence: ArgumentEvidence
+    program: Any, evidence: CodeEvidence
 ) -> Iterator[tuple[Any, dict[int, IndirectCall]]]:
     """Yield each function with its indirect calls by address."""
     for function in _memory_functions(program):
@@ -591,12 +655,14 @@ def _open_decompiler(program: Any) -> Any:
 class _SignatureStore:
     """Decompiles functions on pooled native decompilers and stores the chosen signatures."""
 
-    def __init__(self, program: Any, evidence: ArgumentEvidence, workers: int) -> None:
+    def __init__(self, program: Any, evidence: CodeEvidence, workers: int) -> None:
         self._program = program
         self._evidence = evidence
         self._functions = program.getFunctionManager()
         self._undefined4 = runtime.jclass("ghidra.program.model.data.Undefined4DataType").dataType
         self._types = {
+            "undefined1": runtime.jclass("ghidra.program.model.data.Undefined1DataType").dataType,
+            "undefined2": runtime.jclass("ghidra.program.model.data.Undefined2DataType").dataType,
             "undefined4": self._undefined4,
             "undefined8": runtime.jclass("ghidra.program.model.data.Undefined8DataType").dataType,
             "float": runtime.jclass("ghidra.program.model.data.FloatDataType").dataType,
@@ -611,6 +677,7 @@ class _SignatureStore:
         self._source_type = runtime.jclass("ghidra.program.model.symbol.SourceType")
         self._array_list_cls = runtime.jclass("java.util.ArrayList")
         self._monitor = runtime.jclass("ghidra.util.task.TaskMonitor").DUMMY
+        self._void = runtime.jclass("ghidra.program.model.data.VoidDataType").dataType
         self._decompilers: queue.SimpleQueue[Any] = queue.SimpleQueue()
         for _ in range(workers):
             self._decompilers.put(_open_decompiler(program))
@@ -619,7 +686,7 @@ class _SignatureStore:
         while not self._decompilers.empty():
             self._decompilers.get().dispose()
 
-    def _decompile_parameters(self, function: Any) -> tuple[DecompiledParameter, ...] | None:
+    def _decompile(self, function: Any) -> DecompiledSignature | None:
         decompiler = self._decompilers.get()
         try:
             result = decompiler.decompileFunction(
@@ -646,7 +713,9 @@ class _SignatureStore:
                     data_type=symbol.getDataType(),
                 )
             )
-        return tuple(parameters)
+        return_type = high_function.getFunctionPrototype().getReturnType()
+        result_bytes = 0 if self._void.isEquivalent(return_type) else int(return_type.getLength())
+        return DecompiledSignature(tuple(parameters), result_bytes)
 
     def pack_stack_parameters(self, function: Any) -> None:
         """Undo the padding that Ghidra puts in front of an 8-byte stack parameter.
@@ -706,11 +775,11 @@ class _SignatureStore:
         if float_signature is not None:
             self._store_float_signature(function, float_signature)
             return "float_registers"
-        parameters = self._decompile_parameters(function)
-        if parameters is None:
+        decompiled = self._decompile(function)
+        if decompiled is None:
             return "not_decompiled"
         signature = choose_signature(
-            parameters,
+            decompiled.parameters,
             self._evidence.callee_pops.get(address),
             self._evidence.pushed_bytes.get(address, frozenset()),
             self._evidence.proven.get(address),
@@ -720,11 +789,15 @@ class _SignatureStore:
         formal = self._array_list_cls()
         for data_type in signature.parameter_types:
             formal.add(self._parameter_cls(None, data_type or self._undefined4, self._program))
-        # The return type stays open: a stored `char` would turn every caller that uses the
-        # whole EAX into CONCAT31(extraout_var, ...).
+        result_type = choose_result_type(
+            decompiled.result_bytes, self._evidence.result_sizes.get(address)
+        )
+        result = None
+        if result_type is not None:
+            result = self._return_cls(self._types[result_type], self._program)
         function.updateFunction(
             signature.convention,
-            None,
+            result,
             formal,
             self._update_type.DYNAMIC_STORAGE_FORMAL_PARAMS,
             True,
