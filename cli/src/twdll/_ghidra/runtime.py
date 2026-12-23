@@ -550,6 +550,30 @@ def require_ghidra_toolchain(ctx: WorkspaceContext) -> tuple[Path, Path]:
     return ghidra_dir, java_home
 
 
+def analyze_address_set(program: Any, addresses: Any) -> None:
+    """Run every enabled auto-analyzer over `addresses` only.
+
+    Functions a pass creates after auto-analysis get no operand references, switch tables or
+    stack analysis until the analyzers are told about them.
+    """
+    monitor = jclass("ghidra.util.task.TaskMonitor").DUMMY
+    manager = jclass("ghidra.app.plugin.core.analysis.AutoAnalysisManager").getAnalysisManager(
+        program
+    )
+    # Some analyzers run Ghidra scripts, which need the script bundle host to exist.
+    script_util = jclass("ghidra.app.script.GhidraScriptUtil")
+    script_util.acquireBundleHostReference()
+    tx_id = program.startTransaction("Analyze recovered code")
+    committed = False
+    try:
+        manager.reAnalyzeAll(addresses)
+        manager.startAnalysis(monitor, False)
+        committed = True
+    finally:
+        program.endTransaction(tx_id, committed)
+        script_util.releaseBundleHostReference()
+
+
 def start_ghidra(ctx: WorkspaceContext, *, redirect_stdout: bool = False) -> Path:
     """Configure JVM environment variables and start `pyghidra` idempotently."""
     ghidra_dir, java_home = require_ghidra_toolchain(ctx)

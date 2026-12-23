@@ -1369,6 +1369,35 @@ def test_check_extract_halt_baddata_allows_truncated_jumptable_but_rejects_real(
     assert "halt_baddata" in out
 
 
+def test_check_extract_register_args_rejects_calls_that_lose_this(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check_extract = _load_tool_module("check_extract")
+    check_fn = cast("_CheckExtractFn", check_extract.check_single_extract_db)
+    ctx = WorkspaceContext.from_root(tmp_path)
+    db_path = _seed_valid_extract_db(tmp_path)
+    callee = "bool __thiscall FUN_10001000(int param_1,int param_2)\n{\n  %s\n}\n"
+
+    for call, expected in (
+        ("return FUN_10001000(*(int *)(param_1 + 0x10),(int)FUN_10001000);", True),
+        ("return FUN_10001000(0);", False),
+    ):
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("UPDATE pseudocode SET c_code = ?", (callee % call,))
+            conn.commit()
+        assert check_fn(ctx, db_path, BINARY_SPECS[BinaryName.ROME2_WINDOWS_32]) is expected
+        assert ("[FAIL] pe32_register_args" in capsys.readouterr().out) is not expected
+
+
+def test_check_extract_finds_functions_reading_memory_through_incoming_ecx() -> None:
+    check_extract = _load_tool_module("check_extract")
+    reads_this = check_extract._dereferences_incoming_ecx
+
+    assert reads_this(b"\x8b\x41\x04\xc3", 0x10001000)  # mov eax,[ecx+4]
+    assert not reads_this(b"\x8b\x4c\x24\x04\x8b\x01\xc3", 0x10001000)  # mov ecx,[esp+4]
+    assert not reads_this(b"\x8d\x41\x04\xc3", 0x10001000)  # lea eax,[ecx+4]
+
+
 def test_check_extract_dwarf_ghidra_roundtrip_catches_abi_and_vptr_bugs(
     tmp_path: Path,
 ) -> None:

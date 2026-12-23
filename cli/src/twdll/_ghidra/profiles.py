@@ -34,9 +34,12 @@ _ATTILA_LINUX_64_PROFILE = AnalyzerProfile(
 )
 
 _WINDOWS_32_PROFILE = AnalyzerProfile(
-    description="Default 32-bit Windows analyzers",
-    loader_args=(),
-    analyzer_options=(),
+    description="Configure 32-bit Windows analyzers",
+    analyzer_options=(
+        # It describes printf-style calls without a calling convention: the decompiler then
+        # misreads the stack in the rest of the calling function.
+        ("Variadic Function Signature Override", False),
+    ),
 )
 
 ANALYZER_PROFILES: dict[BinaryName, AnalyzerProfile] = {

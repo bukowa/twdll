@@ -1316,6 +1316,7 @@ class DwarfGlobalRow:
 
 class AnalyzePassName(StrEnum):
     PE32_RELOC_RECOVERY = "pe32_reloc_recovery"
+    PE32_SIGNATURES = "pe32_signatures"
 
 
 class DwarfPassName(StrEnum):

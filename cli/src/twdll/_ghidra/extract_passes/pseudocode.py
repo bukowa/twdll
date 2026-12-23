@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any
@@ -30,6 +31,8 @@ from twdll.domain import (
 _MIN_DECOMPILE_PAYLOAD_MB = 512
 _BATCH_SIZE = 500
 _DEFAULT_RETRY_TIMEOUT_SECONDS = 600
+# The name of an "Override Signature" shows up where the call is also a jump target.
+_CALL_OVERRIDE_LABEL = re.compile(r"\boverride_prt_([0-9a-f]+)_[0-9a-f]+\b")
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,73 +42,6 @@ class DecompileOptions:
     recycle_every: int = 2000
     max_workers: int = 1
     max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB
-
-
-class _CachedDecompileBridge:
-    """Reflection bridge calling `decompileAt` without per-function `flushCache()`."""
-
-    def __init__(self, decomp: Any) -> None:
-        cls = decomp.getClass()
-        address_cls = runtime.jclass("ghidra.program.model.address.Address")
-        self._address_xml = runtime.jclass("ghidra.program.model.pcode.AddressXML")
-        self._results_cls = runtime.jclass("ghidra.app.decompiler.DecompileResults")
-        self._dispose_state = runtime.jclass("ghidra.app.decompiler.DecompileProcess$DisposeState")
-        self._setup_enc = cls.getDeclaredMethod("setupEncodeDecode", [address_cls])
-        self._setup_enc.setAccessible(True)
-        self._verify_proc = cls.getDeclaredMethod("verifyProcess", [])
-        self._verify_proc.setAccessible(True)
-        cb_fld = cls.getDeclaredField("decompCallback")
-        cb_fld.setAccessible(True)
-        self._callback = cb_fld.get(decomp)
-        self._proc_fld = cls.getDeclaredField("decompProcess")
-        self._proc_fld.setAccessible(True)
-        self._decomp = decomp
-        self._dtmanage = decomp.getDataTypeManager()
-        self._lang = decomp.getLanguage()
-        self._cspec = decomp.getCompilerSpec()
-
-    def decompile(self, gh_func: Any, timeout_seconds: int) -> Any:
-        self._dtmanage.clearTemporaryIds()
-        entry = gh_func.getEntryPoint()
-        self._callback.setFunction(gh_func, entry, None)
-        enc_set = self._setup_enc.invoke(self._decomp, [entry])
-        self._verify_proc.invoke(self._decomp, [])
-        proc = self._proc_fld.get(self._decomp)
-        enc_set.mainQuery.clear()
-        self._address_xml.encode(enc_set.mainQuery, entry)
-        try:
-            proc.sendCommandTimeout("decompileAt", timeout_seconds, enc_set)
-            err_msg = self._callback.getErrorMessage()
-        except Exception as exc:
-            enc_set.mainResponse.clear()
-            err_msg = f"{entry}: {exc}"
-        proc = self._proc_fld.get(self._decomp)
-        dispose_state = (
-            proc.getDisposeState() if proc is not None else self._dispose_state.DISPOSED_ON_CANCEL
-        )
-        return self._results_cls(
-            gh_func,
-            self._lang,
-            self._cspec,
-            self._dtmanage,
-            err_msg,
-            enc_set.mainResponse,
-            dispose_state,
-        )
-
-
-def _try_build_cached_bridge(
-    decomp: Any,
-    on_fallback: Callable[[Exception], None] | None = None,
-) -> _CachedDecompileBridge | None:
-    if not hasattr(decomp, "getClass"):
-        return None
-    try:
-        return _CachedDecompileBridge(decomp)
-    except Exception as exc:
-        if on_fallback is not None:
-            on_fallback(exc)
-        return None
 
 
 def _configure_decompiler_payload(decomp: Any, program: Any, max_payload_mb: int) -> None:
@@ -122,18 +58,16 @@ class _DecompileWorker:
         self,
         program: Any,
         max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB,
-        on_cached_bridge_fallback: Callable[[Exception], None] | None = None,
     ) -> None:
         self.decomp = runtime.jclass("ghidra.app.decompiler.DecompInterface")()
         self.monitor = runtime.jclass("ghidra.util.task.TaskMonitorAdapter")(True)
         _configure_decompiler_payload(self.decomp, program, max_payload_mb)
         self.decomp.openProgram(program)
-        self._cached = _try_build_cached_bridge(self.decomp, on_cached_bridge_fallback)
         self.count = 0
 
     def decompile_function(self, gh_func: Any, timeout_seconds: int) -> Any:
-        if self._cached is not None:
-            return self._cached.decompile(gh_func, timeout_seconds)
+        # This call also empties the cache of the native decompiler. Keeping the cache saves no time
+        # and carries the types of global variables over into the functions that follow.
         return self.decomp.decompileFunction(gh_func, timeout_seconds, self.monitor)
 
     def cancel(self) -> None:
@@ -160,10 +94,19 @@ def _result_to_row(addr: Address, res: Any, elapsed_ms: int) -> tuple[Pseudocode
         row = PseudocodeRow(addr, DecompileStatus.ERROR, None, msg, 0, elapsed_ms)
         return row, True
     decomp_fn = res.getDecompiledFunction()
-    c_code = str(decomp_fn.getC()) if decomp_fn is not None else ""
+    # Ghidra ends lines the way the host system does; the database must not depend on the host.
+    c_code = str(decomp_fn.getC()).replace("\r\n", "\n") if decomp_fn is not None else ""
+    c_code = _CALL_OVERRIDE_LABEL.sub(r"LAB_\1", c_code)
     line_count = c_code.count("\n") + (1 if c_code else 0)
     row = PseudocodeRow(addr, DecompileStatus.OK, c_code, None, line_count, elapsed_ms)
     return row, False
+
+
+def _is_worth_retrying(row: PseudocodeRow) -> bool:
+    """A dead native decompiler says nothing about the function: a new process often succeeds."""
+    return row.status == DecompileStatus.TIMEOUT or (
+        row.status == DecompileStatus.ERROR and "process died" in (row.error_message or "")
+    )
 
 
 class _WorkerPoolState:
@@ -173,11 +116,9 @@ class _WorkerPoolState:
         self,
         program: Any,
         options: DecompileOptions,
-        on_cached_bridge_fallback: Callable[[Exception], None] | None = None,
     ) -> None:
         self._program = program
         self._options = options
-        self._on_cached_bridge_fallback = on_cached_bridge_fallback
         self._addr_space = program.getAddressFactory().getDefaultAddressSpace()
         self._memory = program.getMemory()
         self._fm = program.getFunctionManager()
@@ -189,11 +130,7 @@ class _WorkerPoolState:
     def _get_worker(self) -> _DecompileWorker:
         worker: _DecompileWorker | None = getattr(self._local, "worker", None)
         if worker is None:
-            worker = _DecompileWorker(
-                self._program,
-                self._options.max_payload_mb,
-                on_cached_bridge_fallback=self._on_cached_bridge_fallback,
-            )
+            worker = _DecompileWorker(self._program, self._options.max_payload_mb)
             self._local.worker = worker
             with self._lock:
                 self._workers.append(worker)
@@ -273,7 +210,7 @@ class _WorkerPoolState:
             if failed or worker.count >= self._options.recycle_every:
                 self._recycle_worker()
 
-            if row.status == DecompileStatus.TIMEOUT:
+            if _is_worth_retrying(row):
                 retried = self._execute_retry(gh_func, addr, started)
                 if retried is not None:
                     return retried
@@ -300,15 +237,13 @@ def iter_pseudocode(
     program: Any,
     addresses: Sequence[Address],
     options: DecompileOptions,
-    *,
-    on_cached_bridge_fallback: Callable[[Exception], None] | None = None,
 ) -> Iterator[PseudocodeRow]:
     """Decompile `addresses` using a bounded-window future pool (`2 * W` in flight)."""
     if not addresses:
         return
     workers = max(1, options.max_workers)
     window = max(2 * workers, 2)
-    state = _WorkerPoolState(program, options, on_cached_bridge_fallback=on_cached_bridge_fallback)
+    state = _WorkerPoolState(program, options)
     pool = ThreadPoolExecutor(max_workers=workers)
     in_flight: set[Future[PseudocodeRow]] = set()
     idx = 0
@@ -414,36 +349,8 @@ def run_pseudocode(
         max_workers=workers,
         max_payload_mb=max_payload_mb,
     )
-    fallback_lock = threading.Lock()
-    fallback_warned = False
-    tag = f"{prefix}: " if prefix else ""
-
-    def _warn_cached_bridge_fallback(exc: Exception) -> None:
-        nonlocal fallback_warned
-        with fallback_lock:
-            if fallback_warned:
-                return
-            fallback_warned = True
-        on_progress(
-            ProgressEvent(
-                kind=ProgressKind.STEP,
-                task_key="extract_detail",
-                label=(
-                    f"{tag}cached decompiler bridge unavailable "
-                    f"({type(exc).__name__}: {exc}); falling back to uncached decompileFunction"
-                ),
-                completed=0,
-                total=None,
-            )
-        )
-
     ok_cnt, timeout_cnt, err_cnt, skip_cnt = _write_pseudocode_stream(
-        iter_pseudocode(
-            program,
-            func_addrs,
-            options,
-            on_cached_bridge_fallback=_warn_cached_bridge_fallback,
-        ),
+        iter_pseudocode(program, func_addrs, options),
         writer,
         len(func_addrs),
         prefix,

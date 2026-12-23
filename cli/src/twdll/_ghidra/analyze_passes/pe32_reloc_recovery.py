@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import bisect
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Any, cast
 
 from iced_x86 import Decoder, FlowControl, OpKind
@@ -62,7 +62,7 @@ def _va_in_merged(va: int, merged: Sequence[tuple[int, int]], starts: Sequence[i
     return idx >= 0 and merged[idx][0] <= va < merged[idx][1]
 
 
-def _slice_block_bytes(
+def slice_block_bytes(
     exec_blocks: Sequence[tuple[int, int, bytes]], lo: int, hi: int
 ) -> bytes | None:
     if hi <= lo:
@@ -92,8 +92,15 @@ def _read_block_bytes(block: Any, size: int) -> bytes:
     return bytes(buf[: int(res) if isinstance(res, int) else size])
 
 
-def _load_exec_block_bytes(program: Any) -> list[tuple[int, int, bytes]]:
+def load_exec_block_bytes(program: Any) -> list[tuple[int, int, bytes]]:
     """Return sorted `(start_va, end_excl, raw_bytes)` for initialized executable blocks."""
+    return load_block_bytes(program, lambda block: bool(block.isExecute()))
+
+
+def load_block_bytes(
+    program: Any, is_wanted: Callable[[Any], bool]
+) -> list[tuple[int, int, bytes]]:
+    """Return sorted `(start_va, end_excl, raw_bytes)` for the initialized blocks that qualify."""
     chunks: list[tuple[int, int, bytes]] = []
     mem = program.getMemory()
     for block in _iter_java_or_py(mem.getBlocks()):
@@ -101,7 +108,7 @@ def _load_exec_block_bytes(program: Any) -> list[tuple[int, int, bytes]]:
             bool(block.isLoaded())
             and not bool(block.isOverlay())
             and bool(block.isInitialized())
-            and bool(block.isExecute())
+            and is_wanted(block)
         ):
             continue
         start_addr = block.getStart()
@@ -217,7 +224,7 @@ def _find_direct_branch_and_imm_gaps(
     e2e_imm_edges: list[tuple[int, int]] = []
 
     for lo, hi in merged_bodies:
-        chunk = _slice_block_bytes(exec_blocks, lo, hi)
+        chunk = slice_block_bytes(exec_blocks, lo, hi)
         if not chunk:
             continue
         for insn in Decoder(32, chunk, ip=lo):
@@ -268,7 +275,7 @@ def _find_direct_branch_and_imm_gaps(
         for cu in _iter_java_or_py(listing.getInstructions(uncovered, True)):
             src_va = int(cu.getMinAddress().getOffset())
             cu_len = int(cu.getLength())
-            chunk = _slice_block_bytes(exec_blocks, src_va, src_va + cu_len)
+            chunk = slice_block_bytes(exec_blocks, src_va, src_va + cu_len)
             if not chunk:
                 continue
             insn = Decoder(32, chunk, ip=src_va).decode()
@@ -297,6 +304,37 @@ def _find_direct_branch_and_imm_gaps(
     return missing_call_targets, missing_branch_targets, missing_e2e_imm_targets, e2e_imm_edges
 
 
+def _repair_outdated_bodies(program: Any) -> int:
+    """Recompute every function that reaches code which belongs to no function."""
+    address_set_cls = runtime.jclass("ghidra.program.model.address.AddressSet")
+    create_fn_cmd_cls = runtime.jclass("ghidra.app.cmd.function.CreateFunctionCmd")
+    monitor = runtime.jclass("ghidra.util.task.TaskMonitor").DUMMY
+    functions = [
+        fn
+        for fn in _iter_java_or_py(program.getFunctionManager().getFunctions(True))
+        if not bool(fn.isExternal())
+    ]
+    owned = address_set_cls()
+    for fn in functions:
+        owned.add(fn.getBody())
+
+    repaired = 0
+    tx_id = program.startTransaction("Repair outdated function bodies")
+    committed = False
+    try:
+        for fn in functions:
+            reached = create_fn_cmd_cls.getFunctionBody(program, fn.getEntryPoint(), False, monitor)
+            if bool(reached.equals(fn.getBody())) or bool(reached.subtract(owned).isEmpty()):
+                continue
+            if bool(create_fn_cmd_cls.fixupFunctionBody(program, fn, monitor)):
+                owned.add(fn.getBody())
+                repaired += 1
+        committed = True
+    finally:
+        program.endTransaction(tx_id, committed)
+    return repaired
+
+
 def run_pe32_reloc_recovery(
     program: Any,
     *,
@@ -305,7 +343,7 @@ def run_pe32_reloc_recovery(
     """Recover PE32 `.reloc` code targets, direct branch targets, and missing `DATA` xrefs."""
     started = time.monotonic()
     d2e_pairs, d2e_targets, e2e_by_slot = _collect_highlow_relocs(program)
-    exec_blocks = _load_exec_block_bytes(program)
+    exec_blocks = load_exec_block_bytes(program)
 
     if not d2e_targets and not e2e_by_slot and not exec_blocks:
         return PassStats(
@@ -319,6 +357,7 @@ def run_pe32_reloc_recovery(
                 ("e2e_imm_functions_created", 0),
                 ("branch_functions_created", 0),
                 ("xrefs_added", 0),
+                ("bodies_repaired", 0),
             ),
         )
 
@@ -342,6 +381,7 @@ def run_pe32_reloc_recovery(
     total_branch_fns = 0
     xrefs_added = 0
     converged_e2e_edges: list[tuple[int, int]] = []
+    created_vas: list[int] = []
 
     tx_id = program.startTransaction("PE32 relocation and direct-branch recovery")
     committed = False
@@ -381,6 +421,7 @@ def run_pe32_reloc_recovery(
                         and bool(create_fn_cmd_cls(addr).applyTo(program, task_monitor_cls.DUMMY))
                     ):
                         rnd_d2e_fns += 1
+                        created_vas.append(va)
 
             missing_calls, missing_branches, missing_e2e_imm, e2e_imm_edges = (
                 _find_direct_branch_and_imm_gaps(program, exec_blocks, e2e_by_slot)
@@ -418,6 +459,7 @@ def run_pe32_reloc_recovery(
                     and bool(create_fn_cmd_cls(addr).applyTo(program, task_monitor_cls.DUMMY))
                 ):
                     rnd_e2e_imm_fns += 1
+                    created_vas.append(va)
             for va in sorted(missing_calls):
                 addr = addr_space.getAddress(va)
                 if (
@@ -426,6 +468,7 @@ def run_pe32_reloc_recovery(
                     and bool(create_fn_cmd_cls(addr).applyTo(program, task_monitor_cls.DUMMY))
                 ):
                     rnd_branch_fns += 1
+                    created_vas.append(va)
             for va in sorted(missing_branches):
                 addr = addr_space.getAddress(va)
                 if (
@@ -434,6 +477,7 @@ def run_pe32_reloc_recovery(
                     and bool(create_fn_cmd_cls(addr).applyTo(program, task_monitor_cls.DUMMY))
                 ):
                     rnd_branch_fns += 1
+                    created_vas.append(va)
 
             total_cleared += rnd_cleared
             total_disasm_seeds += rnd_disasm
@@ -469,6 +513,14 @@ def run_pe32_reloc_recovery(
     finally:
         program.endTransaction(tx_id, committed)
 
+    if created_vas:
+        created_bodies = address_set_cls()
+        for va in created_vas:
+            created_bodies.add(fm.getFunctionAt(addr_space.getAddress(va)).getBody())
+        runtime.analyze_address_set(program, created_bodies)
+    # Analysis redraws some boundaries and can leave out code that the function jumps to.
+    bodies_repaired = _repair_outdated_bodies(program)
+
     return PassStats(
         pass_name=AnalyzePassName.PE32_RELOC_RECOVERY,
         duration_seconds=round(time.monotonic() - started, 3),
@@ -480,5 +532,6 @@ def run_pe32_reloc_recovery(
             ("e2e_imm_functions_created", total_e2e_imm_fns),
             ("branch_functions_created", total_branch_fns),
             ("xrefs_added", xrefs_added),
+            ("bodies_repaired", bodies_repaired),
         ),
     )

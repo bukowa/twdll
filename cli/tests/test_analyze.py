@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -12,6 +12,7 @@ from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
+from iced_x86 import Decoder
 from typer.testing import CliRunner
 
 from twdll._ghidra import (
@@ -23,7 +24,34 @@ from twdll._ghidra import (
     replace_ghidra_project,
     start_ghidra,
 )
+from twdll._ghidra.analyze_passes.pe32_call_sites import (
+    IndirectCall,
+    KnownCode,
+    ProvenFunction,
+    prove_function,
+)
+from twdll._ghidra.analyze_passes.pe32_float_registers import (
+    FloatSignature,
+    RegisterValue,
+    find_float_signatures,
+)
 from twdll._ghidra.analyze_passes.pe32_reloc_recovery import run_pe32_reloc_recovery
+from twdll._ghidra.analyze_passes.pe32_signatures import (
+    ArgumentEvidence,
+    DecompiledParameter,
+    StoredSignature,
+    _describe_indirect_calls,
+    _indirect_calls,
+    _prove_functions,
+    _settle_known_targets,
+    choose_signature,
+    decode_exits,
+    packed_stack_offsets,
+    proven_argument_sizes,
+    resolve_callee_pops,
+    run_pe32_signatures,
+)
+from twdll._ghidra.runtime import StatsCollector
 from twdll.analyze import analyze
 from twdll.cli import app
 from twdll.domain import (
@@ -217,7 +245,7 @@ def test_analyze_fresh_and_skip_when_analyzed(
 
 
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
-def test_analyze_pe32_keeps_dwarf_option_untouched(
+def test_analyze_pe32_turns_off_only_the_printf_overrides(
     tmp_path: Path,
     host_os: HostOS,
     monkeypatch: pytest.MonkeyPatch,
@@ -229,14 +257,17 @@ def test_analyze_pe32_keeps_dwarf_option_untouched(
     )
     _stage_binary(ctx, BinaryName.ATTILA_WINDOWS_32)
     _, _, programs, loader_builder = _install_fake_pyghidra(monkeypatch, analyzed_state=True)
+    # The passes open their own transactions; only the analyzer profile is under test here.
+    monkeypatch.setitem(ANALYZE_PASSES, BinaryName.ATTILA_WINDOWS_32, ())
 
     result = analyze(ctx, binaries=(BinaryName.ATTILA_WINDOWS_32,))
     assert len(result.targets) == 1
     assert result.targets[0].binary == BinaryName.ATTILA_WINDOWS_32
     assert len(programs) == 1
     loader_builder.addLoaderArg.assert_not_called()
-    programs[0].startTransaction.assert_not_called()
-    programs[0].getOptions.assert_not_called()
+    programs[0].getOptions.return_value.setBoolean.assert_called_once_with(
+        "Variadic Function Signature Override", False
+    )
 
 
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
@@ -555,14 +586,14 @@ def test_apply_analyzer_profile_validates_options_and_rolls_back(
     program.endTransaction.assert_any_call(11, True)
 
 
-def test_analyze_passes_registers_pe32_reloc_recovery_on_windows_only() -> None:
+def test_analyze_passes_recover_functions_before_storing_signatures_on_windows_only() -> None:
     assert ANALYZE_PASSES[BinaryName.ATTILA_LINUX_64] == ()
     for binary in (
         BinaryName.ATTILA_WINDOWS_32,
         BinaryName.ROME2_WINDOWS_32,
         BinaryName.TOB_WINDOWS_32,
     ):
-        assert ANALYZE_PASSES[binary] == (run_pe32_reloc_recovery,)
+        assert ANALYZE_PASSES[binary] == (run_pe32_reloc_recovery, run_pe32_signatures)
 
 
 def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
@@ -629,6 +660,9 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
 
         def getNumAddresses(self) -> int:
             return len(self.addrs)
+
+        def equals(self, other: _AddrSet) -> bool:
+            return self.addrs == other.addrs
 
         def intersectRange(self, lo: _Addr, hi: _Addr) -> _AddrSet:
             return _AddrSet({a for a in self.addrs if lo.getOffset() <= a <= hi.getOffset()})
@@ -794,6 +828,15 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
             funcs[self._va] = _Func(self._va, fn_spans[self._va])
             return True
 
+        @staticmethod
+        def getFunctionBody(_prog: object, entry: _Addr, _others: bool, _mon: object) -> _AddrSet:
+            return _AddrSet(fn_spans[entry.getOffset()])
+
+        @staticmethod
+        def fixupFunctionBody(_prog: object, fn: _Func, _mon: object) -> bool:
+            fn.getBody().addrs = set(fn_spans[fn.getEntryPoint().getOffset()])
+            return True
+
     class _Ref:
         def __init__(self, to_va: int) -> None:
             self._to = _Addr(to_va)
@@ -882,7 +925,21 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
             ).append(t.getOffset())
             return rm
 
+    # The analysis after the recovery leaves the end of the first function in no function.
+    lost_code = set(range(text_base + 0x1F, text_base + 0x26))
+    analyzed: list[set[int]] = []
+
+    def _analyze(_mon: object, _print: bool) -> None:
+        analyzed.append(set(analysis_manager.reAnalyzeAll.call_args.args[0].addrs))
+        funcs[text_base + 0x10].getBody().addrs -= lost_code
+
+    analysis_manager = MagicMock()
+    analysis_manager.startAnalysis.side_effect = _analyze
     fake_classes: dict[str, object] = {
+        "ghidra.app.plugin.core.analysis.AutoAnalysisManager": MagicMock(
+            getAnalysisManager=MagicMock(return_value=analysis_manager)
+        ),
+        "ghidra.app.script.GhidraScriptUtil": MagicMock(),
         "ghidra.program.model.address.AddressSet": _AddrSet,
         "ghidra.app.cmd.disassemble.DisassembleCommand": _DisasmCmd,
         "ghidra.app.cmd.function.CreateFunctionCmd": _CreateFnCmd,
@@ -909,6 +966,10 @@ def test_run_pe32_reloc_recovery_recovers_targets_calls_branches_and_xrefs(
     assert mem_refs[rdata_base + 0x04] == [text_base + 0x10]
     assert mem_refs[rdata_base + 0x08] == [text_base + 0x10]
     assert mem_refs[text_base + 0x1A] == [text_base + 0x40]
+    # Auto-analysis already ran, so exactly the recovered bodies are handed back to it.
+    assert analyzed == [set().union(*(fn_spans[va] for va in funcs))]
+    assert counts["bodies_repaired"] == 1
+    assert funcs[text_base + 0x10].getBody().addrs == fn_spans[text_base + 0x10]
 
     # Pointer types like "undefined *" must never be treated as clearable blocking data.
     from twdll._ghidra.analyze_passes.pe32_reloc_recovery import _is_clearable_blocking_data
@@ -962,3 +1023,499 @@ def test_analyze_records_provenance_warns_on_rev_change_and_invalidates_on_ghidr
     )
     assert meta_after["ghidra_version"] == "12.3_PUBLIC"
     assert meta_after["twdll_rev"] == "bbbbbbbbbbbb2222"
+
+
+def _ecx() -> DecompiledParameter:
+    return DecompiledParameter("ECX", None, 4, "int *")
+
+
+def _stack(offset: int, size: int = 4) -> DecompiledParameter:
+    return DecompiledParameter(None, offset, size, f"stack{offset}")
+
+
+@pytest.mark.parametrize(
+    ("parameters", "callee_pop_bytes", "expected"),
+    [
+        # A method without stack arguments, and one that never reads its second argument.
+        ((_ecx(),), 0, StoredSignature("__fastcall", ("int *",))),
+        ((_ecx(), _stack(4)), 8, StoredSignature("__thiscall", ("stack4", None))),
+        # RET N wins over what the decompiler thinks lies beyond it.
+        ((_ecx(), _stack(4), _stack(8)), 4, StoredSignature("__thiscall", ("stack4",))),
+        ((_stack(4, size=8),), 8, StoredSignature("__stdcall", ("stack4",))),
+        (
+            (DecompiledParameter("EDX", None, 4, "uint"),),
+            0,
+            StoredSignature("__fastcall", (None, "uint")),
+        ),
+        # Unknown exits: only a register argument is worth storing.
+        ((_ecx(), _stack(8)), None, StoredSignature("__thiscall", (None, "stack8"))),
+        ((_stack(4),), None, None),
+        # No proof of any argument, and register conventions Ghidra has no name for.
+        ((), 0, None),
+        ((_ecx(), DecompiledParameter("EAX", None, 4, "int")), 0, None),
+    ],
+)
+def test_choose_signature(
+    parameters: tuple[DecompiledParameter, ...],
+    callee_pop_bytes: int | None,
+    expected: StoredSignature | None,
+) -> None:
+    assert choose_signature(parameters, callee_pop_bytes) == expected
+
+
+@pytest.mark.parametrize(
+    ("parameters", "pushed_bytes", "expected"),
+    [
+        ((), {4}, StoredSignature("__cdecl", (None,))),  # an argument it never reads
+        ((), {0}, StoredSignature("__cdecl", ())),
+        ((_stack(4),), set(), StoredSignature("__cdecl", ("stack4",))),
+        ((_stack(4),), {8, 12}, None),  # variadic
+        ((_stack(4), _stack(8)), {4}, None),  # contradiction
+        ((), set(), None),
+    ],
+)
+def test_choose_signature_of_cdecl_uses_sizes_proven_by_callers(
+    parameters: tuple[DecompiledParameter, ...],
+    pushed_bytes: set[int],
+    expected: StoredSignature | None,
+) -> None:
+    assert choose_signature(parameters, 0, frozenset(pushed_bytes)) == expected
+
+
+def test_packed_stack_offsets_leave_no_padding_before_eight_bytes() -> None:
+    # f(char*, long long, bool, int): Ghidra puts the second parameter at offset 12.
+    assert packed_stack_offsets([4, 8, 1, 4]) == [4, 8, 16, 20]
+    assert packed_stack_offsets([]) == []
+
+
+@pytest.mark.parametrize(
+    ("code", "sizes"),
+    [
+        ("6a016a02e80000000083c408", [8]),  # push; push; call; add esp,8
+        ("51e80000000059", [4]),  # push ecx; call; pop ecx
+        ("e80000000090", [0]),  # no arguments, no cleanup
+        ("6a01e8000000006a02e80000000083c408", []),  # one cleanup for two calls
+    ],
+)
+def test_proven_argument_sizes(code: str, sizes: list[int]) -> None:
+    assert [size for _, size in proven_argument_sizes([(0x1000, bytes.fromhex(code))])] == sizes
+
+
+_UNDEFINED_BYTE = DecompiledParameter(None, 4, 1, "undefined1")
+
+
+def _proven(
+    *, reads_ecx: bool = False, argument_bytes: int = 0, only_pointed_at: Iterable[int] = ()
+) -> ProvenFunction:
+    pointed_at = frozenset(only_pointed_at)
+    return ProvenFunction({}, {}, frozenset(), reads_ecx, argument_bytes, pointed_at)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "callee_pop_bytes", "pushed_bytes", "proven", "expected"),
+    [
+        # The decompiler dropped a `this` that the code only stores.
+        (
+            [_stack(4)],
+            4,
+            set(),
+            _proven(reads_ecx=True, argument_bytes=4),
+            StoredSignature("__thiscall", ("stack4",)),
+        ),
+        ([], 0, set(), _proven(reads_ecx=True), StoredSignature("__fastcall", (None,))),
+        # ECX plus arguments that the caller removes fits no convention.
+        (
+            [_stack(4)],
+            0,
+            set(),
+            _proven(reads_ecx=True, argument_bytes=4),
+            StoredSignature("__cdecl", ("stack4",)),
+        ),
+        # A structure by value reaches beyond what the decompiler shows.
+        (
+            [_stack(4)],
+            0,
+            set(),
+            _proven(argument_bytes=12, only_pointed_at={4}),
+            StoredSignature("__cdecl", ("stack4", None, None)),
+        ),
+        # Ghidra cannot declare this many arguments.
+        (
+            [_stack(4)],
+            0,
+            set(),
+            _proven(argument_bytes=504),
+            StoredSignature("__cdecl", ("stack4",)),
+        ),
+        # A call without cleanup proves nothing, and a larger cleanup covers a later call.
+        (
+            [_stack(4)],
+            0,
+            {0, 4},
+            _proven(argument_bytes=4),
+            StoredSignature("__cdecl", ("stack4",)),
+        ),
+        (
+            [_stack(4)],
+            0,
+            {4, 8},
+            _proven(argument_bytes=4),
+            StoredSignature("__cdecl", ("stack4",)),
+        ),
+        # `printf(format, ...)` points behind its format; some callers pass the format alone.
+        (
+            [_stack(4)],
+            0,
+            {4, 12},
+            _proven(argument_bytes=8, only_pointed_at={8}),
+            StoredSignature("__cdecl", ("stack4",), has_varargs=True),
+        ),
+        # `sprintf(buffer, format, ...)` where every caller passes something to format.
+        (
+            [_stack(4), _stack(8)],
+            0,
+            {12, 16},
+            _proven(argument_bytes=12, only_pointed_at={12}),
+            StoredSignature("__cdecl", ("stack4", "stack8"), has_varargs=True),
+        ),
+        # `fwrite(buffer, ...)` hands on the address of its parameter; the decompiler sees one byte.
+        (
+            [_UNDEFINED_BYTE],
+            0,
+            set(),
+            _proven(argument_bytes=4, only_pointed_at={4}),
+            StoredSignature("__cdecl", (None,)),
+        ),
+        # `sscanf(text, format, ...)` that is called once, so its size looks fixed.
+        (
+            [_stack(4), _stack(8), DecompiledParameter(None, 12, 1, "char")],
+            0,
+            {16},
+            _proven(argument_bytes=12, only_pointed_at={12}),
+            StoredSignature("__cdecl", ("stack4", "stack8", None, None)),
+        ),
+        # The code reads one byte itself.
+        (
+            [_UNDEFINED_BYTE],
+            0,
+            set(),
+            _proven(argument_bytes=4),
+            StoredSignature("__cdecl", ("undefined1",)),
+        ),
+        # An empty function shared by several, a variadic one that reads its first optional argument
+        # itself, and callers that contradict the code.
+        ([], 0, {0, 8}, _proven(), None),
+        ([_stack(4)], 0, {12, 28}, _proven(argument_bytes=8), None),
+        ([_stack(4)], 0, {4}, _proven(argument_bytes=8), None),
+    ],
+)
+def test_choose_signature_uses_what_machine_code_proves(
+    parameters: list[DecompiledParameter],
+    callee_pop_bytes: int,
+    pushed_bytes: set[int],
+    proven: ProvenFunction,
+    expected: StoredSignature | None,
+) -> None:
+    signature = choose_signature(parameters, callee_pop_bytes, frozenset(pushed_bytes), proven)
+    assert signature == expected
+
+
+def test_callee_pops_follow_tail_jumps_and_skip_disagreeing_exits() -> None:
+    entries = frozenset({0x1000, 0x2000, 0x3000, 0x4000})
+    exits = {
+        0x1000: decode_exits([(0x1000, bytes.fromhex("c20800"))], entries),  # ret 8
+        0x2000: decode_exits([(0x2000, bytes.fromhex("e9fbefffff"))], entries),  # jmp 0x1000
+        0x3000: decode_exits([(0x3000, bytes.fromhex("7401c3c20400"))], entries),  # ret / ret 4
+        0x4000: decode_exits([(0x4000, bytes.fromhex("ebfe"))], entries),  # jmp to itself
+    }
+    assert exits[0x2000].tail_targets == {0x1000}
+    assert resolve_callee_pops(exits, {}) == {0x1000: 8, 0x2000: 8}
+
+
+def test_callee_pops_come_from_callers_only_where_no_ret_states_them() -> None:
+    entries = frozenset({0x1000, 0x2000, 0x3000})
+    exits = {
+        0x1000: decode_exits([(0x1000, bytes.fromhex("ff6008"))], entries),  # jmp [eax+8]
+        0x2000: decode_exits([(0x2000, bytes.fromhex("e9fbefffff"))], entries),  # jmp 0x1000
+        0x3000: decode_exits([(0x3000, bytes.fromhex("c20800"))], entries),  # ret 8
+    }
+    shown_by_callers = {0x1000: 4, 0x3000: 12}
+    assert resolve_callee_pops(exits, shown_by_callers) == {0x1000: 4, 0x2000: 4, 0x3000: 8}
+
+
+_IMPORT_SLOT = 0x2000
+_IMPORT_WITHOUT_ARGUMENTS = 0x2004
+_IMPORT_WITH_ONE_ARGUMENT = 0x2008
+_CONSTANT_POINTER = 0x3000
+_POPS_NOTHING = 0x5000
+_POPS_EIGHT = 0x10000
+_STACK_PROBE = 0x4000
+
+
+def _prove(code: str) -> ProvenFunction | None:
+    """Walk a function at 0x1000."""
+    insns = {int(insn.ip32): insn for insn in Decoder(32, bytes.fromhex(code), ip=0x1000)}
+    known = KnownCode(
+        entries=frozenset({0x1000, _POPS_NOTHING, _POPS_EIGHT}),
+        callee_pops={_POPS_NOTHING: 0, _POPS_EIGHT: 8},
+        noreturn=frozenset(),
+        stack_probes=frozenset({_STACK_PROBE}),
+        import_pops={
+            _IMPORT_SLOT: None,
+            _IMPORT_WITHOUT_ARGUMENTS: 0,
+            _IMPORT_WITH_ONE_ARGUMENT: 4,
+        },
+        function_pointers={_CONSTANT_POINTER: _POPS_NOTHING},
+    )
+    return prove_function(0x1000, insns, {}, known)
+
+
+def _prove_calls(code: str) -> list[IndirectCall]:
+    """Return the indirect calls of a function at 0x1000 in address order."""
+    facts = _prove(code)
+    assert facts is not None
+    return [call for _, call in sorted(facts.indirect_calls.items())]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        # push esi; mov esi,ecx; push 1; mov eax,[esi]; mov ecx,esi; call [eax+8]; pop esi; ret
+        ("568bf16a018b068bceff50085ec3", IndirectCall(True, 4)),
+        # A null check reads ECX: mov ecx,[esp+4]; test ecx,ecx; je; mov eax,[ecx]; call [eax+8]
+        ("8b4c240485c974058b01ff5008c3", IndirectCall(True, 0)),
+        # COM: mov ecx,[esp+4]; mov eax,[ecx]; push ecx; call [eax+8]
+        ("8b4c24048b0151ff5008c3", IndirectCall(False, 4)),
+        # COM through ECX: mov eax,[esp+4]; mov ecx,[eax]; push eax; call [ecx+8]
+        ("8b4424048b0850ff5108c3", IndirectCall(False, 4)),
+        # A float argument and result: push ecx; movss [esp],xmm0; call [eax+8]; fstp [esp+4]
+        ("8b4c24048b0151f30f110424ff5008d95c2404c3", IndirectCall(True, 4, returns_float=True)),
+        # `this` saved next to a local whose address is passed: push esi; sub esp,8; mov esi,ecx;
+        # mov [esp+4],ecx; mov eax,[esi]; lea edx,[esp]; push edx; mov ecx,[esp+8];
+        # cmp [ecx+4],0; call [eax+8]; add esp,8; pop esi; ret
+        (
+            "5683ec088bf1894c24048b068d1424528b4c240883790400ff500883c4085ec3",
+            IndirectCall(True, 4),
+        ),
+        # push 1; call eax; add esp,4: the caller cleans up
+        ("6a01ffd083c404c3", IndirectCall(False, 4, caller_cleans_up=True)),
+        # A local object whose method table was stored just before: sub esp,8; mov [esp],0x3000;
+        # push 1; lea ecx,[esp+4]; mov eax,[esp+4]; call [eax]; add esp,8; ret
+        (
+            "83ec08c70424003000006a018d4c24048b442404ff1083c408c3",
+            IndirectCall(True, 4, has_known_table=True),
+        ),
+        # A frame pointer: push ebp; mov ebp,esp; push 1; ...; mov esp,ebp; pop ebp; ret
+        ("558bec6a018b4d088b01ff50088be55dc3", IndirectCall(True, 4)),
+        # `push 1` is for the direct call that follows and pops 8, not for the virtual one.
+        ("6a018b4c24088b01ff500850e8efef0000c3", IndirectCall(True, 0)),
+        # push 1; call [GetCurrentProcess]; push eax; call esi: both pushes are for `call esi`.
+        ("6a01ff150420000050ffd6c3", IndirectCall(False, 8)),
+        # `call [constant pointer]` is a known function, so `push 1` is for `call eax`.
+        ("6a01ff1500300000ffd0c3", IndirectCall(False, 4)),
+        # A function pointer in a global variable; ECX is left over: xor ecx,ecx; push 1; call [..]
+        ("33c96a01ff1500600000c3", IndirectCall(False, 4)),
+    ],
+)
+def test_prove_function_describes_indirect_calls(code: str, expected: IndirectCall) -> None:
+    assert _prove_calls(code) == [expected]
+
+
+def test_prove_function_leaves_out_imports() -> None:
+    assert _prove_calls("6a01ff1500200000c3") == []  # push 1; call [import]; ret
+
+
+def test_prove_function_names_the_import_called_through_a_register() -> None:
+    # push esi; mov esi,[import]; push 1; call esi; pop esi; ret
+    call = IndirectCall(takes_this=False, stack_bytes=4, import_slot=_IMPORT_WITH_ONE_ARGUMENT)
+    assert _prove_calls("568b35082000006a01ffd65ec3") == [call]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "6a01ffd058c3",  # push 1; call eax; pop eax; ret: the stack does not add up
+        "565fffd0c3",  # push esi; pop edi; call eax; ret: EDI is not restored
+        "ffd0ebfc",  # call eax in an endless loop: no exit to check
+    ],
+)
+def test_prove_function_needs_a_balanced_exit(code: str) -> None:
+    assert _prove(code) is None
+
+
+def test_prove_function_shares_a_float_result_where_paths_meet() -> None:
+    # je; call [eax+8]; jmp; call [eax+12]; fstp [esp+4]; ret
+    calls = _prove_calls("7405ff5008eb03ff500cd95c2404c3")
+    assert calls == [IndirectCall(False, 0, returns_float=True)] * 2
+
+
+@pytest.mark.parametrize(
+    ("code", "reads_ecx", "argument_bytes", "only_pointed_at"),
+    [
+        # `this` is only stored: sub esp,4; mov [esp],ecx; add esp,4; ret
+        ("83ec04890c2483c404c3", True, 0, set()),
+        # `push ecx` only reserves a slot, and `or ecx,-1` ignores the old value.
+        ("51f30f11042483c404c3", False, 0, set()),
+        ("83c9ffc3", False, 0, set()),
+        # A result comes back in the slot that `push ecx` reserved: push ecx; lea eax,[esp];
+        # push eax; call 0x5000; add esp,4; mov ecx,[esp]; test ecx,ecx; pop ecx; ret
+        ("518d042450e8f63f000083c4048b0c2485c959c3", False, 0, set()),
+        # The second argument, before and after a push: mov eax,[esp+8]; push [esp+8]; pop eax; ret
+        ("8b442408c3", False, 8, set()),
+        ("ff74240858c3", False, 8, set()),
+        # Eight bytes at the second argument: movsd xmm0,[esp+8]; ret
+        ("f20f10442408c3", False, 12, set()),
+        # The end of a structure passed by value: lea eax,[esp+0Ch]; ret
+        ("8d44240cc3", False, 12, {12}),
+        # A one-byte local in the last byte of an argument: lea eax,[esp+7]; ret
+        ("8d442407c3", False, 4, set()),
+        # A pointer to a structure passed by value: lea eax,[esp+4]; mov eax,[eax+8]; ret
+        ("8d4424048b4008c3", False, 12, {4}),
+        # Its address and its value: lea eax,[esp+4]; push eax; mov eax,[esp+8]; pop ecx; ret
+        ("8d442404508b44240859c3", False, 4, set()),
+        # A pointer to a local: sub esp,4; lea eax,[esp]; mov eax,[eax+8]; add esp,4; ret
+        ("83ec048d04248b400883c404c3", False, 0, set()),
+        # The frame in EBX: push ebx; mov ebx,esp; mov eax,[ebx+8]; pop ebx; ret
+        ("538bdc8b43085bc3", False, 4, set()),
+        # A callback: call [esp+4]; ret
+        ("ff542404c3", False, 4, set()),
+        # mov eax,2000h; call __alloca_probe; mov eax,[esp+10h]; add esp,2000h; ret: a local
+        ("b800200000e8f62f00008b44241081c400200000c3", False, 0, set()),
+    ],
+)
+def test_prove_function_reports_what_it_receives(
+    code: str, reads_ecx: bool, argument_bytes: int, only_pointed_at: set[int]
+) -> None:
+    facts = _prove(code)
+    assert facts is not None
+    assert (facts.reads_ecx, facts.argument_bytes, facts.only_pointed_at) == (
+        reads_ecx,
+        argument_bytes,
+        only_pointed_at,
+    )
+
+
+def test_prove_function_shows_what_a_callee_without_ret_pops() -> None:
+    # push 1; call 0x6000; ret
+    facts = _prove("6a01e8f94f0000c3")
+    assert facts is not None
+    assert facts.callee_pops == {(0x6000, 4)}
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        # mov ecx,[ecx+14h]; mov eax,[ecx]; jmp [eax+40h]: a method of a member
+        ("8b49148b01ff6040", {0x1005: True}),
+        # mov eax,[esp+4]; jmp [eax+8]: a callback
+        ("8b442404ff6008", {0x1004: False}),
+        # xor ecx,ecx; inc ecx; jmp [global variable]: ECX was a loop counter
+        ("33c941ff2500600000", {0x1003: False}),
+        # jmp [import], jmp [constant pointer]
+        ("ff2500200000", {}),
+        ("ff2500300000", {}),
+    ],
+)
+def test_prove_function_reports_jumps_to_a_method(code: str, expected: dict[int, bool]) -> None:
+    facts = _prove(code)
+    assert facts is not None
+    assert facts.tail_calls == expected
+
+
+def test_a_jump_to_a_method_passes_the_arguments_of_the_function() -> None:
+    facts = replace(_proven(), tail_calls={0x1005: True, 0x1015: False})
+    program, function = MagicMock(), MagicMock()
+    function.getEntryPoint().getOffset.return_value = 0x1000
+    program.getFunctionManager().getFunctions.return_value = [function]
+    evidence = ArgumentEvidence({0x1000: 8}, {}, {0x1000: facts}, {})
+    assert list(_indirect_calls(program, evidence)) == [
+        (function, {0x1005: IndirectCall(True, 8), 0x1015: IndirectCall(False, 8)})
+    ]
+
+
+def test_a_jump_to_an_imported_function_leaves_the_function() -> None:
+    # A lock guard: push ebx; mov ebx,[ecx]; push 1; call [ebx]; pop ebx; jmp [LeaveCriticalSection]
+    code = bytes.fromhex("538b196a01ff135bff2500200000")
+    imported = MagicMock(isMemoryAddress=MagicMock(return_value=False), getOffset=lambda: 0x1F)
+    program = MagicMock()
+    program.getListing().getInstructionAt().getFlows.return_value = [imported]
+    known = KnownCode(
+        entries=frozenset({0x1000}),
+        callee_pops={},
+        noreturn=frozenset(),
+        stack_probes=frozenset(),
+        import_pops={},
+        function_pointers={},
+    )
+    stats = StatsCollector(AnalyzePassName.PE32_SIGNATURES)
+    proven = _prove_functions(program, {0x1000: [(0x1000, code)]}, known, stats)
+    assert proven[0x1000].indirect_calls == {0x1005: IndirectCall(takes_this=True, stack_bytes=4)}
+
+
+def test_calls_become_direct_only_if_ghidra_still_finds_their_target_at_the_end() -> None:
+    unknown = IndirectCall(takes_this=True, stack_bytes=4)
+    through_table = replace(unknown, has_known_table=True)
+    calls = {0x1000: unknown, 0x1010: through_table, 0x1020: through_table}
+    store = MagicMock()
+    stats = StatsCollector(AnalyzePassName.PE32_SIGNATURES)
+
+    store.resolved_by_ghidra.return_value = {0x1010: "first", 0x1020: "second"}
+    left_alone = _describe_indirect_calls(store, [("function", calls)], stats)
+    assert left_alone == [("function", {0x1010: through_table, 0x1020: through_table})]
+    assert [call.args[1] for call in store.write.call_args_list] == [0x1000]
+
+    # The stored signatures made Ghidra lose one of the two targets.
+    store.resolved_by_ghidra.return_value = {0x1020: "second"}
+    _settle_known_targets(store, left_alone, stats)
+    store.make_direct.assert_called_once_with(0x1020, "second")
+    assert [call.args[1] for call in store.write.call_args_list] == [0x1000, 0x1010]
+
+
+_FLOAT_XMM0 = RegisterValue("XMM0_Da", "float")
+_DOUBLE_XMM0 = RegisterValue("XMM0_Qa", "double")
+
+
+@pytest.mark.parametrize(
+    ("callee", "after_call", "expected"),
+    [
+        # cvttss2si eax,xmm0: `float` to `int`, and the caller goes on with EAX
+        ("f30f2cc0c3", "50", FloatSignature((_FLOAT_XMM0,), None)),
+        # mulss xmm0,xmm1; the caller stores a `float`: movss [esp],xmm0
+        (
+            "f30f59c1c3",
+            "f30f110424",
+            FloatSignature((_FLOAT_XMM0, RegisterValue("XMM1_Da", "float")), _FLOAT_XMM0),
+        ),
+        # andps xmm0,[2000h] does not tell the type; the caller does: movsd [esp],xmm0
+        ("0f540500200000c3", "f20f110424", FloatSignature((_DOUBLE_XMM0,), _DOUBLE_XMM0)),
+        # cvtsi2sd xmm0,ecx; cvtsi2sd xmm1,edx; addsd xmm0,xmm1: a 64-bit integer to `double`
+        (
+            "f20f2ac1f20f2acaf20f58c1c3",
+            "f20f110424",
+            FloatSignature(
+                (RegisterValue("ECX", "undefined4"), RegisterValue("EDX", "undefined4")),
+                _DOUBLE_XMM0,
+            ),
+        ),
+        # mulss xmm0,xmm0; unpcklps xmm0,xmm0; the caller copies both numbers: movaps xmm1,xmm0
+        (
+            "f30f59c00f14c0c3",
+            "0f28c8",
+            FloatSignature((_FLOAT_XMM0,), RegisterValue("XMM0_Qa", "undefined8")),
+        ),
+        # mov eax,[esp+4]: XMM0 still holds what the caller had there, which it then stores
+        ("8b442404c3", "f30f110424", None),
+        # xorps xmm0,xmm0; addss xmm0,[esp+4]: XMM0 is written first, and the caller replaces it
+        ("0f57c0f30f58442404c3", "0f57c0", None),
+        # movups [esp-20h],xmm2; mulss xmm0,xmm0: hand-written code with registers of its own
+        ("0f115424e0f30f59c0c3", "f30f110424", None),
+    ],
+)
+def test_find_float_signatures(
+    callee: str, after_call: str, expected: FloatSignature | None
+) -> None:
+    code = bytes.fromhex(callee)
+    call = b"\xe8" + (0x1000 - 0x1105).to_bytes(4, "little", signed=True)
+    caller = call + bytes.fromhex(after_call) + b"\xc3"
+    found = find_float_signatures({0x1000: [(0x1000, code)], 0x1100: [(0x1100, caller)]})
+    assert found == ({} if expected is None else {0x1000: expected})
