@@ -45,6 +45,8 @@ _WINDOWS_32_PROFILE = AnalyzerProfile(
         # It describes printf-style calls without a calling convention: the decompiler then
         # misreads the stack in the rest of the calling function.
         ("Variadic Function Signature Override", False),
+        # `pe32_signatures` does this work. Ghidra only leaves it out by itself for large programs.
+        ("Decompiler Parameter ID", False),
         (_SWITCH_TIME_LIMIT, runtime.ANALYSIS_DECOMPILE_TIMEOUT_SECONDS),
         (
             "Call Convention ID.Analysis Decompiler Timeout (sec)",

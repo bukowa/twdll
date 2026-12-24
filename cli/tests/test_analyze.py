@@ -253,7 +253,7 @@ def test_analyze_fresh_and_skip_when_analyzed(
 
 
 @pytest.mark.parametrize("host_os", [HostOS.LINUX, HostOS.WINDOWS])
-def test_analyze_pe32_changes_only_the_printf_overrides_and_the_time_limits(
+def test_analyze_pe32_turns_off_two_analyzers_and_raises_the_time_limits(
     tmp_path: Path,
     host_os: HostOS,
     monkeypatch: pytest.MonkeyPatch,
@@ -274,7 +274,10 @@ def test_analyze_pe32_changes_only_the_printf_overrides_and_the_time_limits(
     assert len(programs) == 1
     loader_builder.addLoaderArg.assert_not_called()
     options = programs[0].getOptions.return_value
-    options.setBoolean.assert_called_once_with("Variadic Function Signature Override", False)
+    assert options.setBoolean.call_args_list == [
+        call("Variadic Function Signature Override", False),
+        call("Decompiler Parameter ID", False),
+    ]
     assert options.setInt.call_args_list == [
         call("Decompiler Switch Analysis.Analysis Decompiler Timeout (sec)", 1800),
         call("Call Convention ID.Analysis Decompiler Timeout (sec)", 1800),
@@ -462,9 +465,6 @@ def test_analyze_force_rebuilds_and_cli_error_handling(
     assert "Error:" in missing_res.output
 
 
-def test_analyze_failure_preserves_prior_working_project(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 @pytest.mark.parametrize(("errors", "is_saved"), [(1, True), (2, False)])
 def test_analyze_shows_errors_of_a_pass_and_refuses_too_many(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, errors: int, is_saved: bool
@@ -502,6 +502,9 @@ def test_analyze_shows_errors_of_a_pass_and_refuses_too_many(
         assert "pe32_signatures: 2 of 1000 steps failed" in res.output
 
 
+def test_analyze_failure_preserves_prior_working_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     ctx = _make_ctx(tmp_path)
     _stage_binary(ctx, BinaryName.ATTILA_LINUX_64)
@@ -1347,15 +1350,15 @@ def _prove_calls(code: str) -> list[IndirectCall]:
         ),
         # push 1; call eax; add esp,4: the caller cleans up
         ("6a01ffd083c404c3", IndirectCall(False, 4, caller_cleans_up=True)),
-        # A local object whose method table was stored just before: sub esp,8; mov [esp],0x3000;
-        # push 1; lea ecx,[esp+4]; mov eax,[esp+4]; call [eax]; add esp,8; ret
-        (
         # push 1; call eax; pop ecx: the short form of the same
         ("6a01ffd059c3", IndirectCall(False, 4, caller_cleans_up=True)),
         # push 1; push 2; call eax; pop ecx; pop ecx
         ("6a016a02ffd05959c3", IndirectCall(False, 8, caller_cleans_up=True)),
         # push ecx; push 1; call eax; pop ecx: here `pop ecx` removes a local variable
         ("516a01ffd059c3", IndirectCall(False, 4)),
+        # A local object whose method table was stored just before: sub esp,8; mov [esp],0x3000;
+        # push 1; lea ecx,[esp+4]; mov eax,[esp+4]; call [eax]; add esp,8; ret
+        (
             "83ec08c70424003000006a018d4c24048b442404ff1083c408c3",
             IndirectCall(True, 4, has_known_table=True),
         ),
@@ -1404,9 +1407,6 @@ def test_prove_function_shares_a_float_result_where_paths_meet() -> None:
 
 
 @pytest.mark.parametrize(
-
-
-@pytest.mark.parametrize(
     "code",
     [
         # je; call [eax+12]; ret; call [eax+8]; je; jmp to that ret; fstp st0; ret
@@ -1418,6 +1418,9 @@ def test_prove_function_shares_a_float_result_where_paths_meet() -> None:
 def test_prove_function_shares_a_float_result_in_any_order(code: str) -> None:
     calls = _prove_calls(code)
     assert calls == [IndirectCall(False, 0, returns_float=True)] * 2
+
+
+@pytest.mark.parametrize(
     ("code", "reads_ecx", "argument_bytes", "only_pointed_at"),
     [
         # `this` is only stored: sub esp,4; mov [esp],ecx; add esp,4; ret
