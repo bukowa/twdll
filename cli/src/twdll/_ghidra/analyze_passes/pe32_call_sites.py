@@ -195,6 +195,7 @@ class _FunctionWalk:
         corrected_pops: Mapping[int, int],
         *,
         trust_late_cleanup: bool,
+        pop_is_cleanup: bool,
     ) -> None:
         self._entry = entry
         self._code = code
@@ -202,6 +203,7 @@ class _FunctionWalk:
         self._known = known
         self._corrected_pops = corrected_pops
         self._trust_late_cleanup = trust_late_cleanup
+        self._pop_is_cleanup = pop_is_cleanup
         self._origins = itertools.count(_FIRST_UNIQUE_ORIGIN)
         self._loaded_from: dict[int, Value] = {}
         self._pops: dict[int, int] = {}
@@ -268,10 +270,7 @@ class _FunctionWalk:
                     break
         if not returns:
             raise _UnbalancedStackError
-        for earlier_call, later_call in meeting_calls:
-            if earlier_call in self._calls and later_call in self._calls:
-                is_float = self._calls[earlier_call].returns_float
-                self._calls[later_call] = replace(self._calls[later_call], returns_float=is_float)
+        self._share_float_results(meeting_calls)
         return ProvenFunction(
             indirect_calls=self._calls,
             tail_calls=self._tail_calls,
@@ -282,6 +281,19 @@ class _FunctionWalk:
             results=self._results,
             returned_bytes=self._returned_bytes(),
         )
+
+    def _share_float_results(self, meeting_calls: Sequence[tuple[int | None, int | None]]) -> None:
+        """Mark both calls of a pair when one of them returns a float, across chains of pairs."""
+        pairs = [(a, b) for a, b in meeting_calls if a in self._calls and b in self._calls]
+        progress = True
+        while progress:
+            progress = False
+            for pair in pairs:
+                calls = [self._calls[address] for address in pair]
+                if calls[0].returns_float != calls[1].returns_float:
+                    for address, call in zip(pair, calls, strict=True):
+                        self._calls[address] = replace(call, returns_float=True)
+                    progress = True
 
     def _note_inputs(self, path: _Path, insn: Instruction, used: Sequence[UsedRegister]) -> None:
         """Record what the instruction uses of the ECX and stack arguments this function got."""
@@ -509,7 +521,22 @@ class _FunctionWalk:
             raise _PopsFewerError(call, self._pops[call] - missing)
 
     def _cleanup_after(self, address: int) -> int:
-        """Return `N` of an `add esp,N` that directly follows, before other stack use."""
+        """Return `N` of an `add esp,N` that directly follows, before other stack use.
+
+        `pop ecx` is a shorter `add esp,4`. It can just as well remove a local variable after the
+        callee has popped its arguments, so it only counts where nothing else balances the stack.
+        """
+        popped = 0
+        while (
+            self._pop_is_cleanup
+            and (insn := self._code.get(address)) is not None
+            and insn.mnemonic == Mnemonic.POP
+            and insn.op0_register == Register.ECX
+        ):
+            popped += SLOT_BYTES
+            address = int(insn.next_ip32)
+        if popped:
+            return popped
         for _ in range(_CLEANUP_WINDOW):
             insn = self._code.get(address)
             if insn is None or insn.flow_control != FlowControl.NEXT:
@@ -721,7 +748,7 @@ def prove_function(
     exit. Calls of imported functions are left out, because Ghidra knows their types, unless the
     code calls them through a register: there Ghidra finds the target too late.
     """
-    for trust_late_cleanup in (False, True):
+    for pop_is_cleanup, trust_late_cleanup in itertools.product((False, True), repeat=2):
         corrected_pops: dict[int, int] = {}
         for _ in range(_MAX_CORRECTIONS):
             walk = _FunctionWalk(
@@ -731,6 +758,7 @@ def prove_function(
                 known,
                 corrected_pops,
                 trust_late_cleanup=trust_late_cleanup,
+                pop_is_cleanup=pop_is_cleanup,
             )
             try:
                 return walk.run()

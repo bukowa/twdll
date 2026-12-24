@@ -1350,6 +1350,12 @@ def _prove_calls(code: str) -> list[IndirectCall]:
         # A local object whose method table was stored just before: sub esp,8; mov [esp],0x3000;
         # push 1; lea ecx,[esp+4]; mov eax,[esp+4]; call [eax]; add esp,8; ret
         (
+        # push 1; call eax; pop ecx: the short form of the same
+        ("6a01ffd059c3", IndirectCall(False, 4, caller_cleans_up=True)),
+        # push 1; push 2; call eax; pop ecx; pop ecx
+        ("6a016a02ffd05959c3", IndirectCall(False, 8, caller_cleans_up=True)),
+        # push ecx; push 1; call eax; pop ecx: here `pop ecx` removes a local variable
+        ("516a01ffd059c3", IndirectCall(False, 4)),
             "83ec08c70424003000006a018d4c24048b442404ff1083c408c3",
             IndirectCall(True, 4, has_known_table=True),
         ),
@@ -1398,6 +1404,20 @@ def test_prove_function_shares_a_float_result_where_paths_meet() -> None:
 
 
 @pytest.mark.parametrize(
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        # je; call [eax+12]; ret; call [eax+8]; je; jmp to that ret; fstp st0; ret
+        "7404ff500cc3ff50087402ebf8ddd8c3",
+        # The same with the first branch reversed, so the paths are followed in the other order.
+        "7508ff50087406ddd8c3ff500cc3",
+    ],
+)
+def test_prove_function_shares_a_float_result_in_any_order(code: str) -> None:
+    calls = _prove_calls(code)
+    assert calls == [IndirectCall(False, 0, returns_float=True)] * 2
     ("code", "reads_ecx", "argument_bytes", "only_pointed_at"),
     [
         # `this` is only stored: sub esp,4; mov [esp],ecx; add esp,4; ret
