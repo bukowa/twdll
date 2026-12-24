@@ -788,7 +788,7 @@ class _SignatureStore:
             return "float_registers"
         decompiled = self._decompile(function)
         if decompiled is None:
-            return "not_decompiled"
+            raise RuntimeError("Ghidra cannot decompile it")
         proven = self._evidence.proven.get(address)
         signature = choose_signature(
             decompiled.parameters,

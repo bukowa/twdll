@@ -806,6 +806,12 @@ def analyze_command(
             else f"[green]analyzed[/] ({item.duration_seconds:.2f}s)"
         )
         _console.print(f"{item.binary.value}: {state} -> {item.project_path}")
+        for stats in item.passes:
+            errors = sum(count for _, count in stats.error_counts)
+            counts = ", ".join(f"{name} {count:,}" for name, count in stats.counts)
+            _console.print(f"  {stats.pass_name}: {errors} errors ({counts})")
+            for sample in stats.sample_errors:
+                _console.print(f"    {sample}", markup=False)
     _console.print(
         f"\n[bold cyan]Next step:[/] run [bold]{_cli_cmd(ctx.host_os)} extract[/] "
         "to build the SQLite Knowledge Bases."

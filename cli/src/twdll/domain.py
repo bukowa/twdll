@@ -587,6 +587,7 @@ class AnalyzeTargetResult:
     analyzed: bool
     skipped: bool
     duration_seconds: float = 0.0
+    passes: tuple[PassStats, ...] = ()
 
 
 @dataclass(frozen=True)

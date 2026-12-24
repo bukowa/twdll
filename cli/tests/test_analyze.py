@@ -63,6 +63,7 @@ from twdll.domain import (
     BinaryName,
     FileSuffix,
     HostOS,
+    PassStats,
     ToolchainConfig,
     WorkspaceConfig,
     WorkspaceContext,
@@ -464,6 +465,43 @@ def test_analyze_force_rebuilds_and_cli_error_handling(
 def test_analyze_failure_preserves_prior_working_project(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("errors", "is_saved"), [(1, True), (2, False)])
+def test_analyze_shows_errors_of_a_pass_and_refuses_too_many(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, errors: int, is_saved: bool
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    _stage_binary(ctx, BinaryName.ATTILA_LINUX_64)
+    _install_fake_pyghidra(monkeypatch, analyzed_state=True)
+
+    def _pass(_program: object) -> PassStats:
+        stats = StatsCollector(AnalyzePassName.PE32_SIGNATURES)
+        stats.inc("thiscall", 1000 - errors)
+        for _ in range(errors):
+            stats.record_error("store_signature", "10424c30", ValueError("no such type"))
+        return stats.freeze()
+
+    monkeypatch.setitem(ANALYZE_PASSES, BinaryName.ATTILA_LINUX_64, (_pass,))
+    monkeypatch.chdir(tmp_path)
+    toolchain = ctx.config.toolchain
+    res = CliRunner().invoke(
+        app,
+        [
+            "--ghidra-dir",
+            str(toolchain.ghidra_dir),
+            "--java-home",
+            str(toolchain.java_home),
+            "analyze",
+        ],
+    )
+    assert (res.exit_code == 0) == is_saved
+    assert ctx.paths.analyze_meta_path(BinaryName.ATTILA_LINUX_64).is_file() == is_saved
+    assert "10424c30: ValueError: no such type" in res.output
+    if is_saved:
+        assert "pe32_signatures: 1 errors (thiscall 999)" in res.output
+    else:
+        assert "pe32_signatures: 2 of 1000 steps failed" in res.output
+
+
 ) -> None:
     ctx = _make_ctx(tmp_path)
     _stage_binary(ctx, BinaryName.ATTILA_LINUX_64)

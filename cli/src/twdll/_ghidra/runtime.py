@@ -38,10 +38,13 @@ _MAX_DETERMINATE_TOTAL = 100_000_000
 _GIB = 1024 * 1024 * 1024
 _LOW_RAM_THRESHOLD_BYTES = 16 * _GIB
 MAX_DECOMPILE_WORKERS = 8
-# The analysis leaves out a function that is not decompiled in time and does not report it. The
+# The analysis leaves out a function that is not decompiled in time and counts it as an error. The
 # slowest function known needs 7 minutes on a busy Ryzen 9 5900X: the limit only stops one that
 # would never end, so the result does not depend on how fast or how busy the computer is.
 ANALYSIS_DECOMPILE_TIMEOUT_SECONDS = 1800
+# A few functions may fail without harm. More than one step in a thousand means that the pass itself
+# is broken, for example by an update of Ghidra.
+_MAX_ERROR_SHARE = 0.001
 
 _PROGRAM_DWARF_TYPES: dict[int, tuple[dict[int, Any], dict[int, DwarfTypeRow]]] = {}
 
@@ -501,6 +504,18 @@ class StatsCollector:
         )
 
 
+def require_few_errors(stats: PassStats) -> None:
+    """Raise when a pass failed so often that its result must not replace an earlier project."""
+    errors = sum(count for _, count in stats.error_counts)
+    handled = errors + sum(count for _, count in stats.counts)
+    if errors > handled * _MAX_ERROR_SHARE:
+        samples = "".join(f"\n  {sample}" for sample in stats.sample_errors)
+        raise RuntimeError(
+            f"{stats.pass_name}: {errors} of {handled} steps failed, "
+            f"the project was not saved{samples}"
+        )
+
+
 def build_injection_report(
     pass1: PassStats,
     pass2: PassStats,
@@ -700,7 +715,9 @@ def analyze_and_save_project(
                 opts.configure_program(program)
             pyg.analyze(program, monitor=monitor)
             for pass_fn in opts.passes:
-                pass_stats.append(pass_fn(program))
+                stats = pass_fn(program)
+                require_few_errors(stats)
+                pass_stats.append(stats)
             monitor.setMessage("Saving project...")
             program.save("twdll initial analysis", monitor)
     return tuple(pass_stats)
