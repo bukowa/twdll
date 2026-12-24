@@ -1,13 +1,13 @@
 # True Call Arguments in the Windows Databases — Plan
 
-* **Status:** The new databases are installed (2026-12-23). An independent audit confirms the arguments and found other
-  errors. The code for returned values (step 7) and `twdll asm` (step 8) is ready; the installed databases do not have
-  step 7 yet, that needs a new run (step 9, in progress). Steps 10 and 11 are proposals and need the user's "ok".
+* **Status:** Steps 1 to 9 are done (2026-12-24). All four databases come from an empty clone of the committed code and
+  are installed on the laptop and the remote PC. An independent audit (step 6) and a blind review (step 9) checked the
+  text; what is still wrong is under "Known limits". Steps 10 and 11 are proposals and need the user's "ok".
 * **Scope:** pseudocode of `attila_windows_32`, `rome2_windows_32`, `tob_windows_32`.
 * **Evidence:** `.twdll/research/2026-12-22-windows-kb/` (local): `reports/` the research, `review/` the review of this
   plan, `step1/` and `step2/` the measurements, `step2/ida/` the comparison with IDA Pro, `fromzero/` the runs of all
   three games. The audit: `.twdll/research/2026-12-23-audit/report.md`. The tests of step 7:
-  `.twdll/research/2026-12-23-results/`.
+  `.twdll/research/2026-12-23-results/`. The comparison of step 9: `.twdll/research/2026-12-24-review/result.md`.
 
 ## Goal
 
@@ -136,7 +136,7 @@ number, or makes any category worse, is taken out again.
   Our own count of the second and third row, with stricter rules: 4,830 and 4,354 (Rome II, Thrones), 440 / 362 / 456.
   The first, third and fifth kind were in the old Attila database too. The fourth is new: our step 2 caused it. The
   comparison in step 4 could not see the first two, because it only looks at arguments.
-- [x] **7. Returned values** (2026-12-23, tested on a copy of the Attila project; not in the installed databases yet).
+- [x] **7. Returned values** (2026-12-23, tested on a copy of the Attila project; in the databases since step 9).
   - *Cause:* the decompiler decides the return type of each function alone. A function that ends with the result of
     another one looks like `void`, and a `bool` looks like 4 bytes, of which three are garbage.
   - *Rule:* two proofs in the machine code; the larger one is the size of the result.
@@ -184,10 +184,10 @@ number, or makes any category worse, is taken out again.
   - *Proof:* the instructions it finds have the size that Ghidra knows for the function in 5,998 of 6,000 random
     functions of Attila and 5,989 of 6,000 of `attila_linux_64`. The two others in Attila share code with another
     function, which Ghidra counts only once.
-- [ ] **9. All four databases from a fresh clone (agreed 2026-12-23).** Clone, `twdll init`, `analyze`, `extract` on
-  the remote PC in a new directory, compare with the installed ones, then replace them. The three Windows databases were
-  built from a copy of the files before the commit, and their commit number was added by hand afterwards.
-  `attila_linux_64` comes from code with changes that were never committed (`b024c43…-dirty`).
+- [x] **9. All four databases from a fresh clone** (agreed 2026-12-23, done 2026-12-24). Clone, `twdll init`, `analyze`,
+  `extract` on the remote PC in a new directory, compare with the installed ones, then replace them. The three Windows
+  databases before it were built from a copy of the files before the commit, and their commit number was added by hand
+  afterwards. `attila_linux_64` came from code with changes that were never committed (`b024c43…-dirty`).
   - *First build* (commit `1369ab3`, all three games analyzed at the same time): in Attila only the types of step 7 differ.
     It has the same functions, calls and imports, the check of the arguments gives 0.18% as before, and the results are as
     good as in the test. Three mistakes showed up, because the result depended on how busy the computer was:
@@ -200,15 +200,31 @@ number, or makes any category worse, is taken out again.
       idle computer. On the busy one it lost its `switch` and with it 32,368 of its 32,609 bytes.
   - *Fix:* the three steps that decompile during the analysis (Ghidra's `Decompiler Switch Analysis` and
     `Call Convention ID`, and our signatures) wait up to 30 minutes for a function; the slowest known needs 7. A function
-    that fails gets a second attempt, in the analysis and in the extraction. For Linux the limit is 10 minutes:
-    only `DEBUG_FRONT_END_UI::draw`, a debug screen, is not done by then.
+    that fails gets a second attempt, in the analysis and in the extraction. For Linux the limit is 10 minutes.
   - *Second build* (`90a80f4`, only the games, on a PC so busy that the analysis took 112 minutes instead of 56): the three
     functions are whole and every function has a text. Attila and Thrones have the same functions as the installed
     databases. Rome II has four fewer: they were pieces of `0x10fdfb30`, which the installed database shows cut into five
     parts because of the same 60 seconds.
-  - *The build that counts* (agreed 2026-12-24): an empty directory and only the commands of a new user, `git clone`,
-    `twdll init`, `twdll analyze`, `twdll extract`, for all four databases. The builds before it got the paths of the game
-    files by hand and were started by a script. Only afterwards scripts compare the new databases with the installed ones.
+  - *The build that counts* (`80d757b`, 2026-12-24, 3 hours and 19 minutes): an empty directory and only the commands of a
+    new user, `git clone`, `twdll init`, `twdll analyze`, `twdll extract`, for all four databases. The builds before it got
+    the paths of the game files by hand and were started by a script. Every command ended without an error, and
+    `./tools/check extract` passes for all four. `init` ran with `--no-build-toolchain`: the C++ tools, which only mods
+    need, are not part of this test.
+  - *The three games* are identical to the second build. Compared with the databases before this work, and with the
+    machine code as judge, 21,680 / 17,769 / 20,627 functions became right and 11 / 11 / 13 the other way round. Of the 11
+    in Attila, seven are mistakes of the comparison (it cannot read a result type like `undefined1 (*) [16]` or the
+    character `'('`), and four leave out arguments that the called function never reads (`0x109246f0`).
+  - *Attila against the source:* 58,042 direct calls became right and 82 wrong, 3,289 results became right and 34 wrong. 17
+    of the 34 are `void` only in the source.
+  - *Linux* is the same database. Of 168,415 functions 190 have another text, and in 174 of them only the comment above the
+    function differs. Two databases that were both built before this work differ in 180. In the other tables only the
+    rows of `DEBUG_FRONT_END_UI::draw` (`0x2797200`) changed: it needs more than 60 seconds for its `switch` and now has
+    89,376 of its 101,505 bytes, before 6,337.
+  - *Blind review:* three small models compared pairs of texts in random order and did not know which one was new. Of 38
+    pairs from the games the new text was better in 28, the same in 8 and worse in 2; read by hand, these two are right as
+    well (`0x10f60130`, `0x10f18770` in Thrones: the caller uses the result). They found 7 of 8 mistakes planted as a test.
+  - *Installed* (2026-12-24) on the laptop and the remote PC, with the Ghidra projects. Every file has the same SHA-256 on
+    both.
 - [ ] **10. Misleading names (proposal).** The linker keeps one copy of functions with the same code, so a tiny exported
   function stands for many others. It loses the exported name and types in `functions` and in the text; `symbols` keeps
   the export.
@@ -283,6 +299,11 @@ the pass before.
 - Functions with a `switch` that Ghidra does not recover (5 / 3 / 6), other custom register conventions (about two small
   library functions per game), data-to-data xrefs, short strings.
 - Parameters of one method are numbered from `param_1` or from `param_2`, depending on whether `this` counts.
+- `CHARACTER::position` (Attila `0x107e4550`, Thrones `0x107ce5a0`) hands `this` on without touching it, so its 537 and
+  541 calls do not show the character.
+- The text of `attila_linux_64` depends a little on the order of the functions, because the decompiler keeps the types of
+  the earlier ones (step 3). In 5 to 8 functions the virtual call `ACTION::target()` shows a hidden pointer that does not
+  exist, and about 90 functions lack the comment with their full name.
 
 ## For the next topic: Linux names and types
 

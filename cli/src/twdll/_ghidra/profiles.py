@@ -33,8 +33,8 @@ _ATTILA_LINUX_64_PROFILE = AnalyzerProfile(
         ("Stack", False),
         ("Variadic Function Signature Override", False),
         ("Non-Returning Functions - Discovered", False),
-        # `parse_objective` needs 38 s on a Ryzen 9 5900X that does nothing else. A longer limit
-        # only adds waiting for `DEBUG_FRONT_END_UI::draw`, which is not done after 10 minutes.
+        # Within Ghidra's 60 s `DEBUG_FRONT_END_UI::draw` does not get its `switch`, and on a busy
+        # computer neither does `parse_objective` (38 s on an idle Ryzen 9 5900X).
         (_SWITCH_TIME_LIMIT, 600),
     ),
 )
