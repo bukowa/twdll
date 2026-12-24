@@ -238,6 +238,9 @@ def test_analyze_fresh_and_skip_when_analyzed(
         "Non-Returning Functions - Discovered",
     ):
         set_bool.assert_any_call(opt_name, False)
+    programs[0].getOptions.return_value.setInt.assert_called_once_with(
+        "Decompiler Switch Analysis.Analysis Decompiler Timeout (sec)", 600
+    )
     programs[0].endTransaction.assert_called_once_with(7, True)
 
     second = analyze(ctx)

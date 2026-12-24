@@ -16,6 +16,9 @@ class AnalyzerProfile:
     analyzer_options: tuple[tuple[str, bool | int], ...] = ()
 
 
+# Without its switches a giant function loses code or falls apart into pieces.
+_SWITCH_TIME_LIMIT = "Decompiler Switch Analysis.Analysis Decompiler Timeout (sec)"
+
 _ATTILA_LINUX_64_PROFILE = AnalyzerProfile(
     description="Configure attila_linux_64 low-RAM external-DWARF analyzers",
     loader_args=(("-loader-includeOtherBlocks", "false"),),
@@ -30,6 +33,9 @@ _ATTILA_LINUX_64_PROFILE = AnalyzerProfile(
         ("Stack", False),
         ("Variadic Function Signature Override", False),
         ("Non-Returning Functions - Discovered", False),
+        # `parse_objective` needs 38 s on a Ryzen 9 5900X that does nothing else. A longer limit
+        # only adds waiting for `DEBUG_FRONT_END_UI::draw`, which is not done after 10 minutes.
+        (_SWITCH_TIME_LIMIT, 600),
     ),
 )
 
@@ -39,11 +45,7 @@ _WINDOWS_32_PROFILE = AnalyzerProfile(
         # It describes printf-style calls without a calling convention: the decompiler then
         # misreads the stack in the rest of the calling function.
         ("Variadic Function Signature Override", False),
-        # Without its switches a giant function falls apart into pieces.
-        (
-            "Decompiler Switch Analysis.Analysis Decompiler Timeout (sec)",
-            runtime.ANALYSIS_DECOMPILE_TIMEOUT_SECONDS,
-        ),
+        (_SWITCH_TIME_LIMIT, runtime.ANALYSIS_DECOMPILE_TIMEOUT_SECONDS),
         (
             "Call Convention ID.Analysis Decompiler Timeout (sec)",
             runtime.ANALYSIS_DECOMPILE_TIMEOUT_SECONDS,

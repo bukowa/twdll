@@ -63,10 +63,15 @@ number, or makes any category worse, is taken out again.
     their last argument. Only names from Linux can add that.
 - [x] **3. Text that depends only on the function.** The extraction kept the cache of the native decompiler between
   functions to save time. Types of global variables found in one function leaked into the next ones, and plain numbers
-  became addresses: `if (uVar5 < (int)&uRam00000000 + 3U)` instead of `if (uVar5 < 3)` (`0x101fbcc0`). It now uses
-  Ghidra's own call, which empties the cache.
+  became addresses: `if (uVar5 < (int)&uRam00000000 + 3U)` instead of `if (uVar5 < 3)` (`0x101fbcc0`). For the games it
+  now uses Ghidra's own call, which empties the cache.
   - *Result:* the text of 4,884 functions changed, the false addresses are gone from 324. Same speed (18.9 s and 18.6 s
     for 5,112 functions), and the same text for any order and number of workers.
+  - *Linux keeps the cache* (corrected on 2026-12-24). The first version emptied it for `attila_linux_64` as well, and
+    only the games were measured. 95% of the Linux functions use class types, and one class leads to up to thousands of
+    others. Loaded again for every function, they turned 10 ms for a typical function into 935 ms, and half an hour for
+    the whole database into about nine. The code of 9,004 functions is the same both ways, except for the order of the
+    lines in three.
   - Lines end with `\n` on every host. Databases written on Windows had `\r\n`.
 - [x] **4. All three games from zero on the remote PC.** After each run the text of every function was compared with
   its machine code. That showed more causes of wrong text; they are fixed, and the numbers below are from the last run,
@@ -185,15 +190,25 @@ number, or makes any category worse, is taken out again.
   `attila_linux_64` comes from code with changes that were never committed (`b024c43…-dirty`).
   - *First build* (commit `1369ab3`, all three games analyzed at the same time): in Attila only the types of step 7 differ.
     It has the same functions, calls and imports, the check of the arguments gives 0.18% as before, and the results are as
-    good as in the test. Two mistakes showed up, because the result depended on how busy the computer was:
+    good as in the test. Three mistakes showed up, because the result depended on how busy the computer was:
     - *Rome II:* Ghidra gives a function 60 seconds, and `0x10ec27d0` needs 70 on a busy computer. Without its `switch`
       it fell apart: 48 pieces became functions of their own, and 3 pieces of `0x10fe4e90`. Ghidra does not report a
       function that is late.
     - *Thrones:* `0x101af790` had no text. Two threads read the same string at the same moment and Ghidra threw an
       exception. Decompiled again, it was fine three times out of three.
+    - *Linux:* `EMPIRECAMPAIGN::CAMPAIGN_MISSION_OBJECTIVE::parse_objective` (`0x1170730`) needs 38 of the 60 seconds on an
+      idle computer. On the busy one it lost its `switch` and with it 32,368 of its 32,609 bytes.
   - *Fix:* the three steps that decompile during the analysis (Ghidra's `Decompiler Switch Analysis` and
     `Call Convention ID`, and our signatures) wait up to 30 minutes for a function; the slowest known needs 7. A function
-    that fails gets a second attempt, in the analysis and in the extraction.
+    that fails gets a second attempt, in the analysis and in the extraction. For Linux the limit is 10 minutes:
+    only `DEBUG_FRONT_END_UI::draw`, a debug screen, is not done by then.
+  - *Second build* (`90a80f4`, only the games, on a PC so busy that the analysis took 112 minutes instead of 56): the three
+    functions are whole and every function has a text. Attila and Thrones have the same functions as the installed
+    databases. Rome II has four fewer: they were pieces of `0x10fdfb30`, which the installed database shows cut into five
+    parts because of the same 60 seconds.
+  - *The build that counts* (agreed 2026-12-24): an empty directory and only the commands of a new user, `git clone`,
+    `twdll init`, `twdll analyze`, `twdll extract`, for all four databases. The builds before it got the paths of the game
+    files by hand and were started by a script. Only afterwards scripts compare the new databases with the installed ones.
 - [ ] **10. Misleading names (proposal).** The linker keeps one copy of functions with the same code, so a tiny exported
   function stands for many others. It loses the exported name and types in `functions` and in the text; `symbols` keeps
   the export.

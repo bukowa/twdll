@@ -63,6 +63,9 @@ def _run_pseudocode_linux_64(
         max_payload_mb=max_payload_mb,
         decompile_timeout=decompile_timeout,
         min_retry_timeout=_LINUX_64_MIN_RETRY_TIMEOUT,
+        # 95% of the functions use class types, and one class leads to up to thousands of others.
+        # Loading them again for each function takes 1 s, the function itself 10 ms.
+        keep_native_cache=True,
     )
 
 

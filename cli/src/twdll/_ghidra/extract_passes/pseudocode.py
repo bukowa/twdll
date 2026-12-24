@@ -42,6 +42,60 @@ class DecompileOptions:
     recycle_every: int = 2000
     max_workers: int = 1
     max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB
+    # Ghidra makes the native decompiler forget everything after each function. Keeping it saves
+    # loading the class types again, but the types of global variables carry over to the functions
+    # that follow as well. In the Windows games that gives wrong text.
+    keep_native_cache: bool = False
+
+
+class _CacheKeepingDecompiler:
+    """`DecompInterface.decompileFunction` without the `flushCache()` that it ends with.
+
+    Ghidra has no option for this, so the same private steps are called through reflection.
+    """
+
+    def __init__(self) -> None:
+        interface = runtime.jclass("ghidra.app.decompiler.DecompInterface").class_
+        address = runtime.jclass("ghidra.program.model.address.Address")
+        self._setup_encoding = interface.getDeclaredMethod("setupEncodeDecode", [address])
+        self._verify_process = interface.getDeclaredMethod("verifyProcess", [])
+        self._callback = interface.getDeclaredField("decompCallback")
+        self._process = interface.getDeclaredField("decompProcess")
+        for member in (self._setup_encoding, self._verify_process, self._callback, self._process):
+            member.setAccessible(True)
+        self._address_xml = runtime.jclass("ghidra.program.model.pcode.AddressXML")
+        self._results = runtime.jclass("ghidra.app.decompiler.DecompileResults")
+        self._dispose_state = runtime.jclass("ghidra.app.decompiler.DecompileProcess$DisposeState")
+
+    def decompile(self, decomp: Any, gh_func: Any, timeout_seconds: int) -> Any:
+        types = decomp.getDataTypeManager()
+        types.clearTemporaryIds()
+        entry = gh_func.getEntryPoint()
+        callback = self._callback.get(decomp)
+        callback.setFunction(gh_func, entry, None)
+        encoding = self._setup_encoding.invoke(decomp, [entry])
+        self._verify_process.invoke(decomp, [])
+        encoding.mainQuery.clear()
+        self._address_xml.encode(encoding.mainQuery, entry)
+        try:
+            process = self._process.get(decomp)
+            process.sendCommandTimeout("decompileAt", timeout_seconds, encoding)
+            error = callback.getErrorMessage()
+        except Exception as exc:
+            encoding.mainResponse.clear()
+            error = f"{entry}: {exc}"
+        process = self._process.get(decomp)
+        return self._results(
+            gh_func,
+            decomp.getLanguage(),
+            decomp.getCompilerSpec(),
+            types,
+            error,
+            encoding.mainResponse,
+            self._dispose_state.DISPOSED_ON_CANCEL
+            if process is None
+            else process.getDisposeState(),
+        )
 
 
 def _configure_decompiler_payload(decomp: Any, program: Any, max_payload_mb: int) -> None:
@@ -58,16 +112,18 @@ class _DecompileWorker:
         self,
         program: Any,
         max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB,
+        cache_keeper: _CacheKeepingDecompiler | None = None,
     ) -> None:
         self.decomp = runtime.jclass("ghidra.app.decompiler.DecompInterface")()
         self.monitor = runtime.jclass("ghidra.util.task.TaskMonitorAdapter")(True)
         _configure_decompiler_payload(self.decomp, program, max_payload_mb)
         self.decomp.openProgram(program)
+        self._cache_keeper = cache_keeper
         self.count = 0
 
     def decompile_function(self, gh_func: Any, timeout_seconds: int) -> Any:
-        # This call also empties the cache of the native decompiler. Keeping the cache saves no time
-        # and carries the types of global variables over into the functions that follow.
+        if self._cache_keeper is not None:
+            return self._cache_keeper.decompile(self.decomp, gh_func, timeout_seconds)
         return self.decomp.decompileFunction(gh_func, timeout_seconds, self.monitor)
 
     def cancel(self) -> None:
@@ -112,6 +168,7 @@ class _WorkerPoolState:
     ) -> None:
         self._program = program
         self._options = options
+        self._cache_keeper = _CacheKeepingDecompiler() if options.keep_native_cache else None
         self._addr_space = program.getAddressFactory().getDefaultAddressSpace()
         self._memory = program.getMemory()
         self._fm = program.getFunctionManager()
@@ -123,7 +180,9 @@ class _WorkerPoolState:
     def _get_worker(self) -> _DecompileWorker:
         worker: _DecompileWorker | None = getattr(self._local, "worker", None)
         if worker is None:
-            worker = _DecompileWorker(self._program, self._options.max_payload_mb)
+            worker = _DecompileWorker(
+                self._program, self._options.max_payload_mb, self._cache_keeper
+            )
             self._local.worker = worker
             with self._lock:
                 self._workers.append(worker)
@@ -327,6 +386,7 @@ def run_pseudocode(
     max_payload_mb: int = _MIN_DECOMPILE_PAYLOAD_MB,
     decompile_timeout: int = 30,
     min_retry_timeout: int = _DEFAULT_RETRY_TIMEOUT_SECONDS,
+    keep_native_cache: bool = False,
 ) -> PassStats:
     """Extract decompiled pseudocode for all staged `functions` rows into `writer`."""
     stats = runtime.StatsCollector(ExtractPassName.PSEUDOCODE)
@@ -342,6 +402,7 @@ def run_pseudocode(
         recycle_every=2000,
         max_workers=workers,
         max_payload_mb=max_payload_mb,
+        keep_native_cache=keep_native_cache,
     )
     ok_cnt, timeout_cnt, err_cnt, skip_cnt = _write_pseudocode_stream(
         iter_pseudocode(program, func_addrs, options),

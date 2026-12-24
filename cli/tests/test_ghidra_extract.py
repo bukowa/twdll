@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -16,7 +17,7 @@ from twdll._ghidra.enrich_passes.dwarf_layouts import (
     _unwrap_global_element,
 )
 from twdll._ghidra.enrich_passes.dwarf_types import map_primitive
-from twdll._ghidra.extract_passes import iter_symbols
+from twdll._ghidra.extract_passes import EXTRACT_PASSES, iter_symbols
 from twdll._ghidra.extract_passes import pseudocode as pseudocode_mod
 from twdll._ghidra.runtime import (
     MAX_DECOMPILE_WORKERS,
@@ -31,6 +32,7 @@ from twdll._ghidra.runtime import (
 )
 from twdll.domain import (
     Address,
+    BinaryName,
     DecompileStatus,
     DwarfFunctionRow,
     DwarfInheritanceRow,
@@ -313,6 +315,68 @@ def test_worker_decompiles_with_the_call_that_empties_the_native_cache(
 
     worker.decomp.decompileFunction.assert_called_once_with(function, 30, worker.monitor)
     assert result is worker.decomp.decompileFunction.return_value
+
+
+@pytest.mark.parametrize("error", [None, "process: timeout"])
+def test_worker_that_keeps_the_native_cache_never_calls_what_empties_it(
+    monkeypatch: pytest.MonkeyPatch, error: str | None
+) -> None:
+    java: defaultdict[str, MagicMock] = defaultdict(MagicMock)
+    monkeypatch.setattr(
+        pseudocode_mod.runtime, "jclass", lambda name: java[name.rpartition(".")[2]]
+    )
+    private = java["DecompInterface"].class_
+    encoding = private.getDeclaredMethod.return_value.invoke.return_value
+    process = private.getDeclaredField.return_value.get.return_value
+    process.sendCommandTimeout.side_effect = RuntimeError(error) if error else None
+    worker = pseudocode_mod._DecompileWorker(
+        MagicMock(), cache_keeper=pseudocode_mod._CacheKeepingDecompiler()
+    )
+
+    result = worker.decompile_function(MagicMock(), 30)
+
+    process.sendCommandTimeout.assert_called_once_with("decompileAt", 30, encoding)
+    worker.decomp.decompileFunction.assert_not_called()
+    worker.decomp.flushCache.assert_not_called()
+    assert result is java["DecompileResults"].return_value
+    message, response, state = java["DecompileResults"].call_args.args[4:]
+    assert response is encoding.mainResponse
+    assert response.clear.called is (error is not None)
+    assert error is None or error in message
+    assert state is process.getDisposeState.return_value
+
+
+def test_a_ghidra_without_the_private_steps_stops_the_extraction_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    java = MagicMock()
+    java.class_.getDeclaredMethod.side_effect = RuntimeError("NoSuchMethodException")
+    monkeypatch.setattr(pseudocode_mod.runtime, "jclass", lambda _name: java)
+    options = pseudocode_mod.DecompileOptions(keep_native_cache=True)
+
+    with pytest.raises(RuntimeError, match="NoSuchMethodException"):
+        next(pseudocode_mod.iter_pseudocode(MagicMock(), [Address(0x1000)], options))
+
+
+@pytest.mark.parametrize("binary", BinaryName)
+def test_only_linux_keeps_the_native_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binary: BinaryName
+) -> None:
+    seen_options: list[pseudocode_mod.DecompileOptions] = []
+
+    def _fake_iter(
+        _program: object, _addrs: object, options: pseudocode_mod.DecompileOptions
+    ) -> list[object]:
+        seen_options.append(options)
+        return []
+
+    monkeypatch.setattr(pseudocode_mod, "iter_pseudocode", _fake_iter)
+    writer = MagicMock()
+    writer.load_function_addresses.return_value = []
+
+    EXTRACT_PASSES[binary][-1](MagicMock(), writer, WorkspaceContext.from_root(tmp_path))
+
+    assert seen_options[0].keep_native_cache is (binary is BinaryName.ATTILA_LINUX_64)
 
 
 def test_pseudocode_lines_end_the_same_on_every_host() -> None:
