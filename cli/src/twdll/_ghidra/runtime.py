@@ -43,8 +43,8 @@ MAX_DECOMPILE_WORKERS = 8
 # would never end, so the result does not depend on how fast or how busy the computer is.
 ANALYSIS_DECOMPILE_TIMEOUT_SECONDS = 1800
 # A few functions may fail without harm. More than one step in a thousand means that the pass itself
-# is broken, for example by an update of Ghidra.
-_MAX_ERROR_SHARE = 0.001
+# is broken, for example by an update of Ghidra. `twdll extract` refuses a database in the same way.
+MAX_ERROR_SHARE = 0.001
 
 _PROGRAM_DWARF_TYPES: dict[int, tuple[dict[int, Any], dict[int, DwarfTypeRow]]] = {}
 
@@ -508,7 +508,7 @@ def require_few_errors(stats: PassStats) -> None:
     """Raise when a pass failed so often that its result must not replace an earlier project."""
     errors = sum(count for _, count in stats.error_counts)
     handled = errors + sum(count for _, count in stats.counts)
-    if errors > handled * _MAX_ERROR_SHARE:
+    if errors > handled * MAX_ERROR_SHARE:
         samples = "".join(f"\n  {sample}" for sample in stats.sample_errors)
         raise RuntimeError(
             f"{stats.pass_name}: {errors} of {handled} steps failed, "

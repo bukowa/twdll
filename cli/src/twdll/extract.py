@@ -16,6 +16,7 @@ from twdll import database
 from twdll._ghidra import (
     ENRICH_PASSES,
     EXTRACT_PASSES,
+    MAX_ERROR_SHARE,
     build_injection_report_from_passes,
     collect_program_function_addresses,
     ghidra_temp_dir,
@@ -376,10 +377,17 @@ def _extract_single_binary(
                     f"{core_functions_cnt} core functions; staging DB was not promoted."
                 )
                 raise RuntimeError(msg)
-            if funcs_total > 0 and ok_cnt == 0:
+            failed_cnt = timeout_cnt + err_cnt
+            if funcs_total > 0 and (ok_cnt == 0 or failed_cnt > funcs_total * MAX_ERROR_SHARE):
+                reasons = "".join(
+                    f"\n  {count}x {message}"
+                    for count, message in database.common_decompile_errors(staging_path)
+                )
                 msg = (
-                    f"Extraction failed for {binary.value}: 0/{funcs_total} functions decompiled "
-                    f"(timeout={timeout_cnt}, error={err_cnt}); staging DB was not promoted."
+                    f"Extraction failed for {binary.value}: "
+                    f"{funcs_total - ok_cnt} of {funcs_total} functions have no text "
+                    f"(timeout={timeout_cnt}, error={err_cnt}); "
+                    f"the database was not saved, an earlier one stays{reasons}"
                 )
                 raise RuntimeError(msg)
 

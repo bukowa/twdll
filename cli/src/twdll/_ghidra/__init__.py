@@ -11,6 +11,7 @@ from twdll._ghidra.profiles import (
     apply_analyzer_profile,
 )
 from twdll._ghidra.runtime import (
+    MAX_ERROR_SHARE,
     AnalyzeSessionOptions,
     analyze_and_save_project,
     build_injection_report_from_passes,
@@ -31,6 +32,7 @@ __all__ = [
     "ANALYZE_PASSES",
     "ENRICH_PASSES",
     "EXTRACT_PASSES",
+    "MAX_ERROR_SHARE",
     "AnalyzePass",
     "AnalyzeSessionOptions",
     "AnalyzerProfile",

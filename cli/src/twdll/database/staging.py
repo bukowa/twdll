@@ -678,6 +678,16 @@ def _verify_foreign_keys(conn: sqlite3.Connection, staging_path: Path) -> None:
         raise RuntimeError(msg)
 
 
+def common_decompile_errors(staging_path: Path, limit: int = 3) -> list[tuple[int, str]]:
+    """Return the most frequent reasons why functions have no text, each with its count."""
+    with closing(sqlite3.connect(staging_path)) as conn:
+        return conn.execute(
+            "SELECT COUNT(*), error_message FROM pseudocode WHERE status IN ('timeout', 'error') "
+            "GROUP BY error_message ORDER BY COUNT(*) DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+
 def finalize_extract_staging_db(
     staging_path: Path,
     final_path: Path,
