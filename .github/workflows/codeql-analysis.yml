@@ -9,17 +9,13 @@ on:
     - cron: '0 0 * * 0' # Weekly on Sundays at midnight
 
 jobs:
-  analyze:
-    name: Analyze
-    runs-on: windows-latest
+  trivy:
+    name: Trivy
+    runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: read
       security-events: write
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [ 'cpp', 'actions']
     steps:
     - name: Checkout repository
       uses: actions/checkout@v6
@@ -37,6 +33,23 @@ jobs:
       if: always()
       with:
         sarif_file: 'trivy-results.sarif'
+
+  analyze:
+    name: Analyze
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [ 'cpp', 'actions']
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+      with:
+        submodules: recursive
     - name: Set up MSVC compiler
       if: matrix.language == 'cpp'
       uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
