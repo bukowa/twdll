@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -16,6 +17,7 @@ from twdll._ghidra.enrich_passes.dwarf_layouts import (
     _unwrap_global_element,
 )
 from twdll._ghidra.enrich_passes.dwarf_types import map_primitive
+from twdll._ghidra.extract_passes import EXTRACT_PASSES, iter_symbols
 from twdll._ghidra.extract_passes import pseudocode as pseudocode_mod
 from twdll._ghidra.runtime import (
     MAX_DECOMPILE_WORKERS,
@@ -30,6 +32,8 @@ from twdll._ghidra.runtime import (
 )
 from twdll.domain import (
     Address,
+    BinaryName,
+    DecompileStatus,
     DwarfFunctionRow,
     DwarfInheritanceRow,
     DwarfMemberRow,
@@ -38,7 +42,6 @@ from twdll.domain import (
     DwarfTypeRow,
     DwarfVtableEntryRow,
     HostOS,
-    ProgressEvent,
     WorkspaceContext,
 )
 
@@ -188,7 +191,7 @@ def test_unwrap_global_element_follows_wrappers_and_stops_at_pointer() -> None:
     assert not ptr_elem.is_declaration
 
 
-def test_pseudocode_cached_bridge_fallback_warns_once(
+def test_run_pseudocode_decompiles_every_function(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -250,23 +253,7 @@ def test_pseudocode_cached_bridge_fallback_warns_once(
         def cancel(self) -> None:
             return None
 
-    class _FakeDecompWithBrokenBridge:
-        def setOptions(self, _opts: object) -> None:
-            return None
-
-        def openProgram(self, _prog: object) -> None:
-            return None
-
-        def getClass(self) -> object:
-            raise RuntimeError("reflection blocked")
-
-        def decompileFunction(self, _fn: object, _timeout: int, _mon: object) -> _FakeRes:
-            return _FakeRes()
-
-        def dispose(self) -> None:
-            return None
-
-    class _FakeDecompNoGetClass:
+    class _FakeDecomp:
         def setOptions(self, _opts: object) -> None:
             return None
 
@@ -299,16 +286,7 @@ def test_pseudocode_cached_bridge_fallback_warns_once(
 
         return _jclass
 
-    # Non-Java fake lacking getClass does not trigger fallback callback.
-    no_class_calls: list[Exception] = []
-    assert (
-        pseudocode_mod._try_build_cached_bridge(_FakeDecompNoGetClass(), no_class_calls.append)
-        is None
-    )
-    assert no_class_calls == []
-
-    # Real reflection exception across multiple worker creations emits exactly one progress warning.
-    monkeypatch.setattr(pseudocode_mod.runtime, "jclass", _make_jclass(_FakeDecompWithBrokenBridge))
+    monkeypatch.setattr(pseudocode_mod.runtime, "jclass", _make_jclass(_FakeDecomp))
     monkeypatch.setattr(pseudocode_mod.runtime, "recommended_worker_count", lambda *_a: 2)
     orig_opts_cls = pseudocode_mod.DecompileOptions
 
@@ -317,19 +295,101 @@ def test_pseudocode_cached_bridge_fallback_warns_once(
         return orig_opts_cls(**kwargs)
 
     monkeypatch.setattr(pseudocode_mod, "DecompileOptions", _recycle_every_one)
-    events: list[ProgressEvent] = []
-    ctx = WorkspaceContext.from_root(tmp_path)
     stats = pseudocode_mod.run_pseudocode(
         _FakeProgram(),
         _FakeWriter(),  # type: ignore[arg-type]
-        ctx,
-        prefix="[1/1] attila_windows_32",
-        on_progress=events.append,
+        WorkspaceContext.from_root(tmp_path),
     )
     assert dict(stats.counts)["ok"] == 3
-    fallback_msgs = [e.label for e in events if "cached decompiler bridge unavailable" in e.label]
-    assert len(fallback_msgs) == 1
-    assert "reflection blocked" in fallback_msgs[0]
+
+
+def test_worker_decompiles_with_the_call_that_empties_the_native_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    java = MagicMock()
+    monkeypatch.setattr(pseudocode_mod.runtime, "jclass", lambda _name: java)
+    worker = pseudocode_mod._DecompileWorker(MagicMock())
+    function = MagicMock()
+
+    result = worker.decompile_function(function, 30)
+
+    worker.decomp.decompileFunction.assert_called_once_with(function, 30, worker.monitor)
+    assert result is worker.decomp.decompileFunction.return_value
+
+
+@pytest.mark.parametrize("error", [None, "process: timeout"])
+def test_worker_that_keeps_the_native_cache_never_calls_what_empties_it(
+    monkeypatch: pytest.MonkeyPatch, error: str | None
+) -> None:
+    java: defaultdict[str, MagicMock] = defaultdict(MagicMock)
+    monkeypatch.setattr(
+        pseudocode_mod.runtime, "jclass", lambda name: java[name.rpartition(".")[2]]
+    )
+    private = java["DecompInterface"].class_
+    encoding = private.getDeclaredMethod.return_value.invoke.return_value
+    process = private.getDeclaredField.return_value.get.return_value
+    process.sendCommandTimeout.side_effect = RuntimeError(error) if error else None
+    worker = pseudocode_mod._DecompileWorker(
+        MagicMock(), cache_keeper=pseudocode_mod._CacheKeepingDecompiler()
+    )
+
+    result = worker.decompile_function(MagicMock(), 30)
+
+    process.sendCommandTimeout.assert_called_once_with("decompileAt", 30, encoding)
+    worker.decomp.decompileFunction.assert_not_called()
+    worker.decomp.flushCache.assert_not_called()
+    assert result is java["DecompileResults"].return_value
+    message, response, state = java["DecompileResults"].call_args.args[4:]
+    assert response is encoding.mainResponse
+    assert response.clear.called is (error is not None)
+    assert error is None or error in message
+    assert state is process.getDisposeState.return_value
+
+
+def test_a_ghidra_without_the_private_steps_stops_the_extraction_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    java = MagicMock()
+    java.class_.getDeclaredMethod.side_effect = RuntimeError("NoSuchMethodException")
+    monkeypatch.setattr(pseudocode_mod.runtime, "jclass", lambda _name: java)
+    options = pseudocode_mod.DecompileOptions(keep_native_cache=True)
+
+    with pytest.raises(RuntimeError, match="NoSuchMethodException"):
+        next(pseudocode_mod.iter_pseudocode(MagicMock(), [Address(0x1000)], options))
+
+
+@pytest.mark.parametrize("binary", BinaryName)
+def test_only_linux_keeps_the_native_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binary: BinaryName
+) -> None:
+    seen_options: list[pseudocode_mod.DecompileOptions] = []
+
+    def _fake_iter(
+        _program: object, _addrs: object, options: pseudocode_mod.DecompileOptions
+    ) -> list[object]:
+        seen_options.append(options)
+        return []
+
+    monkeypatch.setattr(pseudocode_mod, "iter_pseudocode", _fake_iter)
+    writer = MagicMock()
+    writer.load_function_addresses.return_value = []
+
+    EXTRACT_PASSES[binary][-1](MagicMock(), writer, WorkspaceContext.from_root(tmp_path))
+
+    assert seen_options[0].keep_native_cache is (binary is BinaryName.ATTILA_LINUX_64)
+
+
+def test_pseudocode_lines_end_the_same_on_every_host() -> None:
+    result = MagicMock()
+    result.isTimedOut.return_value = False
+    result.decompileCompleted.return_value = True
+    result.getDecompiledFunction.return_value.getC.return_value = "void f(void)\r\n{\r\n}\r\n"
+
+    row, failed = pseudocode_mod._result_to_row(Address(0x1000), result, 1)
+
+    assert not failed
+    assert row.c_code == "void f(void)\n{\n}\n"
+    assert row.line_count == 4
 
 
 def test_run_pe32_metadata_extracts_imports_relocs_and_exits(tmp_path: Path) -> None:
@@ -759,159 +819,70 @@ def test_collect_effective_members_resolves_tail_padding_secondary_vptr_without_
     assert sum(1 for c in cands if c.off == 592) == 1
 
 
-def test_cached_decompile_bridge_uses_dispose_state_and_clears_temp_ids(
+@pytest.mark.parametrize(
+    ("error", "fails_again", "expected_status"),
+    [
+        ("java.io.IOException: Decompiler process died", False, DecompileStatus.OK),
+        (
+            "Exception while decompiling 101af790: java.lang.IllegalArgumentException: "
+            "Start address must be less than or equal to end address",
+            False,
+            DecompileStatus.OK,
+        ),
+        ("Low-level Error: Overlapping input varnodes", True, DecompileStatus.ERROR),
+    ],
+)
+def test_decompile_one_tries_a_failed_function_once_more(
     monkeypatch: pytest.MonkeyPatch,
+    error: str,
+    fails_again: bool,
+    expected_status: DecompileStatus,
 ) -> None:
-    class _DisposeState:
-        NOT_DISPOSED = "NOT_DISPOSED"
-        DISPOSED_ON_TIMEOUT = "DISPOSED_ON_TIMEOUT"
-        DISPOSED_ON_CANCEL = "DISPOSED_ON_CANCEL"
+    failed = MagicMock()
+    failed.isTimedOut.return_value = False
+    failed.decompileCompleted.return_value = False
+    failed.getErrorMessage.return_value = error
+    completed = MagicMock()
+    completed.isTimedOut.return_value = False
+    completed.decompileCompleted.return_value = True
+    completed.getDecompiledFunction.return_value.getC.return_value = "goto override_prt_10a0_2cef;"
+    results = [failed, failed if fails_again else completed]
+    calls: list[int] = []
 
-    class _Buf:
-        def __init__(self) -> None:
-            self.cleared = 0
+    def _decompile(_self: object, _func: object, timeout_seconds: int) -> object:
+        calls.append(timeout_seconds)
+        return results[len(calls) - 1]
 
-        def clear(self) -> None:
-            self.cleared += 1
+    monkeypatch.setattr(pseudocode_mod.runtime, "jclass", lambda _name: MagicMock())
+    monkeypatch.setattr(pseudocode_mod._DecompileWorker, "decompile_function", _decompile)
+    state = pseudocode_mod._WorkerPoolState(MagicMock(), pseudocode_mod.DecompileOptions())
 
-    class _EncSet:
-        def __init__(self) -> None:
-            self.mainQuery = _Buf()
-            self.mainResponse = _Buf()
+    row = state.decompile_one(Address(0x10001000))
 
-    class _Proc:
-        def __init__(self, *, fail_timeout: bool) -> None:
-            self._fail_timeout = fail_timeout
-            self._state = _DisposeState.NOT_DISPOSED
+    assert row.status is expected_status
+    assert row.c_code == ("goto LAB_10a0;" if expected_status is DecompileStatus.OK else None)
+    assert len(calls) == 2
 
-        def sendCommandTimeout(self, _cmd: str, _timeout: int, _enc: _EncSet) -> None:
-            if self._fail_timeout:
-                self._state = _DisposeState.DISPOSED_ON_TIMEOUT
-                raise RuntimeError("process: timeout")
 
-        def getDisposeState(self) -> str:
-            return self._state
+def test_iter_symbols_shows_default_labels_instead_of_call_overrides() -> None:
+    def label(name: str, namespace: str, *, has_references: bool = False) -> MagicMock:
+        symbol = MagicMock()
+        symbol.isExternal.return_value = False
+        symbol.getName.return_value = name
+        symbol.getSymbolType.return_value = "Label"
+        symbol.getAddress.return_value.getOffset.return_value = 0x1000
+        symbol.getAddress.return_value.__str__.return_value = "00001000"
+        symbol.hasReferences.return_value = has_references
+        symbol.getParentNamespace.return_value.getName.return_value = namespace
+        symbol.getParentNamespace.return_value.isGlobal.return_value = False
+        return symbol
 
-    class _Dtm:
-        def __init__(self) -> None:
-            self.cleared = 0
-
-        def clearTemporaryIds(self) -> None:
-            self.cleared += 1
-
-    class _Callback:
-        def setFunction(self, _fn: object, _entry: object, _dbg: object) -> None:
-            return None
-
-        def getErrorMessage(self) -> str:
-            return ""
-
-    class _Method:
-        def __init__(self, fn: Any) -> None:
-            self._fn = fn
-
-        def setAccessible(self, _flag: bool) -> None:
-            return None
-
-        def invoke(self, _obj: object, args: list[object]) -> object:
-            return self._fn(*args)
-
-    class _Field:
-        def __init__(self, getter: Any) -> None:
-            self._getter = getter
-
-        def setAccessible(self, _flag: bool) -> None:
-            return None
-
-        def get(self, _obj: object) -> object:
-            return self._getter()
-
-    enc_set = _EncSet()
-    proc_box: list[_Proc] = [_Proc(fail_timeout=False)]
-    callback = _Callback()
-    dtm = _Dtm()
-
-    class _Cls:
-        def getDeclaredMethod(self, name: str, _params: list[object]) -> _Method:
-            if name == "setupEncodeDecode":
-                return _Method(lambda _entry: enc_set)
-            if name == "verifyProcess":
-                return _Method(lambda: None)
-            raise AssertionError(name)
-
-        def getDeclaredField(self, name: str) -> _Field:
-            if name == "decompCallback":
-                return _Field(lambda: callback)
-            if name == "decompProcess":
-                return _Field(lambda: proc_box[0])
-            raise AssertionError(name)
-
-    class _Decomp:
-        def getClass(self) -> _Cls:
-            return _Cls()
-
-        def getDataTypeManager(self) -> _Dtm:
-            return dtm
-
-        def getLanguage(self) -> str:
-            return "lang"
-
-        def getCompilerSpec(self) -> str:
-            return "cspec"
-
-    class _AddressXml:
-        @staticmethod
-        def encode(_query: object, _entry: object) -> None:
-            return None
-
-    class _FakeResults:
-        def __init__(
-            self,
-            fn: object,
-            lang: object,
-            cspec: object,
-            dtmanage: object,
-            err_msg: str,
-            resp: object,
-            dispose_state: str,
-        ) -> None:
-            self.fn = fn
-            self.lang = lang
-            self.cspec = cspec
-            self.dtmanage = dtmanage
-            self.err_msg = err_msg
-            self.resp = resp
-            self.dispose_state = dispose_state
-
-        def isTimedOut(self) -> bool:
-            return self.dispose_state == _DisposeState.DISPOSED_ON_TIMEOUT
-
-        def getErrorMessage(self) -> str:
-            return self.err_msg
-
-    class _Fn:
-        def getEntryPoint(self) -> str:
-            return "0x401000"
-
-    jclasses: dict[str, object] = {
-        "ghidra.program.model.address.Address": object,
-        "ghidra.program.model.pcode.AddressXML": _AddressXml,
-        "ghidra.app.decompiler.DecompileResults": _FakeResults,
-        "ghidra.app.decompiler.DecompileProcess$DisposeState": _DisposeState,
-    }
-    monkeypatch.setattr(pseudocode_mod.runtime, "jclass", lambda name: jclasses[name])
-
-    bridge = pseudocode_mod._CachedDecompileBridge(_Decomp())
-    ok_res = bridge.decompile(_Fn(), 30)
-    assert dtm.cleared == 1
-    assert ok_res.dispose_state == _DisposeState.NOT_DISPOSED
-    assert ok_res.isTimedOut() is False
-
-    # On timeout, bridge clears mainResponse and propagates DISPOSED_ON_TIMEOUT natively.
-    proc_box[0] = _Proc(fail_timeout=True)
-    to_res = bridge.decompile(_Fn(), 30)
-    assert dtm.cleared == 2
-    assert enc_set.mainResponse.cleared == 1
-    assert to_res.dispose_state == _DisposeState.DISPOSED_ON_TIMEOUT
-    assert to_res.isTimedOut() is True
-    assert "timeout" in to_res.getErrorMessage()
+    program = MagicMock()
+    program.getSymbolTable.return_value.getAllSymbols.return_value = [
+        label("prt_1000_1a2b3c", "override"),
+        label("prt_1000_4d5e6f", "override", has_references=True),
+        label("prt_table", "Printer"),
+    ]
+    rows = [(row.name, row.namespace) for row in iter_symbols(program)]
+    assert rows[0] == ("LAB_00001000", "")
+    assert [name for name, _ in rows[1:]] == ["prt_table"]

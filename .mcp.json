@@ -1,10 +1,8 @@
 {
   "mcpServers": {
     "twdll": {
-      "command": "./twdll",
-      "args": [
-        "mcp"
-      ]
+      "command": "tools/mcp",
+      "args": []
     }
   }
 }

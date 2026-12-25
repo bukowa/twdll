@@ -125,6 +125,13 @@ def iter_functions(program: Any) -> Iterator[FunctionRow]:
         )
 
 
+def _is_call_override(sym: Any) -> bool:
+    """Return whether `sym` is how Ghidra stores an "Override Signature": a label, not a name."""
+    return str(sym.getName()).startswith("prt_") and (
+        str(sym.getParentNamespace().getName()) == "override"
+    )
+
+
 def iter_symbols(program: Any) -> Iterator[SymbolRow]:
     """Stream RAM symbols and `EXTERNAL:` imports (`address=None`) from `program`."""
     listing = program.getListing()
@@ -146,6 +153,19 @@ def iter_symbols(program: Any) -> Iterator[SymbolRow]:
         sym_type = str(sym.getSymbolType()).upper()
         kind = _SYMBOL_KIND_MAP.get(sym_type)
         if kind is None:
+            continue
+        if _is_call_override(sym):
+            if bool(sym.isPrimary()) and bool(sym.hasReferences()):
+                # The override took the place of the default label of a jump target.
+                yield SymbolRow(
+                    address=Address(int(addr.getOffset())),
+                    name=f"LAB_{addr}",
+                    namespace="",
+                    kind=kind,
+                    is_primary=True,
+                    is_external=False,
+                    external_library=None,
+                )
             continue
         if kind == SymbolKind.LABEL and listing.getDefinedDataAt(addr) is not None:
             kind = SymbolKind.DATA

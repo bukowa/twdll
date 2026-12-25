@@ -587,6 +587,7 @@ class AnalyzeTargetResult:
     analyzed: bool
     skipped: bool
     duration_seconds: float = 0.0
+    passes: tuple[PassStats, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1316,6 +1317,7 @@ class DwarfGlobalRow:
 
 class AnalyzePassName(StrEnum):
     PE32_RELOC_RECOVERY = "pe32_reloc_recovery"
+    PE32_SIGNATURES = "pe32_signatures"
 
 
 class DwarfPassName(StrEnum):

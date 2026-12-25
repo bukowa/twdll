@@ -148,7 +148,7 @@ def _analyze_single_binary(
             task_key="analyze_detail",
             on_message=on_stage,
         )
-        analyze_and_save_project(tmp_dir, staged_path, binary.value, monitor, options)
+        passes = analyze_and_save_project(tmp_dir, staged_path, binary.value, monitor, options)
         replace_ghidra_project(tmp_dir / gpr_path.name, tmp_dir / rep_dir.name, gpr_path, rep_dir)
     _write_analyze_meta(
         meta_path,
@@ -172,6 +172,7 @@ def _analyze_single_binary(
         analyzed=True,
         skipped=False,
         duration_seconds=duration,
+        passes=passes,
     )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import sqlite3
@@ -14,10 +15,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from _pe32 import inspect_pe32_file
+from _pe32 import Pe32Info, inspect_pe32_file
 from elftools.elf.constants import SH_FLAGS
 from elftools.elf.elffile import ELFFile
-from iced_x86 import Decoder, Mnemonic
+from iced_x86 import (
+    Decoder,
+    FlowControl,
+    InstructionInfoFactory,
+    Mnemonic,
+    OpAccess,
+    OpKind,
+    Register,
+)
 from twdll._ghidra.runtime import make_category_path, split_cpp_namespace
 from twdll.domain import (
     BINARY_SPECS,
@@ -32,6 +41,14 @@ _VALID_ABI_CLASSES = frozenset(
     {"no_class", "int", "sse", "int,int", "sse,sse", "sse,int", "int,sse", "memory"}
 )
 _UNTYPED_SEC_VPTR_CALL_RE = re.compile(r"\(\*[^;\n]*->_vptr_[A-Za-z0-9_]+\[\d+\]\)\(")
+_C_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_PE32_DEFAULT_CALL_RE = re.compile(r"\bFUN_([0-9a-f]{8})\s*\(")
+_ECX_REGISTERS = frozenset({Register.ECX, Register.CX, Register.CL, Register.CH})
+# Call sites are scanned in every Nth function: tens of thousands of calls, a few seconds.
+_REGISTER_ARG_BODY_STRIDE = 8
+_MAX_DROPPED_REGISTER_ARG_RATIO = 0.02
+_MAX_LOST_THIS_RATIO = 0.01
+_MAX_UNANALYZED_RATIO = 0.001
 _PE32_TABLES = (
     "pe_imports",
     "pe_function_exits",
@@ -457,6 +474,202 @@ def _rule_pe32_tables_and_physics(rctx: ExtractCheckContext) -> list[str]:
             f"{mismatches[:8]}"
         )
     return failures
+
+
+def _balanced_args(text: str, open_idx: int) -> list[str] | None:
+    """Split the top-level arguments of the parenthesis at `open_idx`."""
+    depth = 0
+    start = open_idx + 1
+    args: list[str] = []
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                tail = text[start:i].strip()
+                if tail:
+                    args.append(tail)
+                return args
+        elif ch == "," and depth == 1:
+            args.append(text[start:i].strip())
+            start = i + 1
+    return None
+
+
+def _pseudocode_prototype(head: str) -> tuple[bool, int] | None:
+    """Return `(takes ECX, parameter count)` of a pseudocode function header."""
+    clean = _C_COMMENT_RE.sub("", head)
+    open_idx = clean.find("(")
+    if open_idx < 0:
+        return None
+    params = _balanced_args(clean, open_idx)
+    if params is None:
+        return None
+    takes_ecx = "__thiscall" in clean or "__fastcall" in clean
+    return takes_ecx, 0 if params == ["void"] else len(params)
+
+
+def _read_exec_chunks(binary_path: Path, pe_info: Pe32Info) -> list[tuple[int, bytes]]:
+    chunks: list[tuple[int, bytes]] = []
+    with binary_path.open("rb") as stream:
+        for sec in pe_info.sections:
+            if sec.is_exec and sec.initialized_size > 0 and sec.raw_offset > 0:
+                stream.seek(sec.raw_offset)
+                chunks.append((sec.va, stream.read(sec.initialized_size)))
+    return chunks
+
+
+def _slice_chunks(chunks: Sequence[tuple[int, bytes]], lo: int, hi: int) -> bytes:
+    for base, data in chunks:
+        if base <= lo and hi <= base + len(data):
+            return data[lo - base : hi - base]
+    return b""
+
+
+def _dereferences_incoming_ecx(code: bytes, address: int) -> bool:
+    """True when the entry block reads memory through ECX before anything writes ECX."""
+    info = InstructionInfoFactory()
+    for insn in Decoder(32, code, ip=address):
+        if (
+            insn.mnemonic != Mnemonic.LEA
+            and insn.memory_base == Register.ECX
+            and any(insn.op_kind(i) == OpKind.MEMORY for i in range(insn.op_count))
+        ):
+            return True
+        if insn.flow_control != FlowControl.NEXT:
+            return False
+        for used in info.info(insn).used_registers():
+            if used.register in _ECX_REGISTERS and used.access not in (
+                OpAccess.READ,
+                OpAccess.COND_READ,
+            ):
+                return False
+    return False
+
+
+@extract_rule(
+    "pe32_register_args",
+    arch=BinaryArch.PE32,
+    requires_extract=True,
+)
+def _rule_pe32_register_args(rctx: ExtractCheckContext) -> list[str]:
+    """ECX arguments (`this`) stay visible in prototypes and at call sites.
+
+    When Ghidra does not know that a callee takes ECX, it deletes the code computing `this` as
+    dead, so the object and its offsets silently vanish from the caller's pseudocode.
+    """
+    failures: list[str] = []
+    prototypes: dict[int, tuple[bool, int]] = {}
+    for addr, head in rctx.conn.execute(
+        "SELECT function_address, substr(c_code, 1, instr(c_code, '{')) "
+        "FROM pseudocode WHERE status = 'ok'"
+    ):
+        proto = _pseudocode_prototype(str(head))
+        if proto is not None:
+            prototypes[int(addr)] = proto
+
+    calls = 0
+    dropped: list[str] = []
+    for addr, code in rctx.conn.execute(
+        "SELECT function_address, c_code FROM pseudocode "
+        "WHERE status = 'ok' AND (function_address / 16) % ? = 0",
+        (_REGISTER_ARG_BODY_STRIDE,),
+    ):
+        text = str(code)
+        body_start = text.find("{")
+        for match in _PE32_DEFAULT_CALL_RE.finditer(text, max(body_start, 0)):
+            callee = int(match.group(1), 16)
+            takes_ecx, param_count = prototypes.get(callee, (False, 0))
+            if not takes_ecx:
+                continue
+            args = _balanced_args(text, match.end() - 1)
+            if args is None:
+                continue
+            calls += 1
+            if len(args) < param_count:
+                dropped.append(f"{hex(int(addr))} -> {hex(callee)}")
+    if calls and len(dropped) / calls > _MAX_DROPPED_REGISTER_ARG_RATIO:
+        failures.append(
+            f"{len(dropped)}/{calls} sampled calls to ECX-taking functions show fewer "
+            f"arguments than the callee takes: {dropped[:5]}"
+        )
+
+    if rctx.binary_path is None or not rctx.binary_path.is_file():
+        return failures
+    chunks = _read_exec_chunks(rctx.binary_path, inspect_pe32_file(rctx.binary_path))
+    this_users = 0
+    lost: list[str] = []
+    for addr, end in rctx.conn.execute("SELECT address, end_address FROM functions"):
+        lo = int(addr)
+        proto = prototypes.get(lo)
+        code = _slice_chunks(chunks, lo, int(end) + 1)
+        if proto is None or not _dereferences_incoming_ecx(code, lo):
+            continue
+        this_users += 1
+        if not proto[0]:
+            lost.append(hex(lo))
+    if this_users and len(lost) / this_users > _MAX_LOST_THIS_RATIO:
+        failures.append(
+            f"{len(lost)}/{this_users} functions read [ecx+x] in machine code but their "
+            f"pseudocode prototype takes no ECX: {lost[:5]}"
+        )
+    return failures
+
+
+@extract_rule(
+    "pe32_recovered_functions_analyzed",
+    arch=BinaryArch.PE32,
+    requires_extract=True,
+    requires_binary=True,
+)
+def _rule_pe32_recovered_functions_analyzed(rctx: ExtractCheckContext) -> list[str]:
+    """Address constants in code (`push offset`) have xrefs.
+
+    Ghidra's analyzers create those xrefs, disassembly alone does not. A function where every
+    one is missing was created after auto-analysis and never handed back to it.
+    """
+    assert rctx.binary_path is not None
+    pe_info = inspect_pe32_file(rctx.binary_path)
+    slots = sorted(
+        r.slot_va for r in pe_info.relocs if r.source_is_exec and not r.target_is_exec
+    )
+    slot_set = set(slots)
+    chunks = _read_exec_chunks(rctx.binary_path, pe_info)
+    sources = {
+        int(row[0])
+        for row in rctx.conn.execute(
+            "SELECT DISTINCT from_address FROM xrefs WHERE ref_type NOT IN ('call', 'jump')"
+        )
+    }
+    checked = 0
+    unanalyzed: list[str] = []
+    for addr, end in rctx.conn.execute(
+        "SELECT address, end_address FROM functions "
+        "WHERE end_address - address + 1 = byte_size"
+    ):
+        lo, hi = int(addr), int(end) + 1
+        first = bisect.bisect_left(slots, lo)
+        if first == len(slots) or slots[first] >= hi:
+            continue
+        constants = [
+            insn.ip
+            for insn in Decoder(32, _slice_chunks(chunks, lo, hi), ip=lo)
+            if insn.next_ip - 4 in slot_set
+            and any(insn.op_kind(i) == OpKind.IMMEDIATE32 for i in range(insn.op_count))
+        ]
+        if not constants:
+            continue
+        checked += 1
+        if sources.isdisjoint(constants):
+            unanalyzed.append(hex(lo))
+    if checked and len(unanalyzed) / checked > _MAX_UNANALYZED_RATIO:
+        return [
+            f"{len(unanalyzed)}/{checked} functions have no xref for any of their address "
+            + f"constants: {unanalyzed[:5]}"
+        ]
+    return []
 
 
 @extract_rule(

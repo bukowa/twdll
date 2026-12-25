@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+from collections import Counter
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -162,8 +163,38 @@ def _fake_core_tables_pass(
     return PassStats(ExtractPassName.CORE_TABLES, counts=(("functions", 1),))
 
 
-def _make_fake_pseudocode_pass(status: DecompileStatus) -> Any:
-    is_ok = status is DecompileStatus.OK
+def _make_fake_core_tables_pass(functions: int) -> Any:
+    """Write the row of `_fake_core_tables_pass` and `functions - 1` more of four bytes each."""
+
+    def _run_core_tables(prog: Any, writer: ExtractStagingWriter, *args: Any, **kwargs: Any) -> Any:
+        stats = _fake_core_tables_pass(prog, writer, *args, **kwargs)
+        starts = [0x401020 + 4 * i for i in range(functions - 1)]
+        writer.insert_functions_batch(
+            [
+                FunctionRow(
+                    Address(start),
+                    Address(start + 4),
+                    4,
+                    f"FUN_{start:08x}",
+                    "",
+                    "undefined FUN(void)",
+                    "unknown",
+                    False,
+                    None,
+                    False,
+                    False,
+                    False,
+                )
+                for start in starts
+            ]
+        )
+        return replace(stats, counts=(("functions", functions),))
+
+    return _run_core_tables
+
+
+def _make_fake_pseudocode_pass(status: DecompileStatus, affected: int | None = None) -> Any:
+    """Give `status` to `affected` functions, by default to all. The others get a text."""
 
     def _run_pseudocode(
         _prog: Any,
@@ -176,27 +207,24 @@ def _make_fake_pseudocode_pass(status: DecompileStatus) -> Any:
     ) -> PassStats:
         _ = (prefix, on_progress)
         addrs = writer.load_function_addresses()
+        statuses = [
+            status if affected is None or i < affected else DecompileStatus.OK
+            for i in range(len(addrs))
+        ]
         writer.insert_pseudocode_batch(
             [
-                PseudocodeRow(
-                    a,
-                    status,
-                    "void update(void) {}" if is_ok else None,
-                    None if is_ok else "failed",
-                    1 if is_ok else 0,
-                    5,
-                )
-                for a in addrs
+                PseudocodeRow(a, s, "void update(void) {}", None, 1, 5)
+                if s is DecompileStatus.OK
+                else PseudocodeRow(a, s, None, "failed", 0, 5)
+                for a, s in zip(addrs, statuses, strict=True)
             ]
         )
+        found = Counter(statuses)
         return PassStats(
             ExtractPassName.PSEUDOCODE,
             counts=(
                 ("functions_total", len(addrs)),
-                ("ok", len(addrs) if is_ok else 0),
-                ("timeout", len(addrs) if status is DecompileStatus.TIMEOUT else 0),
-                ("error", len(addrs) if status is DecompileStatus.ERROR else 0),
-                ("skipped", len(addrs) if status is DecompileStatus.SKIPPED else 0),
+                *((s.value, found[s]) for s in DecompileStatus),
             ),
         )
 
@@ -241,6 +269,8 @@ def _install_extract_fakes(
     image_base: int = 0x400000,
     pointer_size: int = 4,
     pseudocode_status: DecompileStatus = DecompileStatus.OK,
+    functions: int = 1,
+    affected: int | None = None,
     dwarf_func_addr: int | None = 0x401000,
 ) -> dict[str, int]:
     calls = {"start": 0, "dwarf_passes": 0, "save_to": 0, "launch": 0}
@@ -277,7 +307,10 @@ def _install_extract_fakes(
         calls["dwarf_passes"] += 1
         return PassStats(DwarfPassName.PASS1_TYPES)
 
-    extract_tuple = (_fake_core_tables_pass, _make_fake_pseudocode_pass(pseudocode_status))
+    extract_tuple = (
+        _make_fake_core_tables_pass(functions),
+        _make_fake_pseudocode_pass(pseudocode_status, affected),
+    )
     monkeypatch.setattr(extract_mod, "start_ghidra", _fake_start)
     monkeypatch.setattr(extract_mod, "open_ghidra_program_copy", _fake_open_copy)
     monkeypatch.setattr(extract_mod, "launch_ghidra_gui", _fake_launch)
@@ -378,9 +411,31 @@ def test_extract_blocks_promotion_when_all_decompiles_fail(
     _stage_analyzed_binary(ctx, BinaryName.ATTILA_WINDOWS_32)
     _install_extract_fakes(monkeypatch, pseudocode_status=DecompileStatus.ERROR)
 
-    with pytest.raises(RuntimeError, match="0/1 functions decompiled"):
+    with pytest.raises(RuntimeError, match="1 of 1 functions have no text"):
         extract_mod.extract(ctx, (BinaryName.ATTILA_WINDOWS_32,))
     assert not ctx.paths.extract_db_path(BinaryName.ATTILA_WINDOWS_32).exists()
+
+
+@pytest.mark.parametrize("status", [DecompileStatus.ERROR, DecompileStatus.TIMEOUT])
+def test_extract_keeps_an_earlier_db_when_too_many_functions_have_no_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: DecompileStatus,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    binary = BinaryName.ATTILA_WINDOWS_32
+    _stage_analyzed_binary(ctx, binary)
+    db_path = ctx.paths.extract_db_path(binary)
+
+    _install_extract_fakes(monkeypatch, pseudocode_status=status, functions=1000, affected=1)
+    accepted = extract_mod.extract(ctx, (binary,)).targets[0]
+    assert (accepted.functions_total, accepted.pseudocode_ok) == (1000, 999)
+    earlier = db_path.read_bytes()
+
+    _install_extract_fakes(monkeypatch, pseudocode_status=status, functions=1000, affected=2)
+    with pytest.raises(RuntimeError, match=r"2 of 1000 functions have no text(.|\n)*2x failed"):
+        extract_mod.extract(ctx, (binary,), force=True)
+    assert db_path.read_bytes() == earlier
 
 
 def test_cli_extract_json_and_error_handling(
@@ -860,7 +915,7 @@ def test_extract_gate_failure_preserves_enriched_project_and_cleans_staging(
         pointer_size=8,
         pseudocode_status=DecompileStatus.ERROR,
     )
-    with pytest.raises(RuntimeError, match="0/1 functions decompiled"):
+    with pytest.raises(RuntimeError, match="1 of 1 functions have no text"):
         extract_mod.extract(
             ctx,
             (BinaryName.ATTILA_LINUX_64,),
