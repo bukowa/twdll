@@ -184,8 +184,7 @@ static int ConvertUnit(lua_State* L) {
     }
 
     // If this unit is a general's bodyguard, synchronise the character's persistent snapshot:
-    auto* commander_link = new_unit->m_commander_link;
-    auto* commander = commander_link ? commander_link->get() : nullptr;
+    auto* commander = new_unit->m_commander.get();
     if (commander) {
         commander->details.m_initial_general_bodyguard_details.m_unit = record;
         commander->details.m_initial_general_bodyguard_details.m_men = static_cast<uint16_t>(new_unit->num_men);

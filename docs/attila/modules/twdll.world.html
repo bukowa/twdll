@@ -50,6 +50,7 @@
   <li><a href="../modules/CAMPAIGN_POLITICAL_PARTY_SCRIPT_INTERFACE.html">CAMPAIGN_POLITICAL_PARTY_SCRIPT_INTERFACE</a></li>
   <li><a href="../modules/CHARACTER_SCRIPT_INTERFACE.html">CHARACTER_SCRIPT_INTERFACE</a></li>
   <li><a href="../modules/FACTION_SCRIPT_INTERFACE.html">FACTION_SCRIPT_INTERFACE</a></li>
+  <li><a href="../modules/MERCENARY_POOLS.html">MERCENARY_POOLS</a></li>
   <li><a href="../modules/MILITARY_FORCE_SCRIPT_INTERFACE.html">MILITARY_FORCE_SCRIPT_INTERFACE</a></li>
   <li><a href="../modules/POLITICAL_PARTY_LIST_SCRIPT_INTERFACE.html">POLITICAL_PARTY_LIST_SCRIPT_INTERFACE</a></li>
   <li><a href="../modules/REGION_SCRIPT_INTERFACE.html">REGION_SCRIPT_INTERFACE</a></li>
@@ -77,6 +78,28 @@
 <h2><a href="#Functions">Functions</a></h2>
 <table class="function_list">
 	<tr>
+	<td class="name" nowrap><a href="#AllowCustomCampaignKeys">AllowCustomCampaignKeys ([enabled=true])</a></td>
+	<td class="summary">Makes the game treat campaigns with custom keys as base-game content instead of
+unowned DLC.</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#AllowDisbandImmortalCharacters">AllowDisbandImmortalCharacters ([enabled=true])</a></td>
+	<td class="summary">Lets the player disband the units of immortal characters (their bodyguard units).</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#AllowGiftRegion">AllowGiftRegion ([enabled=true[, options]])</a></td>
+	<td class="summary">Offers the vanilla "Gift Region" diplomacy option between any factions, not only to hordes.</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#EnableAiRecruitInArmyRegion">EnableAiRecruitInArmyRegion ([enabled=true])</a></td>
+	<td class="summary">Fixes AI armies that never recruit while standing in a non-capital region of the province the
+AI chose to recruit them in.</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#EnableThirdSkillLevelPip">EnableThirdSkillLevelPip ([enabled=true])</a></td>
+	<td class="summary">Makes character skill cards show a third level pip.</td>
+	</tr>
+	<tr>
 	<td class="name" nowrap><a href="#ExitGame">ExitGame ()</a></td>
 	<td class="summary">Requests the engine to cleanly exit the game process to Windows.</td>
 	</tr>
@@ -87,6 +110,10 @@
 	<tr>
 	<td class="name" nowrap><a href="#GetFactionCount">GetFactionCount ()</a></td>
 	<td class="summary">Gets the total number of factions existing in the current campaign world.</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#GetGiftRegionState">GetGiftRegionState ()</a></td>
+	<td class="summary">Returns which Gift Region unlocks are active.</td>
 	</tr>
 	<tr>
 	<td class="name" nowrap><a href="#GetMaxTraits">GetMaxTraits ()</a></td>
@@ -109,12 +136,26 @@
 	<td class="summary">Returns the currently applied reinforcement cap override, or nil if the game default is in effect.</td>
 	</tr>
 	<tr>
+	<td class="name" nowrap><a href="#IsCustomCampaignKeysAllowed">IsCustomCampaignKeysAllowed ()</a></td>
+	<td class="summary">Returns whether campaigns with custom keys are currently treated as base-game content.</td>
+	</tr>
+	<tr>
 	<td class="name" nowrap><a href="#LoadGame">LoadGame (filename)</a></td>
 	<td class="summary">Requests the engine to load a saved game from disk at the end of the current tick.</td>
 	</tr>
 	<tr>
+	<td class="name" nowrap><a href="#ProtectGovernorsOnRegionTrade">ProtectGovernorsOnRegionTrade ([enabled=true])</a></td>
+	<td class="summary">Keeps province governors alive when the region they live in changes hands through an
+accepted diplomacy deal: the vanilla Gift Region option, and regions offered or demanded
+in any other deal.</td>
+	</tr>
+	<tr>
 	<td class="name" nowrap><a href="#SaveGame">SaveGame (filename)</a></td>
 	<td class="summary">Saves the active campaign game to disk.</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#SetCustomBattleDefaultMap">SetCustomBattleDefaultMap ([mapname])</a></td>
+	<td class="summary">Sets which campaign map the custom battle screen selects when it opens.</td>
 	</tr>
 	<tr>
 	<td class="name" nowrap><a href="#SetMaxTraits">SetMaxTraits ([val])</a></td>
@@ -133,6 +174,16 @@
 	<td class="summary">Sets the reinforcement cap (maximum concurrent units per army in tactical battles) for battles started
 after this call.</td>
 	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#SetScriptEventHandler">SetScriptEventHandler (handler)</a></td>
+	<td class="summary">Sets the Lua function that receives campaign script events, and turns the script event command
+on (a function) or off (nil).</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#TriggerCampaignScriptEvent">TriggerCampaignScriptEvent (faction_cqi, trigger)</a></td>
+	<td class="summary">Sends a campaign script event: Attila's version of Warhammer 3's
+CampaignUI.TriggerCampaignScriptEvent.</td>
+	</tr>
 </table>
 
 <br/>
@@ -142,6 +193,215 @@ after this call.</td>
     <h2 class="section-header "><a name="Functions"></a>Functions</h2>
 
     <dl class="function">
+    <dt>
+    <a name = "AllowCustomCampaignKeys"></a>
+    <strong>AllowCustomCampaignKeys ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Makes the game treat campaigns with custom keys as base-game content instead of
+unowned DLC.  Without it, a mod campaign whose key is not <code>main_attila</code>/<code>main_attila_map</code>
+(or a DLC key) is shown as locked DLC, missing from multiplayer map lists and refused
+when joining a multiplayer campaign. Vanilla and DLC campaigns are unaffected.</p>
+
+<p>Call it from the frontend (main menu) script so it is in place before campaign
+selection and the multiplayer lobby; every multiplayer player needs it. It stays in
+effect until disabled or the game exits (it is not rolled back on Lua teardown).
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to allow custom keys, false to restore the vanilla check
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if custom keys are now allowed, false if not, nil if the check was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="comment">-- In the frontend script:
+</span>twdll.world.<span class="function-name">AllowCustomCampaignKeys</span>()</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "AllowDisbandImmortalCharacters"></a>
+    <strong>AllowDisbandImmortalCharacters ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Lets the player disband the units of immortal characters (their bodyguard units).  The game
+greys out Disband for such a unit and skips it in a disband order. While this is on, a human
+faction's unit whose only obstacle is its immortal commander can be disbanded, from the units
+panel and through the disband order; the character is then recorded as convalescing (wounded),
+exactly as when he falls in battle, and comes back as wounded immortals do. The game's other
+rules are kept (for example, a general's unit can only be disbanded together with his whole
+army). AI factions and automatic disbands are unchanged. The disband order runs on every
+machine, so in multiplayer every player must have it on. Removed when the campaign's Lua
+state is torn down; call it again on every campaign load.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to allow it, false for vanilla behaviour
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if it is now allowed, false if not, nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="comment">-- In the campaign script:
+</span>twdll.world.<span class="function-name">AllowDisbandImmortalCharacters</span>()
+<span class="comment">-- Back to vanilla:
+</span>twdll.world.<span class="function-name">AllowDisbandImmortalCharacters</span>(<span class="keyword">false</span>)</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "AllowGiftRegion"></a>
+    <strong>AllowGiftRegion ([enabled=true[, options]])</strong>
+    </dt>
+    <dd>
+    Offers the vanilla "Gift Region" diplomacy option between any factions, not only to hordes.
+By default it opens the option for the faction proposing the deal (the in-game tested
+case). Options add the reverse direction (the other side may give regions) and let
+hordes be givers; these two are not tested in game yet. A faction capital still cannot
+be gifted. Every multiplayer player must apply the same settings. Rolled back when the
+campaign's Lua state is torn down; call it again on every campaign load.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to allow, false to restore the vanilla checks
+         (<em>default</em> true)
+        </li>
+        <li><span class="parameter">options</span>
+            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.5">table</a></span>
+         <code>{ reverse = bool, horde_givers = bool }</code>
+         (<em>optional</em>)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if applied, false if it could not be applied, nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="comment">-- In the campaign script:
+</span>twdll.world.<span class="function-name">AllowGiftRegion</span>()
+<span class="comment">-- Also let the other side offer regions, and hordes give them:
+</span>twdll.world.<span class="function-name">AllowGiftRegion</span>(<span class="keyword">true</span>, { reverse = <span class="keyword">true</span>, horde_givers = <span class="keyword">true</span> })
+<span class="comment">-- Back to vanilla:
+</span>twdll.world.<span class="function-name">AllowGiftRegion</span>(<span class="keyword">false</span>)</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "EnableAiRecruitInArmyRegion"></a>
+    <strong>EnableAiRecruitInArmyRegion ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Fixes AI armies that never recruit while standing in a non-capital region of the province the
+AI chose to recruit them in.  The AI sends such an army to "recruit in the province" and lets it
+stay where it is, but only issues the recruit order once the army stands in the province's first
+region (usually the capital), so the army waits forever. While this is on, an AI army standing in
+a region of the chosen province that its faction owns recruits there. Units and recruitment
+capacity come from the whole province, so it recruits the same units. Armies outside the chosen
+province and human factions are unchanged. AI turns run on every machine, so in multiplayer every
+player must have it on. Removed when the campaign's Lua state is torn down; call it again on every
+campaign load.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true for the fix, false for vanilla behaviour
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if the fix is now on, false if it is off, nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="comment">-- In the campaign script:
+</span>twdll.world.<span class="function-name">EnableAiRecruitInArmyRegion</span>()</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "EnableThirdSkillLevelPip"></a>
+    <strong>EnableThirdSkillLevelPip ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Makes character skill cards show a third level pip.  The skill tree card sets its level pips with
+two hard-coded calls (levels 1 and 2); the campaign UI layout needs a component named "level3"
+on the card (a copy of "level2" placed one step further) for the pip to appear, and levels 3 and
+above in the skill's DB rows (character<em>skill</em>level<em>details and ...</em>to<em>effects</em>junctions). The
+pip is display only; it does not change which levels the game allows. Without a "level3"
+component the call does nothing. Removed when the campaign's Lua state is torn down; call it
+again on every campaign load.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to set pip 3 as well, false for vanilla behaviour
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if the third pip is now on, false if it is off, nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example">twdll.world.<span class="function-name">EnableThirdSkillLevelPip</span>()</pre>
+    </ul>
+
+</dd>
     <dt>
     <a name = "ExitGame"></a>
     <strong>ExitGame ()</strong>
@@ -211,6 +471,31 @@ after this call.</td>
     <h3>Usage:</h3>
     <ul>
         <pre class="example"><span class="keyword">local</span> total_factions = twdll.world.<span class="function-name">GetFactionCount</span>()</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "GetGiftRegionState"></a>
+    <strong>GetGiftRegionState ()</strong>
+    </dt>
+    <dd>
+    Returns which Gift Region unlocks are active.
+
+
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.5">table</a> or <span class="type">nil</span></span>
+        <code>{ any = bool, reverse = bool, horde_givers = bool }</code>, or nil if the code was not found
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="keyword">local</span> s = twdll.world.<span class="function-name">GetGiftRegionState</span>()
+<span class="keyword">if</span> s <span class="keyword">and</span> s.any <span class="keyword">then</span> ... <span class="keyword">end</span></pre>
     </ul>
 
 </dd>
@@ -338,6 +623,30 @@ after this call.</td>
 
 </dd>
     <dt>
+    <a name = "IsCustomCampaignKeysAllowed"></a>
+    <strong>IsCustomCampaignKeysAllowed ()</strong>
+    </dt>
+    <dd>
+    Returns whether campaigns with custom keys are currently treated as base-game content.
+
+
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if allowed, false if the vanilla check is active, nil if the check was not found
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="keyword">if</span> twdll.world.<span class="function-name">IsCustomCampaignKeysAllowed</span>() <span class="keyword">then</span> ... <span class="keyword">end</span></pre>
+    </ul>
+
+</dd>
+    <dt>
     <a name = "LoadGame"></a>
     <strong>LoadGame (filename)</strong>
     </dt>
@@ -369,6 +678,49 @@ after this call.</td>
 
 </dd>
     <dt>
+    <a name = "ProtectGovernorsOnRegionTrade"></a>
+    <strong>ProtectGovernorsOnRegionTrade ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Keeps province governors alive when the region they live in changes hands through an
+accepted diplomacy deal: the vanilla Gift Region option, and regions offered or demanded
+in any other deal.  The engine normally kills the general of the settlement's garrison
+(the governor living there) on every change of owner. While this is on, it records him
+as convalescing (wounded) instead, like an immortal character, and his own immortality
+setting is left exactly as it was (a mortal governor stays mortal). Captures, sacks,
+occupation decisions and <code>cm:transfer_region_to_faction</code> are not affected. Deals run on
+every machine, so in multiplayer every player must have it on. Removed when the
+campaign's Lua state is torn down; call it again on every campaign load.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to protect governors, false for vanilla behaviour
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if protection is now on, false if it is off, nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="comment">-- In the campaign script:
+</span>twdll.world.<span class="function-name">ProtectGovernorsOnRegionTrade</span>()
+<span class="comment">-- Back to vanilla:
+</span>twdll.world.<span class="function-name">ProtectGovernorsOnRegionTrade</span>(<span class="keyword">false</span>)</pre>
+    </ul>
+
+</dd>
+    <dt>
     <a name = "SaveGame"></a>
     <strong>SaveGame (filename)</strong>
     </dt>
@@ -396,6 +748,45 @@ after this call.</td>
     <h3>Usage:</h3>
     <ul>
         <pre class="example"><span class="keyword">local</span> success = twdll.world.<span class="function-name">SaveGame</span>(<span class="string">"my_checkpoint"</span>)</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "SetCustomBattleDefaultMap"></a>
+    <strong>SetCustomBattleDefaultMap ([mapname])</strong>
+    </dt>
+    <dd>
+    Sets which campaign map the custom battle screen selects when it opens.  The game
+pre-selects the <code>campaign_map_playable_areas</code> row whose <code>mapname</code> is <code>&quot;main_attila_map&quot;</code>;
+this changes that name. Call it from the frontend (main menu) script. If no
+custom-battle row has the given mapname, the game falls back to its normal behaviour.
+A custom mapname (not main/bel/cha) also needs <code>AllowCustomCampaignKeys()</code>, otherwise
+the map is shown as locked DLC. It stays in effect until it is changed or the game exits
+(not rolled back on Lua teardown, because the screen is rebuilt after a custom battle
+while no Lua state is loaded).
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">mapname</span>
+            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
+         <code>mapname</code> of a <code>campaign_map_playable_areas</code> row (max 63 characters), or nil to restore <code>&quot;main_attila_map&quot;</code>
+         (<em>optional</em>)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a> or <span class="type">nil</span></span>
+        the mapname now selected by default, or nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example">twdll.world.<span class="function-name">SetCustomBattleDefaultMap</span>(<span class="string">"rom_third_age_map"</span>)</pre>
     </ul>
 
 </dd>
@@ -524,6 +915,97 @@ Any value <code>&gt;= 0</code> is applied as an absolute cap.
 
 <span class="comment">-- Restore vanilla behavior:
 </span>twdll.world.<span class="function-name">SetReinforcementCap</span>()</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "SetScriptEventHandler"></a>
+    <strong>SetScriptEventHandler (handler)</strong>
+    </dt>
+    <dd>
+    Sets the Lua function that receives campaign script events, and turns the script event command
+on (a function) or off (nil).  Attila's version of Warhammer 3's UITriggerScriptEvent: an event sent
+with TriggerCampaignScriptEvent runs this function on every machine of a multiplayer campaign, in
+the same game tick, so the function may change the game (treasury, units, characters, diplomacy...)
+without a desync. It must decide only from its arguments and the game state, never from things that
+differ between machines (the local faction, the UI, the camera, Lua's own math.random).
+The function receives (faction_cqi, trigger): the numbers and text given to
+TriggerCampaignScriptEvent. It runs in the Lua state that called this function; set it from the
+campaign script's main chunk or an event callback, not from inside a coroutine. Errors in it are
+written to the twdll log. In multiplayer every player must set a handler; a machine without one
+skips the event, and if the handler changes the game, that machine desyncs. Campaign only. Removed
+when the campaign's Lua state is torn down; call it again on every campaign load.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">handler</span>
+            <span class="types"><span class="type">function</span> or <span class="type">nil</span></span>
+         function(faction_cqi, trigger), or nil to turn script events off
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if script events are on, false if off, nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example">twdll.world.<span class="function-name">SetScriptEventHandler</span>(<span class="keyword">function</span>(faction_cqi, trigger)
+    <span class="keyword">if</span> trigger == <span class="string">"my_mod_bonus"</span> <span class="keyword">then</span>
+        <span class="keyword">local</span> faction = scripting.game_interface:<span class="function-name">model</span>():<span class="function-name">faction_for_command_queue_index</span>(faction_cqi)
+        scripting.game_interface:<span class="function-name">treasury_mod</span>(faction:<span class="function-name">name</span>(), <span class="number">500</span>)
+    <span class="keyword">end</span>
+<span class="keyword">end</span>)</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "TriggerCampaignScriptEvent"></a>
+    <strong>TriggerCampaignScriptEvent (faction_cqi, trigger)</strong>
+    </dt>
+    <dd>
+    Sends a campaign script event: Attila's version of Warhammer 3's
+CampaignUI.TriggerCampaignScriptEvent.  The event goes into this machine's command queue, like a
+player's order, and the function set with SetScriptEventHandler runs with (faction_cqi, trigger)
+on every machine of a multiplayer campaign in the same game tick (in single player, on this
+machine). Use it in UI events (ComponentLClickUp, PanelOpenedCampaign...), which run only on the
+machine where the player clicked: send the event there and make the game change in the handler.
+The handler runs a moment later, not before this function returns. The faction cqi is not checked;
+pass the local faction's cqi as Warhammer 3 does. Script events must be on (SetScriptEventHandler).
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">faction_cqi</span>
+            <span class="types"><span class="type">number</span></span>
+         command queue index of the faction the event is for
+        </li>
+        <li><span class="parameter">trigger</span>
+            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
+         text passed to the handler, at most 1024 bytes, no zero bytes
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true if the event was queued, false if not (script events off, no campaign, queue full, bad arguments), nil if the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example"><span class="comment">-- In a UI event (runs only on the clicking machine):
+</span><span class="keyword">local</span> faction = scripting.game_interface:<span class="function-name">model</span>():<span class="function-name">world</span>():<span class="function-name">faction_by_key</span>(cm:<span class="function-name">get_local_faction</span>())
+twdll.world.<span class="function-name">TriggerCampaignScriptEvent</span>(faction:<span class="function-name">command_queue_index</span>(), <span class="string">"my_mod_bonus"</span>)</pre>
     </ul>
 
 </dd>

@@ -456,6 +456,192 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 7b: twdll.world EnableAiRecruitInArmyRegion on / off
+        -- ======================================================
+        test("Test 7b: EnableAiRecruitInArmyRegion", function(t)
+            t:assert_eq(twdll.world.EnableAiRecruitInArmyRegion(true), true, "EnableAiRecruitInArmyRegion(true) -> true")
+            t:assert_eq(twdll.world.EnableAiRecruitInArmyRegion(false), false, "EnableAiRecruitInArmyRegion(false) -> false")
+        end)
+
+        -- ======================================================
+        -- TEST 7b2: twdll.world EnableSettlementTileByBuildingCulture on / off
+        -- ======================================================
+        test("Test 7b2: EnableSettlementTileByBuildingCulture", function(t)
+            t:assert_eq(twdll.world.EnableSettlementTileByBuildingCulture(true), true, "EnableSettlementTileByBuildingCulture(true) -> true")
+            t:assert_eq(twdll.world.EnableSettlementTileByBuildingCulture(true), true, "EnableSettlementTileByBuildingCulture(true) twice -> true")
+            t:assert_eq(twdll.world.EnableSettlementTileByBuildingCulture(false), false, "EnableSettlementTileByBuildingCulture(false) -> false")
+        end)
+
+        -- ======================================================
+        -- TEST 7c: twdll.world EnableThirdSkillLevelPip on / off
+        -- ======================================================
+        test("Test 7c: EnableThirdSkillLevelPip", function(t)
+            t:assert_eq(twdll.world.EnableThirdSkillLevelPip(true), true, "EnableThirdSkillLevelPip(true) -> true")
+            t:assert_eq(twdll.world.EnableThirdSkillLevelPip(false), false, "EnableThirdSkillLevelPip(false) -> false")
+        end)
+
+        -- ======================================================
+        -- TEST 7d: twdll.world AllowCustomCampaignKeys / IsCustomCampaignKeysAllowed
+        -- ======================================================
+        test("Test 7d: AllowCustomCampaignKeys", function(t)
+            local before = twdll.world.IsCustomCampaignKeysAllowed()
+            if before == nil then
+                return t:skip("campaign key check not found in this build")
+            end
+            t:assert_eq(twdll.world.AllowCustomCampaignKeys(true), true, "AllowCustomCampaignKeys(true) -> true")
+            t:assert_eq(twdll.world.IsCustomCampaignKeysAllowed(), true, "IsCustomCampaignKeysAllowed() after enable")
+            t:assert_eq(twdll.world.AllowCustomCampaignKeys(false), false, "AllowCustomCampaignKeys(false) -> false")
+            t:assert_eq(twdll.world.IsCustomCampaignKeysAllowed(), false, "IsCustomCampaignKeysAllowed() after disable")
+            twdll.world.AllowCustomCampaignKeys(before)
+            t:assert_eq(twdll.world.IsCustomCampaignKeysAllowed(), before, "AllowCustomCampaignKeys restores the previous state")
+        end)
+
+        -- ======================================================
+        -- TEST 7e: twdll.world AllowGiftRegion / GetGiftRegionState
+        -- ======================================================
+        test("Test 7e: AllowGiftRegion", function(t)
+            local before = twdll.world.GetGiftRegionState()
+            if before == nil then
+                return t:skip("gift region code not found in this build")
+            end
+            t:assert_eq(twdll.world.AllowGiftRegion(true), true, "AllowGiftRegion(true) -> true")
+            local on = twdll.world.GetGiftRegionState()
+            t:assert(on.any == true and on.reverse == false and on.horde_givers == false, "default options: core only")
+            twdll.world.AllowGiftRegion(true, { reverse = true, horde_givers = true })
+            on = twdll.world.GetGiftRegionState()
+            t:assert(on.any == true and on.reverse == true and on.horde_givers == true, "options enable reverse and horde givers")
+            twdll.world.AllowGiftRegion(false)
+            local off = twdll.world.GetGiftRegionState()
+            t:assert(off.any == false and off.reverse == false and off.horde_givers == false, "AllowGiftRegion(false) restores vanilla")
+            if before.any then
+                twdll.world.AllowGiftRegion(true, { reverse = before.reverse, horde_givers = before.horde_givers })
+            end
+        end)
+
+        -- ======================================================
+        -- TEST 7f: twdll.world SetCustomBattleDefaultMap
+        -- ======================================================
+        test("Test 7f: SetCustomBattleDefaultMap", function(t)
+            local vanilla = twdll.world.SetCustomBattleDefaultMap(nil)
+            if vanilla == nil then
+                return t:skip("custom battle default map code not found in this build")
+            end
+            t:assert_eq(vanilla, "main_attila_map", "nil restores the vanilla default map")
+            t:assert_eq(twdll.world.SetCustomBattleDefaultMap("twdll_test_map"), "twdll_test_map", "custom mapname becomes the default")
+            t:assert_eq(twdll.world.SetCustomBattleDefaultMap(string.rep("x", 64)), "twdll_test_map", "a 64-character mapname is refused")
+            t:assert_eq(twdll.world.SetCustomBattleDefaultMap(nil), "main_attila_map", "nil restores main_attila_map")
+        end)
+
+        -- ======================================================
+        -- TEST 7g: twdll.world ProtectGovernorsOnRegionTrade on / off
+        -- ======================================================
+        test("Test 7g: ProtectGovernorsOnRegionTrade", function(t)
+            local on = twdll.world.ProtectGovernorsOnRegionTrade(true)
+            if on == nil then
+                return t:skip("governor protection code not found in this build")
+            end
+            t:assert_eq(on, true, "ProtectGovernorsOnRegionTrade(true) -> true")
+            t:assert_eq(twdll.world.ProtectGovernorsOnRegionTrade(false), false, "ProtectGovernorsOnRegionTrade(false) -> false")
+        end)
+
+        -- ======================================================
+        -- TEST 7h: twdll.world AllowDisbandImmortalCharacters on / off
+        -- ======================================================
+        test("Test 7h: AllowDisbandImmortalCharacters", function(t)
+            local on = twdll.world.AllowDisbandImmortalCharacters(true)
+            if on == nil then
+                return t:skip("disband code not found in this build")
+            end
+            t:assert_eq(on, true, "AllowDisbandImmortalCharacters(true) -> true")
+            t:assert_eq(twdll.world.AllowDisbandImmortalCharacters(true), true, "second enable keeps it on")
+            t:assert_eq(twdll.world.AllowDisbandImmortalCharacters(false), false, "AllowDisbandImmortalCharacters(false) -> false")
+            t:assert_eq(twdll.core.GetApiVersion() >= 18, true, "API version is at least 18")
+        end)
+
+        -- ======================================================
+        -- TEST 7i: twdll.world campaign script events
+        -- The event is handled on a later game tick, after this suite has finished, so its
+        -- delivery is logged on its own as "[TEST] Test 7i delivery: OK / FAILED".
+        -- ======================================================
+        test("Test 7i: SetScriptEventHandler / TriggerCampaignScriptEvent", function(t)
+            local on = twdll.world.SetScriptEventHandler(function(cqi, trigger)
+                local ok = cqi == 4242 and trigger == "twdll_test_7i"
+                twdll.core.Log("[TEST] Test 7i delivery: " .. (ok and "OK" or "FAILED") ..
+                    " (cqi " .. tostring(cqi) .. ", trigger '" .. tostring(trigger) .. "')")
+                twdll.world.SetScriptEventHandler(nil)
+            end)
+            if on == nil then
+                return t:skip("campaign command registry not found in this build")
+            end
+            t:assert_eq(on, true, "SetScriptEventHandler(function) -> true")
+            t:assert_eq(twdll.world.TriggerCampaignScriptEvent(4242, "twdll_test_7i"), true, "TriggerCampaignScriptEvent queued")
+            t:assert_eq(twdll.world.TriggerCampaignScriptEvent(4242, string.rep("x", 1025)), false, "trigger over 1024 bytes refused")
+            t:assert_eq(twdll.world.TriggerCampaignScriptEvent("4242", 1), false, "wrong argument types refused")
+            t:assert_eq(twdll.core.GetApiVersion() >= 19, true, "API version is at least 19")
+        end)
+
+        -- ======================================================
+        -- TEST 7i: twdll.tweakers campaign UI null-check fixes on / off
+        -- ======================================================
+        test("Test 7i: EnableRecruitCardEncyclopediaFix / EnableRegionlessCharacterPanelFix", function(t)
+            local card = twdll.tweakers.EnableRecruitCardEncyclopediaFix(true)
+            local panel = twdll.tweakers.EnableRegionlessCharacterPanelFix(true)
+            if card == nil or panel == nil then
+                return t:skip("campaign UI code not found in this build")
+            end
+            t:assert_eq(card, true, "EnableRecruitCardEncyclopediaFix(true) -> true")
+            t:assert_eq(panel, true, "EnableRegionlessCharacterPanelFix(true) -> true")
+            t:assert_eq(twdll.tweakers.EnableRecruitCardEncyclopediaFix(true), true, "second enable keeps card fix on")
+            t:assert_eq(twdll.tweakers.EnableRegionlessCharacterPanelFix(true), true, "second enable keeps panel fix on")
+            t:assert_eq(twdll.tweakers.EnableRecruitCardEncyclopediaFix(false), true, "EnableRecruitCardEncyclopediaFix(false) -> true")
+            t:assert_eq(twdll.tweakers.EnableRegionlessCharacterPanelFix(false), true, "EnableRegionlessCharacterPanelFix(false) -> true")
+            t:assert_eq(twdll.core.GetApiVersion() >= 21, true, "API version is at least 21")
+        end)
+
+        -- ======================================================
+        -- TEST 7j: twdll.tweakers.EnableLegacyTraditionsLoadFix on / off
+        -- ======================================================
+        test("Test 7j: EnableLegacyTraditionsLoadFix", function(t)
+            local on = twdll.tweakers.EnableLegacyTraditionsLoadFix(true)
+            if on == nil then
+                return t:skip("faction loader code not found in this build")
+            end
+            t:assert_eq(on, true, "EnableLegacyTraditionsLoadFix(true) -> true")
+            t:assert_eq(twdll.tweakers.EnableLegacyTraditionsLoadFix(true), true, "second enable keeps it on")
+            t:assert_eq(twdll.tweakers.EnableLegacyTraditionsLoadFix(false), true, "EnableLegacyTraditionsLoadFix(false) -> true")
+            t:assert_eq(twdll.core.GetApiVersion() >= 22, true, "API version is at least 22")
+        end)
+
+        -- ======================================================
+        -- TEST 7k: twdll.battle.SetImposterBox set / replace / remove
+        -- ======================================================
+        test("Test 7k: SetImposterBox", function(t)
+            local on = twdll.battle.SetImposterBox("wolf01_s13", 2.0, -0.1, 2.9)
+            if on == nil then
+                return t:skip("imposter generator code not found in this build")
+            end
+            t:assert_eq(on, true, "SetImposterBox(skeleton, ...) -> true")
+            t:assert_eq(twdll.battle.SetImposterBox("wolf01_s13", 2.5, nil, 3.0), true, "a second call replaces the box")
+            t:assert_eq(twdll.battle.SetImposterBox("wolf01_s13", 2.0, 3.0, 1.0), false, "top below bottom -> false")
+            t:assert_eq(twdll.battle.SetImposterBox("wolf01_s13", nil), true, "nil size removes the box")
+            t:assert_eq(twdll.core.GetApiVersion() >= 23, true, "API version is at least 23")
+        end)
+
+        -- ======================================================
+        -- TEST 7l: twdll.battle.EnableMountAttackSprites on / off
+        -- ======================================================
+        test("Test 7l: EnableMountAttackSprites", function(t)
+            local on = twdll.battle.EnableMountAttackSprites()
+            if on == nil then
+                return t:skip("sprite animation code not found in this build")
+            end
+            t:assert_eq(on, true, "EnableMountAttackSprites() -> true")
+            t:assert_eq(twdll.battle.EnableMountAttackSprites(true), true, "a second call changes nothing")
+            t:assert_eq(twdll.battle.EnableMountAttackSprites(false), true, "EnableMountAttackSprites(false) removed")
+            t:assert_eq(twdll.core.GetApiVersion() >= 24, true, "API version is at least 24")
+        end)
+
+        -- ======================================================
         -- TEST 8: game:add_unit_to_force — add 80 units to every army
         -- ======================================================
         test("Test 8: game:add_unit_to_force (add 80 to our armies)", function(t)
@@ -537,6 +723,67 @@ local function run_twdll_tests()
         end)
 
         -- ======================================================
+        -- TEST 10b: twdll.battle EnableBuildingScale (inert outside a battle)
+        -- ======================================================
+        test("Test 10b: EnableBuildingScale", function(t)
+            t:assert_eq(twdll.battle.EnableBuildingScale(true), true, "EnableBuildingScale(true) patched")
+            t:assert_eq(twdll.battle.EnableBuildingScale(false), true, "EnableBuildingScale(false) restored")
+        end)
+
+        -- ======================================================
+        -- TEST 10c: twdll.tweakers EnableShadowSplitFix
+        -- ======================================================
+        test("Test 10c: EnableShadowSplitFix", function(t)
+            t:assert_eq(twdll.tweakers.EnableShadowSplitFix(true), true, "EnableShadowSplitFix(true) hooked")
+            t:assert_eq(twdll.tweakers.EnableShadowSplitFix(false), true, "EnableShadowSplitFix(false) removed")
+        end)
+
+        -- ======================================================
+        -- TEST 10d: twdll.battle EnableUnitCardHitPoints (inert outside a battle)
+        -- ======================================================
+        test("Test 10d: EnableUnitCardHitPoints", function(t)
+            local on = twdll.battle.EnableUnitCardHitPoints(true)
+            if on == nil then
+                return t:skip("unit card hit point signatures not found in this build")
+            end
+            t:assert_eq(on, true, "EnableUnitCardHitPoints(true) hooked")
+            t:assert_eq(twdll.battle.EnableUnitCardHitPoints(false), true, "EnableUnitCardHitPoints(false) removed")
+        end)
+
+        -- ======================================================
+        -- TEST 10e: twdll.battle EnableToBCollapseKillZone (inert outside a battle)
+        -- ======================================================
+        test("Test 10e: EnableToBCollapseKillZone", function(t)
+            local on = twdll.battle.EnableToBCollapseKillZone(true)
+            if on == nil then
+                return t:skip("collapse kill zone code not found in this build")
+            end
+            t:assert_eq(on, true, "EnableToBCollapseKillZone(true) patched")
+            t:assert_eq(twdll.battle.EnableToBCollapseKillZone(false), true, "EnableToBCollapseKillZone(false) restored")
+        end)
+
+        -- ======================================================
+        -- TEST 10f: twdll.battle EnableGuardModeToggle (inert outside a battle)
+        -- ======================================================
+        test("Test 10f: EnableGuardModeToggle", function(t)
+            local on = twdll.battle.EnableGuardModeToggle(true, false)
+            if on == nil then
+                return t:skip("guard mode signatures not found in this build")
+            end
+            t:assert_eq(on, true, "EnableGuardModeToggle(true, false) hooked")
+            t:assert_eq(twdll.battle.EnableGuardModeToggle(true, true), true, "EnableGuardModeToggle(true, true) changes the default")
+            t:assert_eq(twdll.battle.EnableGuardModeToggle(false), true, "EnableGuardModeToggle(false) removed")
+        end)
+
+        -- ======================================================
+        -- TEST 10g: twdll.tweakers EnableShadowDepthClamp
+        -- ======================================================
+        test("Test 10g: EnableShadowDepthClamp", function(t)
+            t:assert_eq(twdll.tweakers.EnableShadowDepthClamp(true), true, "EnableShadowDepthClamp(true) hooked")
+            t:assert_eq(twdll.tweakers.EnableShadowDepthClamp(false), true, "EnableShadowDepthClamp(false) removed")
+        end)
+
+        -- ======================================================
         -- TEST 11: REGION_SCRIPT_INTERFACE methods
         -- ======================================================
         test("Test 11: REGION_SCRIPT_INTERFACE methods", function(t)
@@ -565,6 +812,33 @@ local function run_twdll_tests()
 
             local addr = region:GetMemoryAddress()
             t:assert(type(addr) == "string" and string.match(addr, "^0x"), "region GetMemoryAddress valid")
+        end)
+
+        -- ======================================================
+        -- TEST 11b: region:GetMercenaryPool / Add / Remove / SetMercenaryUnitCap
+        -- ======================================================
+        test("Test 11b: region mercenary pool", function(t)
+            local region = game:model():world():region_manager():region_by_key("att_reg_scandza_hafn")
+            if not region or region:is_null_interface() then
+                return t:skip("region att_reg_scandza_hafn not found")
+            end
+            if type(region.GetMercenaryPool) ~= "function" then
+                return t:skip("mercenary pool methods not registered")
+            end
+            local pool = region:GetMercenaryPool()
+            t:assert(type(pool) == "table", "GetMercenaryPool returns a table")
+            if type(pool) ~= "table" or #pool == 0 then
+                return t:skip("the region's mercenary pool is empty")
+            end
+            local e = pool[1]
+            t:assert(type(e.unit) == "string" and type(e.count) == "number" and type(e.cap) == "number", "pool entry has unit, count and cap")
+
+            local cap_before = e.base_cap
+            t:assert(type(region:SetMercenaryUnitCap(e.unit, cap_before + 3)) == "number", "SetMercenaryUnitCap returns the current cap")
+            region:SetMercenaryUnitCap(e.unit, cap_before)
+
+            t:assert(region:RemoveMercenaryUnits(e.unit, 0) ~= nil, "RemoveMercenaryUnits(unit, 0) finds the unit")
+            t:assert_eq(region:RemoveMercenaryUnits("twdll_no_such_unit", 1), nil, "RemoveMercenaryUnits of an unknown unit -> nil")
         end)
 
         -- ======================================================
@@ -604,6 +878,33 @@ local function run_twdll_tests()
                 f:SetCapital(orig_capital)
                 twdll.core.Log("[TEST] SetCapital: restored original capital")
             end
+        end)
+
+        -- ======================================================
+        -- TEST 12b: faction:GetFlagPath / faction:SetFlagPath
+        -- ======================================================
+        test("Test 12b: faction:GetFlagPath / SetFlagPath", function(t)
+            local fl = game:model():world():faction_list()
+            local f = fl ~= nil and fl:num_items() > 0 and fl:item_at(0) or nil
+            if not f or f:is_null_interface() then
+                return t:skip("no faction found")
+            end
+            if type(f.GetFlagPath) ~= "function" or type(f.SetFlagPath) ~= "function" then
+                return t:skip("GetFlagPath/SetFlagPath not registered")
+            end
+
+            local orig = f:GetFlagPath()
+            t:assert(type(orig) == "string" and string.find(orig, "flags") ~= nil,
+                "GetFlagPath returns the flag folder (got " .. tostring(orig) .. ")")
+
+            local test_path = "data\\ui\\flags\\twdll_test_flag_path"
+            t:assert(f:SetFlagPath(test_path) == true, "SetFlagPath returns true")
+            t:assert(f:GetFlagPath() == test_path, "GetFlagPath returns the new path")
+            t:assert(f:SetFlagPath("") == false, "SetFlagPath rejects an empty path")
+            t:assert(f:GetFlagPath() == test_path, "empty path leaves the flag unchanged")
+
+            f:SetFlagPath(orig)
+            t:assert(f:GetFlagPath() == orig, "SetFlagPath restores the original path")
         end)
 
         -- ======================================================

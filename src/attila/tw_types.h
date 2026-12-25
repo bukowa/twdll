@@ -201,8 +201,25 @@ struct TW_CampaignPolitics {
     char                 m_political_event_data[0x18]; // 0x5C
 };
 
+struct TW_SubcultureRecord;
+
 struct TW_FactionRecord {
-    TW_CAString m_key; // 0x00
+    TW_CAString                m_key;        // 0x00
+    char                       pad_0C[0xC];
+    const TW_SubcultureRecord* m_subculture; // 0x18  (what FACTION::subculture() returns)
+};
+
+// EMPIREUTILITY::SUBCULTURE_RECORD (32-bit, start only)
+struct TW_SubcultureRecord {
+    TW_CAString m_key;     // 0x00
+    const void* m_culture; // 0x0C  const CULTURE_RECORD*
+};
+
+// EMPIRECAMPAIGN::FACTION_FLAG_AND_COLOURS (32-bit, size 0x30). Saved as the
+// FACTION_FLAG_AND_COLOURS block; the UI builds "<path>\mon_64.png" etc. from m_flag_path.
+struct TW_FactionFlagAndColours {
+    TW_CAString m_flag_path;   // 0x00  e.g. "data\ui\flags\rom_gondor"
+    uint32_t    m_colours[9];  // 0x0C
 };
 
 struct TW_Faction {
@@ -211,17 +228,74 @@ struct TW_Faction {
     char pad_7E0[0x20];
     TW_FactionRecord* m_faction_record; // 0x800
     char pad_804[0x48];
-    bool is_major;                  // 0x84C
+    bool is_human;                  // 0x84C  (what the game's faction:is_human() returns)
     char pad_84D[0x43];
     void* m_home_region;            // 0x890
     void* m_original_home_region;   // 0x894
     void* m_home_theatre;           // 0x898
     char  pad_89C[0x98];
     void* m_faction_technology_manager;  // 0x934
-    char  pad_938[0x5A8];
+    char  pad_938[0x6C];
+    TW_FactionFlagAndColours m_flag_and_colours;      // 0x9A4
+    TW_FactionFlagAndColours m_alt_flag_and_colours;  // 0x9D4 (path "data\ui\flags\" in TDD saves)
+    char  pad_A04[0x4DC];
     void* m_character_recruitment_pool;  // 0xEE0  (CHARACTER_RECRUITMENT_POOL_MANAGER*)
     char  pad_EE4[0x248];
     TW_CampaignPolitics m_politics;      // 0x112C
+};
+
+// UTILITYLIB::ANIMATION_KEY_FRAME (partial)
+struct TW_AnimationKeyFrame {
+    char  pad_00[0x14];
+    float m_root_translation[3];   // 0x14  first bone, x y z
+};
+
+// UTILITYLIB::ANIMATION_REFERENCE_POSE (partial): a skeleton's rest pose
+struct TW_AnimationReferencePose {
+    void*                 m_allocator;       // 0x00
+    TW_CAString           m_skeleton_name;   // 0x04
+    char                  pad_10[0x30];
+    TW_AnimationKeyFrame* m_key_frame;       // 0x40
+};
+
+// UTILITYLIB::ANIMATION (partial)
+struct TW_Animation {
+    char                       pad_00[0x10];
+    TW_AnimationReferencePose* m_reference_pose;   // 0x10
+};
+
+// WARSCAPE::IMPOSTER_ENTRY (partial): one model of the imposter manager
+struct TW_ImposterEntry {
+    char    pad_00[0x0C];
+    void*   m_variant;   // 0x0C  the variant mesh, null for a plain rigid model
+    char    pad_10[0x1C];
+    int32_t m_type;      // 0x2C  SCENE_NODE_IMPOSTER_TYPE: 0 unit, 1 mount, 2 elephant
+};
+
+// Stack frame of the imposter generator (fn 0x119137e0) at 0x11914adf: the box of the sprite being laid
+// out, relative to the skeleton's first bone (imposter_boxes.cpp)
+struct TW_ImposterGeneratorFrame {
+    char  pad_00[0x1C];
+    float m_min_y;       // 0x1C
+    float m_min_z;       // 0x20
+    char  pad_24[0x34];
+    float m_max_x;       // 0x58
+    char  pad_5c[0x04];
+    float m_max_y;       // 0x60
+    char  pad_64[0x10];
+    float m_max_z;       // 0x74
+    char  pad_78[0x08];
+    float m_min_x;       // 0x80
+};
+
+// Stack frame of the faction loader (fn 0x106ca3c0: sub esp,0x4e4; push esi; push edi) as seen by a function
+// it calls with no argument pushed: offset 0 is the loader's esp (legacy_traditions_load_fix.cpp).
+struct TW_FactionLoadFrame {
+    char        pad_000[0x4E8];
+    TW_Faction* m_faction;        // 0x4E8  this, stored at entry
+    void*       m_return_address; // 0x4EC
+    void*       m_model_source;   // 0x4F0  first argument (the loader's model lookups start from it)
+    void*       m_reader;         // 0x4F4  second argument: the FACTION record's reader
 };
 
 // EMPIRECAMPAIGN::TECHNOLOGY_STATUS (32-bit / 64-bit enum)
@@ -421,6 +495,14 @@ struct TW_Character {
     TW_CharacterDetails                   details;                       // 0x204  CHARACTER_DETAILS embedded sub-struct
 };
 
+// The advice/encyclopedia component (AdviceInterfaceComponentCallback family). m_character is the
+// character whose encyclopedia page the component opens; null for a recruitment card, which has no
+// character yet.
+struct TW_AdviceComponent {
+    char          pad_00[0x40];
+    TW_Character* m_character;   // 0x40
+};
+
 struct TW_World {
     char pad_00[0x50];
     int  faction_count;    // 0x50
@@ -459,8 +541,8 @@ struct TW_Unit {
     int               max_num_men;      // 0x48
     char              pad_4C[0x18];
     int               action_points;    // 0x64
-    char                           pad_68[0xAC];
-    TW_OneToOneLink<TW_Character>* m_commander_link; // 0x114 (ONE_TO_ONE_LINK to CHARACTER)
+    char                           pad_68[0xA8];
+    TW_OneToOneLink<TW_Character>  m_commander;      // 0x110 (ONE_TO_ONE_LINK to CHARACTER, embedded)
 
     TW_MilitaryForce* get_military_force() const {
         if (!m_force_link || !m_force_link->m_container) return nullptr;
@@ -475,14 +557,33 @@ struct TW_CaiFaction {
     TW_Faction* m_faction;     // 0xEC
 };
 
+// CAI_REGION +0x04: link object; +0x04 of the link is the CAI faction that owns the region
+struct TW_CaiRegionOwnerLink {
+    void*          _vptr;    // 0x00
+    TW_CaiFaction* m_owner;  // 0x04
+};
+
 struct TW_CaiRegion {
-    char        pad_00[0x114];
-    const char* m_settlement_key; // 0x114
+    char                   pad_00[0x4];
+    TW_CaiRegionOwnerLink* m_owner_link;     // 0x04
+    char                   pad_08[0x10C];
+    const char*            m_settlement_key; // 0x114
 };
 
 struct TW_CaiSettlement {
     char          pad_00[0x10];
     TW_CaiRegion* m_cai_region;   // 0x10
+};
+
+// CAI resource mobile: an army, navy or agent the campaign AI controls
+struct TW_CaiResourceMobile {
+    void*          _vptr;           // 0x00
+    TW_CaiFaction* m_owner;         // 0x04
+    void*          m_location_vptr; // 0x08  start of the embedded location
+    uint32_t       m_position;      // 0x0C  (uint16_t x, uint16_t y)
+    TW_CaiRegion*  m_region;        // 0x10  CAI region the mobile stands in
+    char           pad_14[0x30];
+    uint32_t       m_id;            // 0x44  CAI resource id
 };
 
 // EMPIREBATTLE::LAND_STATS — live battle statistics (embedded in UNIT via LAND_STATS_MANAGER)
@@ -515,6 +616,14 @@ struct TW_VectorNcc {
     const T& operator[](int idx) const { return m_elements[idx]; }
 };
 
+// CAI faction-province: one faction's view of one province (recruitment province candidate)
+struct TW_CaiFactionProvince {
+    char                        pad_00[0x98];
+    TW_CaiRegion*               m_main_region;  // 0x98  first region (usually the capital)
+    void*                       m_regions_vptr; // 0x9C
+    TW_VectorNcc<TW_CaiRegion*> m_regions;      // 0xA0  every region of the province, any owner
+};
+
 // EMPIREBATTLE::ENTITY
 struct TW_BattleEntity {
     char     pad_00[0x70C];
@@ -530,6 +639,32 @@ struct TW_BattleUnit {
     TW_LandStats                   stats;           // 0x1220  (m_stat_modifier_manager.m_stats)
     char                           pad_127C[0x9A8]; // pad to m_num_men_initial (0x127C + 0x9A8 = 0x1C24)
     int                            num_men_initial; // 0x1C24
+    char                           pad_1C28[0x3B8];
+    uint32_t                       m_allowed_behaviours;        // 0x1FE0  bit 0 = DEFEND (guard mode)
+    uint32_t                       m_current_behaviour_states;  // 0x1FE4
+};
+
+// EMPIREBATTLE::SQUAD — selected fields
+struct TW_BattleSquad {
+    char           pad_00[0x510];
+    TW_BattleUnit* m_unit;                  // 0x510
+};
+
+// EMPIREBATTLE::SQUAD_TASK — the squad the task runs on
+struct TW_BattleSquadTask {
+    void*           vtable;                 // 0x0
+    TW_BattleSquad* m_squad;                // 0x4
+};
+
+// EMPIREBATTLE::SQUAD_TASK_ATTACK_UNIT_MISSILE — selected fields
+struct TW_SquadTaskAttackUnitMissile {
+    TW_BattleSquadTask base;                // 0x0
+    char               pad_08[0x15C];
+    bool               m_fired_since_last_reform;  // 0x164  set by fire_enter, cleared only by the ctor
+    char               pad_165[0xF];
+    bool               m_can_shoot_target_performed; // 0x174  the range/arc test ran this tick
+    bool               m_can_shoot_target;           // 0x175  result of SQUAD::can_shoot on the target
+    bool               m_los_blocked;                // 0x176  no clear shot: FIRE_STATE goes to INTERCEPT
 };
 
 // EMPIREBATTLE::BATTLE_SCRIPT_UNIT — Lua-facing wrapper
@@ -541,9 +676,11 @@ struct TW_BattleScriptUnit {
 // EMPIREBATTLE::BATTLE_UI_UNIT
 struct TW_BattleUIUnit {
     char           pad_00[0xC0];
-    uint32_t       m_num_men_initial; // 0xC0
-    char           pad_C4[0x18];
-    uint32_t       m_num_men;         // 0xDC
+    uint32_t       m_num_men_initial;      // 0xC0  full unit size (battle setup m_full_unit_size_xp)
+    char           pad_C4[0x8];
+    uint32_t       m_num_engines_initial;  // 0xCC
+    char           pad_D0[0xC];
+    uint32_t       m_num_men;              // 0xDC  living men
     char           pad_E0[0x58];
     TW_BattleUnit* m_unit;            // 0x138
 };
@@ -570,6 +707,66 @@ struct TW_BattleHealthBar {
     bool             m_is_using_hit_points;  // 0x5C
 };
 
+// EMPIREUTILITY::DOOR_TRANSFORM (not read)
+struct TW_DoorTransform;
+
+// EMPIREUTILITY::BATTLEFIELD_BUILDING_INFO
+struct TW_BattlefieldBuildingInfo {
+    TW_VectorNcc<TW_DoorTransform> m_door_transforms;  // 0x0
+};
+
+// EMPIREUTILITY::BATTLEFIELD_BUILDING — one entry of a battle map's building list
+struct TW_BattlefieldBuilding {
+    char                       pad_00[0x40];
+    float                      m_scale[3];                   // 0x40  read from the map; the game never applies it
+    char                       pad_4C[0x30];
+    TW_BattlefieldBuildingInfo m_battlefield_building_info;  // 0x7C
+
+    // BUILDING points at the entry's info member, not at the entry.
+    static const TW_BattlefieldBuilding* from_info(const TW_BattlefieldBuildingInfo* info) {
+        return reinterpret_cast<const TW_BattlefieldBuilding*>(
+            reinterpret_cast<const char*>(info) - offsetof(TW_BattlefieldBuilding, m_battlefield_building_info));
+    }
+};
+
+// EMPIREBATTLE::BUILDING — selected fields
+struct TW_BattleBuilding {
+    char                              pad_00[0x38];
+    const TW_BattlefieldBuildingInfo* m_battlefield_building_info;  // 0x38  inside its map entry
+    char                              pad_3C[0x38];
+    float                             m_world_matrix[16];           // 0x74  MATRIX_44, row-major, translation in column 3
+};
+
+// EMPIREBATTLE::BUILDING_LITE: the simple building the game makes for a map building outside the
+// playable area (or marked lite).
+struct TW_BattleBuildingLite {
+    char  pad_00[0x2C];
+    float m_world_matrix[16];  // 0x2C  MATRIX_44, row-major, translation in column 3
+};
+
+// SHADOW_MAP_VIEW — the fields of its cascade range update (fns 0x11794320 / 0x11794430 / 0x11784c00)
+struct TW_ShadowMapView {
+    char  pad_00[0x58];
+    void* m_view_context;      // 0x58  vfunc 0x28 gives the main camera
+    char  pad_5C[0xC39 - 0x5C];
+    bool  m_force_static;      // 0xC39 a teleport: the static splits (camera near .. far), not the analysis
+    char  pad_C3A[2];
+    float m_range_min;         // 0xC3C the depth analysis's min view depth taken (0: none yet)
+    float m_range_max;         // 0xC40 its max, times shadow_split_enlargement_safe_zone
+};
+
+// The camera's frustum snapshot (camera vfunc 0xe8, 0x194 bytes; copied by fn 0x117187e0). A point at
+// NDC (x, y) and view depth d (fn 0x116a6d40): eye + (forward + right * x + up * y) * d / |forward|.
+struct TW_CameraFrustum {
+    char  pad_00[0x60];
+    float m_eye[3];            // 0x60
+    char  pad_6C[0x144 - 0x6C];
+    float m_right[3];          // 0x144 the half width at unit depth
+    float m_up[3];             // 0x150 the half height at unit depth
+    float m_forward[3];        // 0x15C
+    char  pad_168[0x194 - 0x168];
+};
+
 struct TW_ReinforcementsManager {
     void*         m_battle_env;                    // 0x0
     bool          m_debug_draw;                    // 0x4
@@ -591,6 +788,13 @@ struct TW_Battle {
 };
 
 struct TW_CampaignUi {
+};
+
+// UIDLL::HudClanButton: component callback of the campaign HUD faction button
+// ("button_clan"); its init sets the button image to the local faction's flag.
+struct TW_HudClanButton {
+    void* m_vtable;     // 0x00
+    void* m_component;  // 0x04  (UIComponent* the callback is attached to)
 };
 
 // EMPIRECAMPAIGN::CampaignSettlementCallback — UI slot rendering callback.
@@ -634,13 +838,53 @@ struct TW_SettlementExpansionManager {
 };
 
 struct TW_Settlement {
-    char pad_00[0x1A8];
+    char  pad_00[0x134];
+    void* m_region;           // 0x134  (REGION*, as the engine's settlement owner lookup reads it)
+    char  pad_138[0x70];
     TW_SettlementExpansionManager* m_settlement_expansion_manager; // 0x1A8
 };
 
+// EMPIREUTILITY::BUILDING_CULTURE_VARIANT_RECORD (32-bit, start only). A null culture,
+// subculture or faction means "any".
+struct TW_BuildingCultureVariantRecord {
+    TW_CAString                m_key;            // 0x00
+    TW_CAString                m_building_level; // 0x0C
+    const void*                m_culture;        // 0x18  const CULTURE_RECORD*
+    const TW_SubcultureRecord* m_subculture;     // 0x1C
+    const TW_FactionRecord*    m_faction;        // 0x20
+};
+
+// One entry of BUILDING_LEVEL_RECORD::m_permitted_culture_variants
+struct TW_PermittedCultureVariant {
+    int32_t                                m_key;     // 0x00
+    const TW_BuildingCultureVariantRecord* m_variant; // 0x04
+};
+
+// EMPIREUTILITY::BUILDING_LEVEL_RECORD (32-bit, partial)
+struct TW_BuildingLevelRecord {
+    TW_CAString m_key;   // 0x00
+    void*       m_chain; // 0x0C  const BUILDING_CHAIN_RECORD*
+    int32_t     m_level; // 0x10
+    char        pad_14[0x110];
+    TW_VectorNcc<TW_PermittedCultureVariant> m_permitted_culture_variants; // 0x124 (m_size @0x128, m_elements @0x12C)
+};
+
+// A building in a region slot (partial)
+struct TW_SlotBuilding {
+    char                          pad_00[0x10];
+    const TW_BuildingLevelRecord* m_level_record; // 0x10
+};
+
+// Link from a region slot to its building (partial)
+struct TW_SlotBuildingLink {
+    char             pad_00[0x10];
+    TW_SlotBuilding* m_building; // 0x10
+};
+
 struct TW_RegionSlot {
-    char  pad_00[0x1C8];
-    void* m_slot_manager;     // 0x1C8
+    char                 pad_00[0x1C8];
+    void*                m_slot_manager;  // 0x1C8
+    TW_SlotBuildingLink* m_building_link; // 0x1CC
 };
 
 // EMPIREUTILITY::RELIGION_RECORD
@@ -664,6 +908,8 @@ struct TW_Region {
     TW_RegionData*                      m_region_data;        // 0x50
     char                                pad_54[0x88];
     TW_VectorNcc<TW_ReligionProportion> m_religion_breakdown; // 0xDC (m_size @0xE0, m_elements @0xE4)
+    char                                pad_E8[0x5C];
+    void*                               m_slots;              // 0x144 (slot list; the engine's primary-slot finder takes it as this)
 };
 
 // EMPIRECAMPAIGN::CAMPAIGN_MODEL
@@ -683,8 +929,89 @@ struct TW_CampaignLoadGameDescription {
     char           pad_11[3];
 };
 
+// EMPIRECOMMON::COMMAND_QUEUE_DATA — the serialised commands of one queue (UTILITYLIB::STACK<card8, 20480>).
+// Each command: u16 total size (little endian, header included), u32 command id (big endian),
+// u8 version, then the command's own payload.
+struct TW_CommandQueueData {
+    uint8_t  m_data[0x5000];  // 0x0000
+    uint32_t m_size;          // 0x5000  bytes in use
+};
+
+// EMPIRECAMPAIGN::CAMPAIGN_COMMAND_QUEUE — CAMPAIGN_ENV's local queue: the commands this machine
+// issues. Each tick carries every player's queue; every machine runs them in the same tick.
+struct TW_CampaignCommandQueue {
+    void*               _vptr;         // 0x00
+    TW_CommandQueueData m_queue_data;  // 0x04
+};
+
+// EMPIRECAMPAIGN::CAMPAIGN_COMMAND_READER (EMPIRECOMMON::COMMAND_QUEUE_COMMAND_READER base) —
+// what CAMPAIGN_COMMAND_QUEUE::process_commands passes to a command handler.
+struct TW_CampaignCommandReader {
+    void*                      _vptr;      // 0x00
+    bool                       m_error;    // 0x04
+    char                       pad_05[3];
+    const TW_CommandQueueData* m_cq;       // 0x08  the queue being processed
+    uint32_t                   m_start;    // 0x0C  offset of this command's header in m_cq->m_data
+    uint32_t                   m_size;     // 0x10  total size of this command, header included
+    uint32_t                   m_cursor;   // 0x14  read position (m_start + 7 on entry)
+    uint32_t                   m_id;       // 0x18  command id
+    uint32_t                   m_version;  // 0x1C  version byte of the command header
+    void*                      m_index_tables; // 0x20  CAMPAIGN_SERIALISABLE_INDEX_TABLES*
+};
+
+// CAMPAIGN_COMMAND_QUEUE::COMMAND_DISPATCHER: void (*)(CAMPAIGN_COMMAND_READER*, CAMPAIGN_MODEL*), cdecl.
+using FnCampaignCommandDispatcher = void(__cdecl*)(TW_CampaignCommandReader* reader, void* campaign_model);
+
+// EMPIRECAMPAIGN::CAMPAIGN_COMMAND_QUEUE::COMMAND_QUEUE_ENTRY
+struct TW_CampaignCommandEntry {
+    TW_CAString                 m_name;        // 0x00
+    uint32_t                    m_version;     // 0x0C  (the game's commands use 0)
+    FnCampaignCommandDispatcher m_dispatcher;  // 0x10  nullptr: process_commands skips the command
+    uint32_t                    m_id;          // 0x14  COMMAND_QUEUE_ID (hash of m_name)
+};
+
+// CA::KeyValuePair<card32, COMMAND_QUEUE_ENTRY>
+struct TW_CampaignCommandPair {
+    uint32_t                key;    // 0x00  command id, or the table's unused_key for an empty slot
+    TW_CampaignCommandEntry value;  // 0x04
+};
+
+// CA::HashTableNoRemove<card32, COMMAND_QUEUE_ENTRY> — CAMPAIGN_COMMAND_QUEUE::commands()::s_commands,
+// the process-wide registry of campaign commands (open addressing, linear probing, grows on insert).
+struct TW_CampaignCommandTable {
+    TW_CampaignCommandPair* pairs;       // 0x00
+    uint32_t                size;        // 0x04  number of slots
+    uint32_t                unused_key;  // 0x08  key of an empty slot
+
+    // Same probe as process_commands: from id % size to the end, then from the start.
+    TW_CampaignCommandPair* find(uint32_t id) const {
+        if (!pairs || size == 0) return nullptr;
+        const uint32_t start = id % size;
+        for (uint32_t n = 0; n < size; ++n) {
+            TW_CampaignCommandPair* p = &pairs[(start + n) % size];
+            if (p->key == id) return p;
+            if (p->key == unused_key) return nullptr;
+        }
+        return nullptr;
+    }
+};
+
+// Lua 5.1 lua_State header (the game's Lua). l_G identifies the Lua universe a thread belongs to.
+struct TW_LuaStateHeader {
+    void*   next;       // 0x00
+    uint8_t tt;         // 0x04
+    uint8_t marked;     // 0x05
+    uint8_t status;     // 0x06
+    uint8_t pad_07;
+    void*   top;        // 0x08
+    void*   base;       // 0x0C
+    void*   l_G;        // 0x10  global_State*
+};
+
 struct TW_CampaignEnv {
-    char                           pad_00[0x30];
+    char                           pad_00[0x28];
+    void*                          m_campaign_model;    // 0x28  CAMPAIGN_MODEL*
+    TW_CampaignCommandQueue*       m_local_command_queue; // 0x2C  commands issued by this machine
     void*                          m_game_core;         // 0x30  EMPIRECOMMON::GAME_CORE*
     char                           pad_34[0x28];
     TW_CampaignLoadGameDescription m_load_game;         // 0x5C  load game request descriptor
@@ -724,7 +1051,9 @@ struct TW_Databases {
     TW_DatabaseTable* main_units;        // 0x1000 (MAIN_UNITS_TABLE)
     char              pad_1004[0x164];
     TW_DatabaseTable* loyalty_factors;   // 0x1168 (LOYALTY_FACTORS_TABLE)
-    char              pad_116C[0x3C0];
+    char              pad_116C[0x260];
+    TW_DatabaseTable* subcultures;       // 0x13CC (SUBCULTURES_TABLE; elements are SUBCULTURE_RECORD*)
+    char              pad_13D0[0x15C];
     TW_DatabaseTable* agents;            // 0x152C (AGENTS_TABLE)
     char              pad_1530[0xD4];
     TW_DatabaseTable* technologies;      // 0x1604 (TECHNOLOGIES_TABLE)
@@ -764,13 +1093,32 @@ TW_ASSERT_OFFSET(TW_TweakerMap, m_deleted_key,  0x14);
 TW_ASSERT_OFFSET(TW_Faction,       treasury,                0x7DC);
 TW_ASSERT_OFFSET(TW_Faction,       m_faction_record,        0x800);
 TW_ASSERT_OFFSET(TW_FactionRecord, m_key,                   0x0);
-TW_ASSERT_OFFSET(TW_Faction,       is_major,                0x84C);
+TW_ASSERT_OFFSET(TW_Faction,       is_human,                0x84C);
 TW_ASSERT_OFFSET(TW_Faction,       m_home_region,            0x890);
 TW_ASSERT_OFFSET(TW_Faction,       m_original_home_region,   0x894);
 TW_ASSERT_OFFSET(TW_Faction,       m_home_theatre,           0x898);
 TW_ASSERT_OFFSET(TW_Faction,       m_faction_technology_manager, 0x934);
+static_assert(sizeof(TW_FactionFlagAndColours) == 0x30, "TW_FactionFlagAndColours size must be 0x30");
+TW_ASSERT_OFFSET(TW_Faction,       m_flag_and_colours,       0x9A4);
+TW_ASSERT_OFFSET(TW_Faction,       m_alt_flag_and_colours,   0x9D4);
 TW_ASSERT_OFFSET(TW_Faction,       m_character_recruitment_pool, 0xEE0);
+TW_ASSERT_OFFSET(TW_HudClanButton, m_component,              0x04);
 TW_ASSERT_OFFSET(TW_Faction,       m_politics,               0x112C);
+TW_ASSERT_OFFSET(TW_FactionLoadFrame, m_faction,             0x4E8);
+TW_ASSERT_OFFSET(TW_FactionLoadFrame, m_model_source,        0x4F0);
+TW_ASSERT_OFFSET(TW_FactionLoadFrame, m_reader,              0x4F4);
+TW_ASSERT_OFFSET(TW_AnimationKeyFrame, m_root_translation,    0x14);
+TW_ASSERT_OFFSET(TW_AnimationReferencePose, m_skeleton_name,       0x04);
+TW_ASSERT_OFFSET(TW_AnimationReferencePose, m_key_frame,           0x40);
+TW_ASSERT_OFFSET(TW_Animation, m_reference_pose,      0x10);
+TW_ASSERT_OFFSET(TW_ImposterEntry, m_variant,             0x0C);
+TW_ASSERT_OFFSET(TW_ImposterEntry, m_type,                0x2C);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_min_y,               0x1C);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_min_z,               0x20);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_max_x,               0x58);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_max_y,               0x60);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_max_z,               0x74);
+TW_ASSERT_OFFSET(TW_ImposterGeneratorFrame, m_min_x,               0x80);
 
 TW_ASSERT_OFFSET(TW_CampaignTechnology, m_technology_node_record, 0x00);
 TW_ASSERT_OFFSET(TW_CampaignTechnology, m_technology_status, 0x04);
@@ -833,11 +1181,18 @@ TW_ASSERT_OFFSET(TW_Unit,          m_force_link,            0x38);
 TW_ASSERT_OFFSET(TW_Unit,          num_men,                 0x44);
 TW_ASSERT_OFFSET(TW_Unit,          max_num_men,             0x48);
 TW_ASSERT_OFFSET(TW_Unit,          action_points,           0x64);
-TW_ASSERT_OFFSET(TW_Unit,          m_commander_link,        0x114);
+TW_ASSERT_OFFSET(TW_Unit,          m_commander,             0x110);
 TW_ASSERT_OFFSET(TW_CaiFaction,    m_num_regions,           0xA4);
 TW_ASSERT_OFFSET(TW_CaiFaction,    m_faction,               0xEC);
 TW_ASSERT_OFFSET(TW_CaiRegion,     m_settlement_key,        0x114);
 TW_ASSERT_OFFSET(TW_CaiSettlement, m_cai_region,            0x10);
+TW_ASSERT_OFFSET(TW_CaiRegionOwnerLink, m_owner,       0x04);
+TW_ASSERT_OFFSET(TW_CaiRegion,          m_owner_link,  0x04);
+TW_ASSERT_OFFSET(TW_CaiResourceMobile,  m_owner,       0x04);
+TW_ASSERT_OFFSET(TW_CaiResourceMobile,  m_region,      0x10);
+TW_ASSERT_OFFSET(TW_CaiResourceMobile,  m_id,          0x44);
+TW_ASSERT_OFFSET(TW_CaiFactionProvince, m_main_region, 0x98);
+TW_ASSERT_OFFSET(TW_CaiFactionProvince, m_regions,     0xA0);
 TW_ASSERT_OFFSET(TW_LandStats,     charge_bonus,            0x38);
 TW_ASSERT_OFFSET(TW_LandStats,     morale,                  0x44);
 TW_ASSERT_OFFSET(TW_LandStats,     melee_attack,            0x48);
@@ -846,6 +1201,14 @@ TW_ASSERT_OFFSET(TW_BattleEntity,           m_hit_points,            0x710);
 TW_ASSERT_OFFSET(TW_BattleUnit,             m_men,                   0x40);
 TW_ASSERT_OFFSET(TW_BattleUnit,             stats,                   0x1220);
 TW_ASSERT_OFFSET(TW_BattleUnit,             num_men_initial,         0x1C24);
+TW_ASSERT_OFFSET(TW_BattleUnit,             m_allowed_behaviours,    0x1FE0);
+TW_ASSERT_OFFSET(TW_BattleUnit,             m_current_behaviour_states, 0x1FE4);
+TW_ASSERT_OFFSET(TW_BattleSquad,            m_unit,                  0x510);
+TW_ASSERT_OFFSET(TW_BattleSquadTask,        m_squad,                 0x4);
+TW_ASSERT_OFFSET(TW_SquadTaskAttackUnitMissile, m_fired_since_last_reform, 0x164);
+TW_ASSERT_OFFSET(TW_SquadTaskAttackUnitMissile, m_can_shoot_target_performed, 0x174);
+TW_ASSERT_OFFSET(TW_SquadTaskAttackUnitMissile, m_can_shoot_target, 0x175);
+TW_ASSERT_OFFSET(TW_SquadTaskAttackUnitMissile, m_los_blocked, 0x176);
 TW_ASSERT_OFFSET(TW_BattleScriptUnit,       m_unit,                  0x4);
 TW_ASSERT_OFFSET(TW_BattleUIUnit,           m_num_men_initial,       0xC0);
 TW_ASSERT_OFFSET(TW_BattleUIUnit,           m_num_men,               0xDC);
@@ -854,6 +1217,21 @@ TW_ASSERT_OFFSET(TW_UnitCardUpdateInfo,     percent_men_left,        0x8);
 TW_ASSERT_OFFSET(TW_BattleLandUnitCardStyle, m_unit,                 0xAC);
 TW_ASSERT_OFFSET(TW_BattleHealthBar,        m_unit,                  0x58);
 TW_ASSERT_OFFSET(TW_BattleHealthBar,        m_is_using_hit_points,   0x5C);
+static_assert(sizeof(TW_BattlefieldBuilding) == 0x88, "TW_BattlefieldBuilding size must be 0x88");
+TW_ASSERT_OFFSET(TW_BattlefieldBuilding,    m_scale,                     0x40);
+TW_ASSERT_OFFSET(TW_BattlefieldBuilding,    m_battlefield_building_info, 0x7C);
+TW_ASSERT_OFFSET(TW_BattleBuilding,         m_battlefield_building_info, 0x38);
+TW_ASSERT_OFFSET(TW_BattleBuilding,         m_world_matrix,              0x74);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_view_context,              0x58);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_force_static,              0xC39);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_range_min,                 0xC3C);
+TW_ASSERT_OFFSET(TW_ShadowMapView,          m_range_max,                 0xC40);
+static_assert(sizeof(TW_CameraFrustum) == 0x194, "TW_CameraFrustum size must be 0x194");
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_eye,                       0x60);
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_right,                     0x144);
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_up,                        0x150);
+TW_ASSERT_OFFSET(TW_CameraFrustum,          m_forward,                   0x15C);
+TW_ASSERT_OFFSET(TW_BattleBuildingLite,     m_world_matrix,              0x2C);
 TW_ASSERT_OFFSET(TW_FamilyMember,    mother,                  0x18);
 TW_ASSERT_OFFSET(TW_FamilyMember,    father,                  0x1C);
 TW_ASSERT_OFFSET(TW_OneToOneLink<TW_Character>, m_link_node,  0x04);
@@ -887,7 +1265,26 @@ TW_ASSERT_OFFSET(TW_RegionData,    m_theatre,                0x94);
 TW_ASSERT_OFFSET(TW_CampaignModel, m_campaign_env,           0x10F0);
 TW_ASSERT_OFFSET(TW_CampaignModel, m_campaign_variables,     0x1100);
 TW_ASSERT_OFFSET(TW_Databases,     m_campaign_variables,     0x0000);
+TW_ASSERT_OFFSET(TW_CampaignEnv,   m_campaign_model,         0x28);
+TW_ASSERT_OFFSET(TW_CampaignEnv,   m_local_command_queue,    0x2C);
 TW_ASSERT_OFFSET(TW_CampaignEnv,   m_game_core,              0x30);
+TW_ASSERT_OFFSET(TW_CommandQueueData,      m_size,           0x5000);
+TW_ASSERT_OFFSET(TW_CampaignCommandQueue,  m_queue_data,     0x04);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_cq,             0x08);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_start,          0x0C);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_size,           0x10);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_cursor,         0x14);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_id,             0x18);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_version,        0x1C);
+TW_ASSERT_OFFSET(TW_CampaignCommandReader, m_index_tables,   0x20);
+TW_ASSERT_OFFSET(TW_CampaignCommandEntry,  m_version,        0x0C);
+TW_ASSERT_OFFSET(TW_CampaignCommandEntry,  m_dispatcher,     0x10);
+TW_ASSERT_OFFSET(TW_CampaignCommandEntry,  m_id,             0x14);
+TW_ASSERT_OFFSET(TW_CampaignCommandPair,   value,            0x04);
+TW_ASSERT_OFFSET(TW_CampaignCommandTable,  unused_key,       0x08);
+TW_ASSERT_OFFSET(TW_LuaStateHeader,        l_G,              0x10);
+static_assert(sizeof(TW_CampaignCommandQueue) == 0x5008, "CAMPAIGN_COMMAND_QUEUE is allocated with 0x5008 bytes");
+static_assert(sizeof(TW_CampaignCommandPair) == 0x1C, "command table slots are 0x1C bytes");
 TW_ASSERT_OFFSET(TW_CampaignEnv,   m_load_game,              0x5C);
 TW_ASSERT_OFFSET(TW_CampaignEnv,   m_quit_to_main_menu,      0x9C);
 TW_ASSERT_OFFSET(TW_CampaignEnv,   m_quit_to_windows,        0x9D);
@@ -899,6 +1296,20 @@ TW_ASSERT_OFFSET(TW_Databases,     political_parties,        0xF18);
 TW_ASSERT_OFFSET(TW_Databases,     main_units,               0x1000);
 TW_ASSERT_OFFSET(TW_Databases,     loyalty_factors,          0x1168);
 TW_ASSERT_OFFSET(TW_Databases,     technologies,             0x1604);
+TW_ASSERT_OFFSET(TW_Databases,     subcultures,              0x13CC);
+TW_ASSERT_OFFSET(TW_FactionRecord, m_subculture,             0x18);
+TW_ASSERT_OFFSET(TW_SubcultureRecord, m_culture,             0x0C);
+TW_ASSERT_OFFSET(TW_BuildingCultureVariantRecord, m_culture,    0x18);
+TW_ASSERT_OFFSET(TW_BuildingCultureVariantRecord, m_subculture, 0x1C);
+TW_ASSERT_OFFSET(TW_BuildingCultureVariantRecord, m_faction,    0x20);
+TW_ASSERT_OFFSET(TW_PermittedCultureVariant, m_variant,      0x04);
+TW_ASSERT_OFFSET(TW_BuildingLevelRecord, m_level,            0x10);
+TW_ASSERT_OFFSET(TW_BuildingLevelRecord, m_permitted_culture_variants, 0x124);
+TW_ASSERT_OFFSET(TW_SlotBuilding,  m_level_record,           0x10);
+TW_ASSERT_OFFSET(TW_SlotBuildingLink, m_building,            0x10);
+TW_ASSERT_OFFSET(TW_RegionSlot,    m_building_link,          0x1CC);
+TW_ASSERT_OFFSET(TW_Settlement,    m_region,                 0x134);
+TW_ASSERT_OFFSET(TW_Region,        m_slots,                  0x144);
 TW_ASSERT_OFFSET(TW_PoliticalPartyRecord, m_key,            0x0);
 TW_ASSERT_OFFSET(TW_PoliticalPartyRecord, m_initial_power,   0x44);
 TW_ASSERT_OFFSET(TW_CampaignPoliticalParty, m_politics,      0x0);
@@ -938,7 +1349,8 @@ TW_ASSERT_OFFSET(TW_TraitInfoRecord, m_character_trait,               0x0);
 TW_ASSERT_OFFSET(TW_LoyaltyFactorRecord, m_key,                       0x0);
 TW_ASSERT_OFFSET(TW_MainUnitRecord, m_key,                            0x0);
 TW_ASSERT_OFFSET(TW_MainUnitRecord, m_num_men,                        0x28);
-TW_ASSERT_OFFSET(TW_Unit, m_commander_link,                           0x114);
+TW_ASSERT_OFFSET(TW_Unit, m_commander,                                0x110);
+TW_ASSERT_OFFSET(TW_AdviceComponent, m_character,                     0x40);
 TW_ASSERT_OFFSET(TW_DatabaseTable, m_size,                            0x8);
 TW_ASSERT_OFFSET(TW_DatabaseTable, m_elements,                        0xC);
 

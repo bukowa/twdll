@@ -50,6 +50,7 @@
   <li><a href="../modules/CAMPAIGN_POLITICAL_PARTY_SCRIPT_INTERFACE.html">CAMPAIGN_POLITICAL_PARTY_SCRIPT_INTERFACE</a></li>
   <li><a href="../modules/CHARACTER_SCRIPT_INTERFACE.html">CHARACTER_SCRIPT_INTERFACE</a></li>
   <li><a href="../modules/FACTION_SCRIPT_INTERFACE.html">FACTION_SCRIPT_INTERFACE</a></li>
+  <li><a href="../modules/MERCENARY_POOLS.html">MERCENARY_POOLS</a></li>
   <li><a href="../modules/MILITARY_FORCE_SCRIPT_INTERFACE.html">MILITARY_FORCE_SCRIPT_INTERFACE</a></li>
   <li><a href="../modules/POLITICAL_PARTY_LIST_SCRIPT_INTERFACE.html">POLITICAL_PARTY_LIST_SCRIPT_INTERFACE</a></li>
   <li><a href="../modules/REGION_SCRIPT_INTERFACE.html">REGION_SCRIPT_INTERFACE</a></li>
@@ -135,16 +136,24 @@ twdll.tweakers.terrain_override_season.value = <span class="number">3</span>  <s
 	<td class="summary">Dumps all registered engine tweakers from the global registry to twdll.log.</td>
 	</tr>
 	<tr>
+	<td class="name" nowrap><a href="#EnableShadowDepthClamp">EnableShadowDepthClamp ([enabled=true])</a></td>
+	<td class="summary">Fixes the sun's shadows of tall casters ending in a straight line (campaign and battle).</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#EnableShadowSplitFix">EnableShadowSplitFix ([enabled=true])</a></td>
+	<td class="summary">Fixes the sun's shadows flickering and "retreating" at low frame rates (campaign and battle).</td>
+	</tr>
+	<tr>
 	<td class="name" nowrap><a href="#Find">Find (name)</a></td>
 	<td class="summary">Finds an engine tweaker object by name.</td>
 	</tr>
 	<tr>
-	<td class="name" nowrap><a href="#GetBool">GetBool (name)</a></td>
-	<td class="summary">Gets the boolean value of an engine tweaker by name.</td>
-	</tr>
-	<tr>
 	<td class="name" nowrap><a href="#GetBool">GetBool ()</a></td>
 	<td class="summary">Gets the current boolean flag value of the tweaker.</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#GetBool">GetBool (name)</a></td>
+	<td class="summary">Gets the boolean value of an engine tweaker by name.</td>
 	</tr>
 	<tr>
 	<td class="name" nowrap><a href="#GetCategory">GetCategory ()</a></td>
@@ -207,12 +216,12 @@ twdll.tweakers.terrain_override_season.value = <span class="number">3</span>  <s
 	<td class="summary">Sets the boolean value of an engine tweaker with state rollback on teardown.</td>
 	</tr>
 	<tr>
-	<td class="name" nowrap><a href="#SetFloat">SetFloat (name, value)</a></td>
-	<td class="summary">Sets the float value of an engine tweaker with state rollback on teardown.</td>
-	</tr>
-	<tr>
 	<td class="name" nowrap><a href="#SetFloat">SetFloat (value)</a></td>
 	<td class="summary">Sets the float value of the tweaker with state rollback on teardown.</td>
+	</tr>
+	<tr>
+	<td class="name" nowrap><a href="#SetFloat">SetFloat (name, value)</a></td>
+	<td class="summary">Sets the float value of an engine tweaker with state rollback on teardown.</td>
 	</tr>
 	<tr>
 	<td class="name" nowrap><a href="#SetInt">SetInt (value)</a></td>
@@ -264,6 +273,89 @@ twdll.tweakers.terrain_override_season.value = <span class="number">3</span>  <s
 
 </dd>
     <dt>
+    <a name = "EnableShadowDepthClamp"></a>
+    <strong>EnableShadowDepthClamp ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Fixes the sun's shadows of tall casters ending in a straight line (campaign and battle). </p>
+
+<p>Each shadow cascade is drawn into a light box that starts only 150 units sunward of the part of the view
+it covers, and the game clips its casters there: a caster taller than that above the ground it shades (a
+mountain over a valley, a high cliff) is left out of the near cascades, and its shadow stops in a straight
+line where the next cascade begins. With the fix the shadow rasterizers clamp depth instead of clipping
+it, so such a caster still casts; the shadows of everything else are unchanged. It applies to the shadow
+rasterizers the game creates while it is on (call it before a battle or map loads); those created
+earlier keep the game's behaviour until the game creates them again. Display only, safe in multiplayer.
+Turned off when the last Lua state using twdll closes; rasterizers already created keep the fix.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to apply the fix, false for the game's behaviour
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true when the requested state is in place, false if hooking failed, nil if
+the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example">twdll.tweakers.<span class="function-name">EnableShadowDepthClamp</span>(<span class="keyword">true</span>)</pre>
+    </ul>
+
+</dd>
+    <dt>
+    <a name = "EnableShadowSplitFix"></a>
+    <strong>EnableShadowSplitFix ([enabled=true])</strong>
+    </dt>
+    <dd>
+    Fixes the sun's shadows flickering and "retreating" at low frame rates (campaign and battle). </p>
+
+<p>The game spreads its shadow cascades over the depth range the last depth analysis measured, which is
+read back a few frames late, and takes a new range only while the camera moves: at a low frame rate
+the cascades fit a view several frames old (the near shadows flicker while zooming), and once the
+camera stops they keep a range measured before the stop until it moves again. With the fix, while the
+camera has moved in the last few frames the range is taken every frame and widened to what the
+cameras of those frames saw; a still camera gets the game's own behaviour, with a range measured at
+that camera. Display only, safe in multiplayer. Restored when the last Lua state using twdll closes.
+
+
+    <h3>Parameters:</h3>
+    <ul>
+        <li><span class="parameter">enabled</span>
+            <span class="types"><span class="type">boolean</span></span>
+         true to apply the fix, false for the game's behaviour
+         (<em>default</em> true)
+        </li>
+    </ul>
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
+        true when the requested state is in place, false if hooking failed, nil if
+the code was not found in this game build
+    </ol>
+
+
+
+    <h3>Usage:</h3>
+    <ul>
+        <pre class="example">twdll.tweakers.<span class="function-name">EnableShadowSplitFix</span>(<span class="keyword">true</span>)</pre>
+    </ul>
+
+</dd>
+    <dt>
     <a name = "Find"></a>
     <strong>Find (name)</strong>
     </dt>
@@ -297,6 +389,26 @@ t.value = <span class="number">30</span></pre>
 </dd>
     <dt>
     <a name = "GetBool"></a>
+    <strong>GetBool ()</strong>
+    </dt>
+    <dd>
+    Gets the current boolean flag value of the tweaker.
+
+
+
+    <h3>Returns:</h3>
+    <ol>
+
+           <span class="types"><span class="type">boolean</span></span>
+        current boolean flag
+    </ol>
+
+
+
+
+</dd>
+    <dt>
+    <a name = "GetBool"></a>
     <strong>GetBool (name)</strong>
     </dt>
     <dd>
@@ -316,26 +428,6 @@ t.value = <span class="number">30</span></pre>
 
            <span class="types"><span class="type">boolean</span> or <span class="type">nil</span></span>
         current boolean value, or nil if not found
-    </ol>
-
-
-
-
-</dd>
-    <dt>
-    <a name = "GetBool"></a>
-    <strong>GetBool ()</strong>
-    </dt>
-    <dd>
-    Gets the current boolean flag value of the tweaker.
-
-
-
-    <h3>Returns:</h3>
-    <ol>
-
-           <span class="types"><span class="type">boolean</span></span>
-        current boolean flag
     </ol>
 
 
@@ -683,18 +775,14 @@ t.value = <span class="number">30</span></pre>
 </dd>
     <dt>
     <a name = "SetFloat"></a>
-    <strong>SetFloat (name, value)</strong>
+    <strong>SetFloat (value)</strong>
     </dt>
     <dd>
-    Sets the float value of an engine tweaker with state rollback on teardown.
+    Sets the float value of the tweaker with state rollback on teardown.
 
 
     <h3>Parameters:</h3>
     <ul>
-        <li><span class="parameter">name</span>
-            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
-         tweaker name
-        </li>
         <li><span class="parameter">value</span>
             <span class="types"><span class="type">number</span></span>
          new float value
@@ -714,14 +802,18 @@ t.value = <span class="number">30</span></pre>
 </dd>
     <dt>
     <a name = "SetFloat"></a>
-    <strong>SetFloat (value)</strong>
+    <strong>SetFloat (name, value)</strong>
     </dt>
     <dd>
-    Sets the float value of the tweaker with state rollback on teardown.
+    Sets the float value of an engine tweaker with state rollback on teardown.
 
 
     <h3>Parameters:</h3>
     <ul>
+        <li><span class="parameter">name</span>
+            <span class="types"><a class="type" href="https://www.lua.org/manual/5.1/manual.html#5.4">string</a></span>
+         tweaker name
+        </li>
         <li><span class="parameter">value</span>
             <span class="types"><span class="type">number</span></span>
          new float value

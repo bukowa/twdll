@@ -147,7 +147,19 @@ void push_tweaker(lua_State* L, twdll::TW_ITweaker* tweaker) {
     l_setmetatable(L, -2);
 }
 
+void remove_shadow_depth_clamp();
+void remove_shadow_split_fix();
+void remove_recruit_card_encyclopedia_fix();
+void remove_regionless_character_panel_fix();
+void remove_legacy_traditions_load_fix();
+
 void uninstall_tweakers() {
+    remove_shadow_split_fix();
+    remove_shadow_depth_clamp();
+    remove_recruit_card_encyclopedia_fix();
+    remove_regionless_character_panel_fix();
+    remove_legacy_traditions_load_fix();
+
     if (!g_tweaker_snapshots.empty()) {
         Log("[twdll] Restoring %zu tweakers to vanilla defaults...", g_tweaker_snapshots.size());
         for (auto& pair : g_tweaker_snapshots) {
@@ -907,6 +919,202 @@ static int Mod_SetBool(lua_State* L) {
     return 1;
 }
 
+bool shadow_split_fix_available();
+bool install_shadow_split_fix();
+void remove_shadow_split_fix();
+
+/***
+Fixes the sun's shadows flickering and "retreating" at low frame rates (campaign and battle).
+
+The game spreads its shadow cascades over the depth range the last depth analysis measured, which is
+read back a few frames late, and takes a new range only while the camera moves: at a low frame rate
+the cascades fit a view several frames old (the near shadows flicker while zooming), and once the
+camera stops they keep a range measured before the stop until it moves again. With the fix, while the
+camera has moved in the last few frames the range is taken every frame and widened to what the
+cameras of those frames saw; a still camera gets the game's own behaviour, with a range measured at
+that camera. Display only, safe in multiplayer. Restored when the last Lua state using twdll closes.
+@function EnableShadowSplitFix
+@tparam[opt=true] boolean enabled true to apply the fix, false for the game's behaviour
+@treturn boolean|nil true when the requested state is in place, false if hooking failed, nil if
+the code was not found in this game build
+@usage
+twdll.tweakers.EnableShadowSplitFix(true)
+*/
+static int EnableShadowSplitFix(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!shadow_split_fix_available()) {
+        Log("[twdll] EnableShadowSplitFix: code not found - the game's shadow splits");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_shadow_split_fix();
+        Log("[twdll] EnableShadowSplitFix: %s", ok ? "on" : "hook failed - the game's shadow splits");
+    } else {
+        remove_shadow_split_fix();
+        Log("[twdll] EnableShadowSplitFix: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+bool shadow_depth_clamp_available();
+bool install_shadow_depth_clamp();
+
+/***
+Fixes the sun's shadows of tall casters ending in a straight line (campaign and battle).
+
+Each shadow cascade is drawn into a light box that starts only 150 units sunward of the part of the view
+it covers, and the game clips its casters there: a caster taller than that above the ground it shades (a
+mountain over a valley, a high cliff) is left out of the near cascades, and its shadow stops in a straight
+line where the next cascade begins. With the fix the shadow rasterizers clamp depth instead of clipping
+it, so such a caster still casts; the shadows of everything else are unchanged. It applies to the shadow
+rasterizers the game creates while it is on (call it before a battle or map loads); those created
+earlier keep the game's behaviour until the game creates them again. Display only, safe in multiplayer.
+Turned off when the last Lua state using twdll closes; rasterizers already created keep the fix.
+@function EnableShadowDepthClamp
+@tparam[opt=true] boolean enabled true to apply the fix, false for the game's behaviour
+@treturn boolean|nil true when the requested state is in place, false if hooking failed, nil if
+the code was not found in this game build
+@usage
+twdll.tweakers.EnableShadowDepthClamp(true)
+*/
+static int EnableShadowDepthClamp(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!shadow_depth_clamp_available()) {
+        Log("[twdll] EnableShadowDepthClamp: code not found - the game's shadow clipping");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_shadow_depth_clamp();
+        Log("[twdll] EnableShadowDepthClamp: %s", ok ? "on" : "hook failed - the game's shadow clipping");
+    } else {
+        remove_shadow_depth_clamp();
+        Log("[twdll] EnableShadowDepthClamp: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+bool recruit_card_encyclopedia_fix_available();
+bool install_recruit_card_encyclopedia_fix();
+bool regionless_character_panel_fix_available();
+bool install_regionless_character_panel_fix();
+
+/***
+Fixes the game crashing when a recruitment card is right-clicked to open its encyclopedia page.
+
+Right-clicking a card of the campaign's agent recruitment list (for example "Recruit Agent - Priest") asks
+the encyclopedia for the page of the card's character, but a card has no character yet and the game
+crashes. With the fix the right-click on such a card opens nothing; every other encyclopedia right-click is
+unchanged. Display only, safe in multiplayer. Restored when the last Lua state using twdll closes.
+@function EnableRecruitCardEncyclopediaFix
+@tparam[opt=true] boolean enabled true to apply the fix, false for the game's behaviour
+@treturn boolean|nil true when the requested state is in place, false if hooking failed, nil if
+the code was not found in this game build
+@usage
+twdll.tweakers.EnableRecruitCardEncyclopediaFix(true)
+*/
+static int EnableRecruitCardEncyclopediaFix(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!recruit_card_encyclopedia_fix_available()) {
+        Log("[twdll] EnableRecruitCardEncyclopediaFix: code not found - the game's behaviour");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_recruit_card_encyclopedia_fix();
+        Log("[twdll] EnableRecruitCardEncyclopediaFix: %s", ok ? "on" : "hook failed - the game's behaviour");
+    } else {
+        remove_recruit_card_encyclopedia_fix();
+        Log("[twdll] EnableRecruitCardEncyclopediaFix: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+/***
+Fixes the game crashing when the pointer hovers over a general standing in a region without a settlement.
+
+The character panel and the general's hover tooltip show the character's location as the name of the
+province of the region he stands in. A character in a region without a settlement has no region there and
+the game crashes. With the fix such a character shows an empty location text, as a character without a
+location does; every other character is unchanged. Display only, safe in multiplayer. Restored when the
+last Lua state using twdll closes.
+@function EnableRegionlessCharacterPanelFix
+@tparam[opt=true] boolean enabled true to apply the fix, false for the game's behaviour
+@treturn boolean|nil true when the requested state is in place, false if patching failed, nil if
+the code was not found in this game build
+@usage
+twdll.tweakers.EnableRegionlessCharacterPanelFix(true)
+*/
+static int EnableRegionlessCharacterPanelFix(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!regionless_character_panel_fix_available()) {
+        Log("[twdll] EnableRegionlessCharacterPanelFix: code not found - the game's behaviour");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_regionless_character_panel_fix();
+        Log("[twdll] EnableRegionlessCharacterPanelFix: %s", ok ? "on" : "patch failed - the game's behaviour");
+    } else {
+        remove_regionless_character_panel_fix();
+        Log("[twdll] EnableRegionlessCharacterPanelFix: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
+bool legacy_traditions_load_fix_available();
+bool install_legacy_traditions_load_fix();
+
+/***
+Fixes destroyed armies and navies losing traditions when a save is loaded.
+
+A destroyed army keeps its legacy, with its traditions, until a new general reinstates it. When a save is
+loaded, the game drops the legacy's traditions that only some factions have (for example the eastern
+desert factions' Self-Sufficiency), so the reinstated army comes back without them. With the fix such
+legacies load with all their traditions; nothing else that is loaded changes, and armies that are alive
+were never affected. It must be on while the save loads (enable it at the top of the campaign script).
+It changes what a loaded save contains, so in multiplayer every player must enable it. Restored when the
+last Lua state using twdll closes.
+@function EnableLegacyTraditionsLoadFix
+@tparam[opt=true] boolean enabled true to apply the fix, false for the game's behaviour
+@treturn boolean|nil true when the requested state is in place, false if patching failed, nil if
+the code was not found in this game build
+@usage
+twdll.tweakers.EnableLegacyTraditionsLoadFix(true)
+*/
+static int EnableLegacyTraditionsLoadFix(lua_State* L) {
+    bool enable = true;
+    if (l_type(L, 1) != LUA_TNONE && l_type(L, 1) != LUA_TNIL) enable = l_tobool(L, 1);
+    if (!legacy_traditions_load_fix_available()) {
+        Log("[twdll] EnableLegacyTraditionsLoadFix: code not found - the game's behaviour");
+        l_pushnil(L);
+        return 1;
+    }
+    bool ok = true;
+    if (enable) {
+        ok = install_legacy_traditions_load_fix();
+        Log("[twdll] EnableLegacyTraditionsLoadFix: %s", ok ? "on" : "patch failed - the game's behaviour");
+    } else {
+        remove_legacy_traditions_load_fix();
+        Log("[twdll] EnableLegacyTraditionsLoadFix: off");
+    }
+    l_pushboolean(L, ok ? 1 : 0);
+    return 1;
+}
+
 extern const luaL_Reg tweaker_functions[] = {
     {"Find",     Find},
     {"GetList",  GetList},
@@ -917,6 +1125,11 @@ extern const luaL_Reg tweaker_functions[] = {
     {"SetFloat", Mod_SetFloat},
     {"GetBool",  Mod_GetBool},
     {"SetBool",  Mod_SetBool},
+    {"EnableShadowSplitFix", EnableShadowSplitFix},
+    {"EnableShadowDepthClamp", EnableShadowDepthClamp},
+    {"EnableRecruitCardEncyclopediaFix", EnableRecruitCardEncyclopediaFix},
+    {"EnableRegionlessCharacterPanelFix", EnableRegionlessCharacterPanelFix},
+    {"EnableLegacyTraditionsLoadFix", EnableLegacyTraditionsLoadFix},
     {nullptr,    nullptr}
 };
 
