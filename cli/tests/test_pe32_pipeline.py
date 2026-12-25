@@ -17,6 +17,7 @@ _IMAGE_BASE = 0x10000000
 _CODE = 0x1000
 _DATA = 0x2000
 _RELOCATIONS = 0x3000
+_IMPORTS = _DATA + 0x200
 _POINTERS = _DATA + 0x300
 _IMAGE_SIZE = 0x4000
 
@@ -45,6 +46,9 @@ _FUNCTIONS = {
     "get_double": "dd05 [40] c3",
     "forward_double": "{get_double} c3",
     "use_double": "{forward_double} dd1d [48] c3",
+    # jmp [560]: the linker adds such a function for each one that is called in another DLL.
+    "imported": "ff25 [560]",
+    "call_imported": "{imported} c3",
 }
 _ADDRESSES = {name: _CODE + 0x40 * index for index, name in enumerate(_FUNCTIONS)}
 
@@ -62,6 +66,17 @@ def _assemble(name: str) -> bytes:
     return code
 
 
+def _import_directory() -> bytes:
+    """Describe a function of another DLL that Ghidra knows nothing about."""
+    names, addresses, library, function = (_IMPORTS + offset for offset in (40, 48, 56, 72))
+    return (
+        struct.pack("<5I20x", names, 0, 0, library, addresses)
+        + 2 * struct.pack("<II", function, 0)
+        + b"other.dll".ljust(16, b"\0")
+        + b"\0\0unknown_function\0"
+    )
+
+
 def _build_dll() -> bytes:
     """Return a DLL without exports: like in the games, only relocated pointers show its code."""
     image = bytearray(_IMAGE_SIZE)
@@ -77,6 +92,7 @@ def _build_dll() -> bytes:
     entries += [0] * (len(entries) % 2)
     size = 8 + 2 * len(entries)
     put(_RELOCATIONS, struct.pack(f"<II{len(entries)}H", _DATA, size, *entries))
+    put(_IMPORTS, _import_directory())
 
     sections = (
         (b".text", _CODE, 0x60000020),
@@ -94,6 +110,7 @@ def _build_dll() -> bytes:
         *(0x100000, 0x1000, 0x100000, 0x1000, 0, 16),
     )
     put(0x98, optional_header)
+    put(0x98 + len(optional_header) + 1 * 8, struct.pack("<II", _IMPORTS, 40))
     put(0x98 + len(optional_header) + 5 * 8, struct.pack("<II", _RELOCATIONS, size))
     for index, (name, address, flags) in enumerate(sections):
         header = struct.pack(
@@ -158,6 +175,7 @@ def pseudocode(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
         ("use_int", "= FUN_10001200();"),
         ("forward_double", "double __cdecl FUN_100012c0(void)"),
         ("use_double", "= FUN_100012c0();"),
+        ("call_imported", "unknown_function();"),
     ],
 )
 def test_pseudocode_shows_what_the_machine_code_does(

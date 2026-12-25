@@ -781,6 +781,9 @@ class _SignatureStore:
         if function.getSignatureSource() != self._source_type.DEFAULT:
             self.pack_stack_parameters(function)
             return "already_typed"
+        if bool(function.isExternal()):
+            # Its code is in another DLL.
+            return "imported"
         address = int(entry.getOffset())
         float_signature = self._evidence.float_signatures.get(address)
         if float_signature is not None:
